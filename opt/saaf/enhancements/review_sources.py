@@ -3,13 +3,14 @@
 import html
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urljoin, urlsplit
 from xml.etree.ElementTree import ParseError
 
 import requests
 
-from crawler import REQUEST_TIMEOUT, parse_sitemap, sitemap_candidates
+from crawler import CRAWL_DELAY, REQUEST_TIMEOUT, parse_sitemap, sitemap_candidates
 from url_utils import strip_www
 
 SEARCH_CONSOLE_URL = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
@@ -19,6 +20,14 @@ MAX_SITEMAPS = 40
 MAX_ROWS = 5000
 WP_PAGE_LIMIT = 10
 INSPECTION_LIMIT = 20
+# Destinos internos enlazados fuera del inventario que se comprueban por revisión (los más enlazados).
+TARGET_LIMIT = 20
+BROKEN_CODES = (404, 410)
+# Redirecciones internas que se siguen por destino (además de la petición inicial) y plazo por destino.
+TARGET_HOPS = 3
+TARGET_SECONDS = 45
+# Fallos de red o timeouts seguidos que detienen la comprobación: el sitio no responde o bloquea.
+TARGET_FAILURES = 3
 
 
 def utc_time(value):
@@ -86,8 +95,9 @@ def url_key(url: str) -> tuple:
             _escaped(parsed.path).rstrip("/") or "/", _escaped(parsed.query))
 
 
-def _same_site_get(session, base, url, *, params=None):
-    """Sigue un número acotado de redirecciones dentro de la campaña."""
+def _same_site_get(session, base, url, *, params=None, hops=None):
+    """Sigue un número acotado de redirecciones dentro de la campaña. Con `hops` (lista) anota cada salto:
+    {url, http, location}."""
     for _ in range(5):
         url = campaign_url(base, url)
         if url is None:
@@ -95,7 +105,10 @@ def _same_site_get(session, base, url, *, params=None):
         response = session.get(url, params=params, timeout=REQUEST_TIMEOUT, allow_redirects=False)
         if not response.is_redirect:
             return response
-        url = urljoin(response.url or url, response.headers["Location"])
+        target = urljoin(response.url or url, response.headers["Location"])
+        if hops is not None:
+            hops.append({"url": url, "http": response.status_code, "location": target[:2000]})
+        url = target
         params = None
         response.close()
     raise ValueError("Demasiadas redirecciones")
@@ -139,8 +152,11 @@ def read_sitemaps(site, session, progress, previous=None, expected=None):
             return False
 
         progress("Leyendo sitemap")
+        # Procedencia: la URL pedida se conserva en 'url'; 'final_url' y 'redirects' dicen de dónde salió el
+        # contenido (por ejemplo /sitemap.xml → 301 → /sitemap_index.xml).
+        hops = []
         try:
-            response = _same_site_get(session, base, url)
+            response = _same_site_get(session, base, url, hops=hops)
             record["http"] = response.status_code
             if response.status_code in (404, 410):
                 record["status"] = "missing"
@@ -148,8 +164,16 @@ def read_sitemaps(site, session, progress, previous=None, expected=None):
             if response.status_code != 200:
                 return False
             kind, rows = parse_sitemap(response.text, response.headers.get("Content-Type", ""))
-        except (requests.RequestException, ValueError, ParseError):
+        except ValueError:
+            # El sitemap redirige fuera de la campaña: no se lee, pero el informe dice adónde (no es 'outside',
+            # que es una URL anunciada fuera de la campaña).
+            if hops and campaign_url(base, hops[-1]["location"]) is None:
+                record.update(status="redirected_outside", http=hops[-1]["http"])
             return False
+        except (requests.RequestException, ParseError):
+            return False
+        finally:
+            record.update(final_url=hops[-1]["location"] if hops else url, redirects=hops)
 
         record.update(status="ok", count=len(rows))
         if kind == "sitemapindex":
@@ -180,6 +204,113 @@ def read_sitemaps(site, session, progress, previous=None, expected=None):
     for url in dict.fromkeys((expected or []) + (authors if index_ok else [])):
         visit(url, listed=False)
     return {"root": root, "index_ok": index_ok, "records": records, "entries": entries, "truncated": truncated}
+
+
+def _stop_reason(code, headers):
+    """'rate_limited' ante un 429 o un 503 con Retry-After: seguir pidiendo empeora el bloqueo."""
+    if code == 429 or (code == 503 and headers.get("Retry-After")):
+        return "rate_limited"
+    return None
+
+
+def check_internal_targets(base, candidates, session, progress, pause, *, limit=TARGET_LIMIT, delay=CRAWL_DELAY,
+                           known=(), hops=TARGET_HOPS, seconds=TARGET_SECONDS, clock=time.monotonic):
+    """Estado HTTP de los destinos internos enlazados que no están en el inventario.
+
+    Un GET por destino, sin seguir redirecciones de forma automática, sin leer el cuerpo y con la misma pausa que
+    el resto de lecturas. Solo 404 y 410 son enlaces rotos ('missing'). Una redirección guarda su Location
+    ('redirected', o 'outside' si sale de la campaña). Un 401, 403, 5xx o un fallo de red quedan 'unverified': un
+    WAF no prueba que falte la página.
+
+    known: url_key()[:3] de las URL ya comprobadas (inventario y capturas 2xx). Si la redirección lleva a una de
+    ellas no se hace otra petición. Si no, la cadena interna se sigue hasta `hops` saltos: un 404/410 final deja
+    el destino 'missing' con redirected_to; si no se pudo comprobar, final_status queda 'unverified'.
+    Un 429, un 503 con Retry-After o TARGET_FAILURES fallos de red seguidos detienen la comprobación ('stopped').
+    """
+    known = {tuple(key) for key in known}
+    results = []
+    stopped = None
+    failures = 0
+    for index, candidate in enumerate(candidates[:limit]):
+        if index:
+            pause(delay)
+        progress("Comprobando enlaces internos")
+        row = {**candidate, "at": now_iso(), "http": None, "location": None, "status": "unverified"}
+        results.append(row)
+        url = campaign_url(base, candidate.get("url"))
+        if url is None:
+            continue
+        started = clock()
+        redirected = False  # ya salió hacia otra ruta: lo que sigue es su destino final
+        try:
+            for hop in range(hops + 1):
+                if hop:
+                    if clock() - started > seconds:
+                        break
+                    pause(delay)
+                response = session.get(url, params=None, timeout=REQUEST_TIMEOUT, allow_redirects=False,
+                                       stream=True)
+                try:
+                    code, headers = response.status_code, response.headers
+                    location = headers.get("Location")
+                finally:
+                    # Solo interesan el estado y Location: el cuerpo no se descarga.
+                    response.close()
+                failures = 0
+                stopped = _stop_reason(code, headers)
+                if not redirected:
+                    row["http"] = code
+                else:
+                    row["final_http"] = code
+                if stopped:
+                    break
+                if code in BROKEN_CODES:
+                    if redirected:
+                        # El que no existe es el último salto, no el primero de la cadena.
+                        row.update(status="missing", redirected_to=url, final_url=url, final_status="missing")
+                    else:
+                        row["status"] = "missing"
+                elif 300 <= code < 400 and location:
+                    target = urljoin(url, location)[:2000]
+                    if not campaign_url(base, target):
+                        if redirected:
+                            row.update(final_url=target, final_status="outside")
+                        else:
+                            row.update(location=target, status="outside")
+                        break
+                    if url_key(target) == url_key(url):
+                        # Solo cambia el esquema, www o la barra final: es la misma ruta.
+                        url = target
+                        continue
+                    if not redirected:
+                        redirected = True
+                        row.update(location=target, status="redirected", final_status="unverified")
+                    row["final_url"] = target
+                    if url_key(target)[:3] in known:
+                        row["final_status"] = "ok"
+                        break
+                    url = target
+                    continue
+                elif 200 <= code < 300:
+                    if redirected:
+                        row.update(final_url=url, final_status="ok")
+                    else:
+                        row["status"] = "ok"
+                break
+        except (requests.RequestException, ValueError):
+            failures += 1
+            if failures >= TARGET_FAILURES:
+                stopped = "unreachable"
+        if stopped:
+            break
+    complete = not stopped and len(results) == len(candidates) and all(
+        row["status"] != "unverified" and row.get("final_status") in (None, "ok", "missing", "outside")
+        for row in results)
+    out = {"status": "ok" if complete else "partial", "limit": limit, "candidates": len(candidates),
+           "checked": len(results), "skipped": max(0, len(candidates) - len(results)), "results": results}
+    if stopped:
+        out["stopped"] = stopped
+    return out
 
 
 def read_wordpress(site, config, session, progress, now):

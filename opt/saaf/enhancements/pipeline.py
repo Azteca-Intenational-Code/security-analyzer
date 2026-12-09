@@ -309,15 +309,17 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     if _prev:
         facts["history"]["previous_alerts"] = _prev["alerts"]
         facts["history"]["previous_groups"] = _prev["groups"]
+    # El análisis se redacta antes de añadir facts["review"]: se indica si el reporte será el informe v2.
+    narrative = review is not None
     if ai_on and (facts["summary"]["alerts"] or facts["external_links"]["total"]):
         try:
-            analysis = ai_context.write_analysis(facts)
+            analysis = ai_context.write_analysis(facts, narrative)
         except Exception:
             log.warning("Análisis global falló", exc_info=True)
-            analysis = {**ai_context.fallback_analysis(facts), "ai_used": False, "error": "internal",
+            analysis = {**ai_context.fallback_analysis(facts, narrative), "ai_used": False, "error": "internal",
                         "error_human": "Error interno al redactar el análisis con IA; se usó el análisis automático."}
     else:
-        fb = ai_context.fallback_analysis(facts)
+        fb = ai_context.fallback_analysis(facts, narrative)
         analysis = {**fb, "ai_used": False, "error": None, "error_human": None}
     if not analysis.get("error_human") and ai_info.get("classify_error_human") and not ai_info["classify_used"]:
         analysis["error_human"] = ai_info["classify_error_human"]
@@ -345,6 +347,9 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
         if (review["coverage"]["status"] != "complete" and facts["site_state"] == "limpio"
                 and verdict["level"] != "clean"):
             analysis = {**analysis, "text": verdict["sentence"]}
+        elif not analysis.get("ai_used"):
+            # El análisis automático cierra con la misma etiqueta que el veredicto («requiere revisión»).
+            analysis = {**analysis, "text": ai_context.restate(analysis["text"], verdict["title"], verdict["level"])}
     report = {"version": 2 if review is not None else 1, "generated_at": store.now_iso(), "facts": facts, "analysis": analysis}
     if diagnostic:
         # Reporte de una auditoría FAILED: no sirve como «auditoría anterior» ni como último reporte programado.

@@ -15,7 +15,8 @@ import logging
 from pathlib import Path
 from urllib.parse import urlparse, urljoin
 
-from url_utils import strip_www
+from url_utils import strip_www, url_matches
+from risk_signals import user_content_cdn
 
 from bs4 import BeautifulSoup
 
@@ -58,6 +59,53 @@ HIDDEN_CSS_PATTERNS = re.compile(
 
 # Máximo de caracteres del code_snippet guardado en BD
 MAX_SNIPPET_LEN = 500
+
+# Prefiltro de scripts externos: lo que cubre se descarta SIN registrar, así que
+# cada entrada debe abarcar solo código del propio proveedor. Sin ruta = todo el
+# dominio; con ruta = solo ese prefijo (url_utils.url_matches, por segmentos).
+# Los servicios de primera parte de dominios que también alojan archivos ajenos
+# van con ruta: 'googleapis.com' entero incluía storage.googleapis.com.
+# Las CDN de contenido de usuario (jsDelivr, unpkg, Cloud Storage, Firebase) no
+# van aquí: se registran como INFO (risk_signals.USER_CONTENT_CDNS).
+SAFE_SCRIPT_PREFIXES = (
+    # Servicios de primera parte, con ruta
+    "googletagmanager.com/gtag/js",
+    "googletagmanager.com/gtag/destination",  # lo inserta gtag.js (Google Ads)
+    "googletagmanager.com/gtm.js",
+    "google-analytics.com/",
+    "ajax.googleapis.com/ajax/libs/",
+    "maps.googleapis.com/maps/api/",
+    "translate.googleapis.com/",
+    "connect.facebook.net/",
+    # Proveedores que solo sirven su propio código (todo el dominio)
+    "gstatic.com",
+    "googlesyndication.com",
+    "cloudflare.com",
+    "cdnjs.cloudflare.com",
+    "jquery.com",
+    "bootstrapcdn.com",
+    "fontawesome.com",
+    "facebook.com",
+    "twitter.com",
+    "twimg.com",
+    "linkedin.com",
+    "amazon-adsystem.com",
+    "doubleclick.net",
+    "adsense.google.com",
+    "platform.twitter.com",
+    "disqus.com",
+    "disquscdn.com",
+    "addthis.com",
+    "sharethis.com",
+    "hotjar.com",
+    "clarity.ms",
+    "segment.com",
+    "segment.io",
+    "stripe.com",
+    "js.stripe.com",
+    "paypal.com",
+    "paypalobjects.com",
+)
 
 
 # =============================================================
@@ -296,46 +344,10 @@ def detect_external_scripts(
     Busca scripts externos cargados desde dominios no reconocidos.
     spam_domains: conjunto de dominios maliciosos conocidos (de la tabla spam_domains en BD).
     Scripts de estos dominios se marcan como spam; otros externos como unknown.
+    Los de CDN de contenido de usuario se registran igual, con
+    extra_context['user_content_cdn']: severity.py les da puntuación neutra (INFO).
     """
     threats = []
-
-    # CDNs y dominios de scripts legitimos conocidos
-    SAFE_SCRIPT_DOMAINS = {
-        "googleapis.com",
-        "gstatic.com",
-        "googletagmanager.com",
-        "google-analytics.com",
-        "googlesyndication.com",
-        "cloudflare.com",
-        "cdnjs.cloudflare.com",
-        "jquery.com",
-        "jsdelivr.net",
-        "unpkg.com",
-        "bootstrapcdn.com",
-        "fontawesome.com",
-        "facebook.net",
-        "facebook.com",
-        "twitter.com",
-        "twimg.com",
-        "linkedin.com",
-        "amazon-adsystem.com",
-        "doubleclick.net",
-        "adsense.google.com",
-        "connect.facebook.net",
-        "platform.twitter.com",
-        "disqus.com",
-        "disquscdn.com",
-        "addthis.com",
-        "sharethis.com",
-        "hotjar.com",
-        "clarity.ms",
-        "segment.com",
-        "segment.io",
-        "stripe.com",
-        "js.stripe.com",
-        "paypal.com",
-        "paypalobjects.com",
-    }
 
     for tag in soup.find_all("script", src=True):
         src = tag.get("src", "").strip()
@@ -354,34 +366,40 @@ def detect_external_scripts(
         if script_domain == base_domain or script_domain.endswith("." + base_domain):
             continue
 
-        # Es un dominio seguro conocido
-        is_safe = any(
-            script_domain == safe or script_domain.endswith("." + safe)
-            for safe in SAFE_SCRIPT_DOMAINS
-        )
-        if is_safe:
-            continue
-
         # Es un dominio spam conocido
         is_spam = any(
             script_domain == spam or script_domain.endswith("." + spam)
             for spam in spam_domains
         )
 
+        # CDN de contenido de usuario: se registra siempre (antes del prefiltro)
+        cdn = None if is_spam else user_content_cdn(src)
+
+        # Es un servicio seguro conocido
+        if not cdn and any(url_matches(src, safe) for safe in SAFE_SCRIPT_PREFIXES):
+            continue
+
         snippet = _truncate(str(tag))
         severity_hint = "spam" if is_spam else "unknown"
+        # El formato «dominio X: host (src='...')» lo leen las vistas
+        description = f"Script externo de dominio {severity_hint}: {script_domain} (src='{src[:100]}')"
+        if cdn:
+            description += f" — CDN pública de contenido de usuario ({cdn})"
+        extra_context = {
+            "is_spam_domain": is_spam,
+            "tag_id": tag.get("id", "") or "",
+            "hidden": _is_hidden_or_ancestor_hidden(tag),
+        }
+        if cdn:
+            extra_context["user_content_cdn"] = cdn
         threats.append(
             Threat(
                 threat_type="external_script",
-                description=f"Script externo de dominio {severity_hint}: {script_domain} (src='{src[:100]}')",
+                description=description,
                 code_snippet=snippet,
                 url_found=page_url,
                 resource_url=src,
-                extra_context={
-                    "is_spam_domain": is_spam,
-                    "tag_id": tag.get("id", "") or "",
-                    "hidden": _is_hidden_or_ancestor_hidden(tag),
-                },
+                extra_context=extra_context,
             )
         )
         logger.debug(

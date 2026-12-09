@@ -26,6 +26,10 @@ from .items import res_key
 MAX_DOMAINS = 150
 
 # Dominios registrables generalmente legitimos para citar desde un sitio de empresa.
+# Solo aplica a enlaces <a href>: no vuelve confiable un <script> o <iframe> del
+# mismo dominio. Los recursos cargados se evaluan en risk_signals.evaluate_resource,
+# con prefijos exactos (TRUSTED_RESOURCE_PREFIXES); p. ej. youtube.com aqui no
+# cubre un script cualquiera de youtube.com, solo sus rutas de reproductor.
 TRUSTED_DOMAINS = {
     "facebook.com", "instagram.com", "youtube.com", "youtu.be", "linkedin.com", "twitter.com",
     "x.com", "tiktok.com", "pinterest.com", "wa.me", "whatsapp.com", "t.me", "telegram.org",

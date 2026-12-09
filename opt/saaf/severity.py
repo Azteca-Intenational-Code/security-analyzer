@@ -23,7 +23,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from risk_signals import (
-    SCRIPT, IFRAME, LINK, Signal, evaluate_resource,
+    SCRIPT, IFRAME, LINK, USER_CONTENT_CDN, Signal, evaluate_resource,
 )
 
 logger = logging.getLogger(__name__)
@@ -240,10 +240,17 @@ def classify_threat(
     elif ctx.get("is_spam_domain"):
         # Compatibilidad: contexto antiguo sin resource_url
         signals = [Signal("known_spam_domain", 3, "Dominio en la lista de spam conocidos", True)]
+
+    # --- CDN de contenido de usuario: puntuacion neutra (parte de INFO) ---
+    # Solo la suben las señales que risk_signals conserva para esas CDN; el
+    # nicho tampoco la eleva.
+    neutral = any(s.code == USER_CONTENT_CDN for s in signals)
+    if neutral:
+        base = score = 0
     score += sum(s.points for s in signals)
 
     # --- Nicho de alto riesgo (suma, ya no salta directo a CRITICAL) ---
-    if any(h in niche_lower for h in HIGH_RISK_NICHES) and threat_type in ESCALATE_IN_HIGH_RISK:
+    if not neutral and any(h in niche_lower for h in HIGH_RISK_NICHES) and threat_type in ESCALATE_IN_HIGH_RISK:
         score += NICHE_HIGH_RISK_POINTS
         signals = signals + [
             Signal("niche_high_risk", NICHE_HIGH_RISK_POINTS, f"Nicho de alto riesgo ({niche_lower})")

@@ -21,6 +21,7 @@ from . import links as lk
 from . import review_report
 from . import taxonomy as tx
 from .items import page_path, res_key
+from .review_facts import EXAMPLE_HOSTS, host_in as _host_in
 
 STATE_LABEL = {"limpio": "Sin hallazgos relevantes", "atencion": "Requiere atención",
                "comprometido": "Posible compromiso"}
@@ -45,6 +46,141 @@ def defang(url) -> str:
         host, _, rest = u.partition("/")
         return host.replace(".", "[.]") + (("/" + rest) if rest else "")
     return u
+
+
+# Dominio suelto (sin esquema): youtube.com, www.youtube.com. No va precedido de una ruta, un correo ni otra
+# etiqueta, y no sigue con más etiquetas ni con «[.]» (ya desarmado).
+_HOST_TOKEN = re.compile(r"(?<![\w.\-@/\[])((?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,24})(?![\w\-\[]|\.\w)",
+                         re.I)
+_SCHEME_URL = re.compile(r"\bhttps?://[^\s)\]»”\"'<>]+", re.I)
+SCRIPT_TYPES = ("external_script", "hidden_iframe", "obfuscated_js")
+
+
+def _res_host(resource) -> str:
+    """'youtube.com/iframe_api' -> 'youtube.com' (recursos guardados con res_key, sin esquema)."""
+    text = str(resource or "").strip().lower()
+    if "://" in text:
+        return res_key(text).split("/")[0]
+    return text.split("/")[0].split("?")[0]
+
+
+def _own_hosts(facts) -> tuple:
+    site = facts.get("site") or {}
+    host = (site.get("host") or res_key(site.get("url")).split("/")[0] or "").lower()
+    return (host[4:] if host.startswith("www.") else host,) if host else ()
+
+
+def known_hosts(facts) -> set:
+    """Dominios externos que citan los hechos: enlaces, recursos de las alertas, pendientes e historial.
+
+    Solo se toman de campos estructurados: un nombre de archivo como www-widgetapi.js nunca es un dominio.
+    Quedan fuera el dominio propio (y sus subdominios) y los example.*."""
+    ext = facts.get("external_links") or {}
+    hosts = set()
+    for key in ("legit_hosts", "confirmed_hosts", "unverified_hosts", "review_hosts"):
+        hosts.update(str(h) for h in ext.get(key) or [] if h)
+    for key in ("review_list", "unverified_list"):
+        hosts.update(str(r.get("host")) for r in ext.get(key) or [] if isinstance(r, dict) and r.get("host"))
+    for group in facts.get("groups") or []:
+        hosts.update(str(h) for h in group.get("hosts") or [] if h)
+        hosts.update(_res_host(e.get("resource")) for e in group.get("examples") or [] if isinstance(e, dict))
+    hosts.update(_res_host(p.get("resource")) for p in facts.get("pending") or [] if isinstance(p, dict))
+    history = facts.get("history") or {}
+    for text in history.get("persistent_examples") or []:
+        found = re.search(r"\(([^()\s]+)\)\s*$", str(text))  # '/pagina/ (host/ruta)'
+        if found:
+            hosts.add(_res_host(found.group(1)))
+    for text in history.get("resolved_examples") or []:
+        found = re.search(r"\(([^()\s]+)\)\s*$", str(text))  # '/pagina/ (host/ruta)'
+        if found:
+            hosts.add(_res_host(found.group(1)))
+        elif "|" in str(text):  # huella 'tipo|página|host/ruta' o 'link|host'
+            hosts.add(_res_host(str(text).rsplit("|", 1)[-1]))
+    own = _own_hosts(facts)
+    return {h.lower() for h in hosts
+            if h and "." in h and not _host_in(h.lower(), own) and not _host_in(h.lower(), EXAMPLE_HOSTS)}
+
+
+def safe_host(host, facts) -> str:
+    """Un dominio para el texto: desarmado salvo el propio y los example.*."""
+    h = str(host or "")
+    low = _res_host(h)
+    return h if _host_in(low, _own_hosts(facts)) or _host_in(low, EXAMPLE_HOSTS) else defang(h)
+
+
+def defang_hosts(text, facts) -> str:
+    """Desarma en un texto libre (análisis general, relaciones) las URL con esquema y los dominios que citan los
+    hechos, salvo el propio y los example.*. Es idempotente: lo ya desarmado no cambia."""
+    if not text:
+        return text or ""
+    hosts, own = known_hosts(facts), _own_hosts(facts)
+
+    def url(match):
+        token = match.group(0)
+        core = token.rstrip(".,;:!?")
+        host = _res_host(core)
+        if _host_in(host, own) or _host_in(host, EXAMPLE_HOSTS):
+            return token
+        return defang(core) + token[len(core):]
+
+    def bare(match):
+        token = match.group(1)
+        return defang(token) if _host_in(token.lower(), hosts) else token
+
+    return _HOST_TOKEN.sub(bare, _SCHEME_URL.sub(url, str(text)))
+
+
+def no_evidence(group) -> bool:
+    """Grupo de scripts o iframes de terceros sin ningún indicio (solo la severidad base).
+
+    Su porcentaje no es una probabilidad de malicia: el análisis general y Teams dicen «sin indicios»; el detalle
+    técnico y el dashboard conservan el %. Para reportes guardados sin la clave se deduce de sus ejemplos."""
+    if "no_evidence" in group:
+        return bool(group["no_evidence"])
+    examples = [e for e in group.get("examples") or [] if isinstance(e, dict)]
+    return (group.get("key") == "external_review" and not group.get("terms") and not group.get("code_notes")
+            and group.get("severity") not in ("HIGH", "CRITICAL") and bool(examples)
+            and all(e.get("type") in SCRIPT_TYPES for e in examples))
+
+
+def first_audit(facts) -> bool:
+    """Primera auditoría analizada de la campaña: no hay una anterior con la que comparar.
+
+    Si el historial ya trae persistentes, reabiertos o resueltos (p. ej. de una auditoría con error), no lo es."""
+    history = facts.get("history") or {}
+    s = facts.get("summary") or {}
+    return ("previous_audit_id" in history and history["previous_audit_id"] is None
+            and not any(s.get(k) for k in ("persistent", "resolved", "reopened")))
+
+
+def shown_first(facts) -> bool:
+    """Primera auditoría según el valor fijado al generar el reporte (history.first). Los reportes guardados
+    sin la clave conservan sus cifras: no se recalcula al mostrarlos."""
+    return bool((facts.get("history") or {}).get("first"))
+
+
+def _count(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
+def external_lead(ext, hosts=None) -> str:
+    """Primera frase sobre los enlaces externos: 'Ninguno de los 88 dominios externos (249 enlaces) representa
+    riesgo.' hosts: los dominios por revisar ya preparados para el texto (el análisis general los nombra)."""
+    total = ext.get("total") or 0
+    if not total:
+        return ""
+    links = ext.get("links") or 0
+    count = f" ({_count(links, 'enlace', 'enlaces')})" if links else ""
+    review, legit = ext.get("review") or 0, ext.get("legit") or 0
+    which = f" ({hosts})" if hosts else ""
+    if not review:
+        return (f"El único dominio externo{count} no representa riesgo." if total == 1
+                else f"Ninguno de los {total} dominios externos{count} representa riesgo.")
+    if review >= total:
+        return (f"El único dominio externo{count} requiere revisión{which}." if total == 1
+                else f"Los {total} dominios externos{count} requieren revisión{which}.")
+    return (f"De los {total} dominios externos{count}, {_count(review, 'requiere', 'requieren')} revisión{which} y "
+            f"{legit} no {'representa' if legit == 1 else 'representan'} riesgo.")
 
 
 def _sev_max(items):
@@ -107,6 +243,10 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
             "fixed_pages": fixed_pages[:5],
             "pending_pages": pending_pages[:5],
             "same_pattern": same_pattern,
+            # Scripts o iframes de terceros sin términos, señales, lista de spam ni huellas de código.
+            "no_evidence": cat == "external_review" and all(
+                m.get("threat_type") in SCRIPT_TYPES and not m.get("has_indicator") and not m.get("terms")
+                and not m.get("code_notes") for m in members),
             "examples": [
                 {
                     "page": page_path(m.get("page_url")),
@@ -170,7 +310,9 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
             "review_hosts": link_summary.get("review_hosts", []),
             "review_list": [
                 {"host": r["host"], "reason": r["reason"], "confidence": r["confidence"],
-                 "pages": [page_path(p) for p in r["sample_pages"][:3]]}
+                 "pages": [page_path(p) for p in r["sample_pages"][:3]],
+                 # Por qué se marcó (el informe v2 lo cita y no dice «sin indicios» de un enlace oculto o de spam).
+                 "hidden_count": int(r.get("hidden_count") or 0), "hard_bad": bool(r.get("hard_bad"))}
                 for r in review_rows[:10]
             ],
             "legit_hosts": link_summary.get("legit_hosts", [])[:30],
@@ -189,8 +331,11 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
                 for i in items if i.get("lifecycle") == hist.PERSISTENT
             ][:5],
             "new_examples": [page_path(i.get("page_url")) for i in items if i.get("lifecycle") == hist.NEW][:5],
+            # Mismo formato que los persistentes: dos recursos de una misma página no son «/a/ y 1 más».
             "resolved_examples": [
-                page_path(r.get("page_url")) or r.get("fingerprint") for r in hist_result.get("resolved", [])
+                (f"{page_path(r.get('page_url'))}" + (f" ({res_key(r['resource_url'])})" if r.get("resource_url") else ""))
+                if r.get("page_url") else r.get("fingerprint")
+                for r in hist_result.get("resolved", [])
             ][:5],
             "reopened_examples": [page_path(i.get("page_url")) for i in items if i.get("lifecycle") == hist.REOPENED][:5],
         },
@@ -204,6 +349,8 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
         "expected_languages": expected_langs,
         "ai": ai_info,
     }
+    # Se fija al generar: un reporte guardado sin la clave conserva sus cifras al volver a mostrarse.
+    facts["history"]["first"] = first_audit(facts)
     facts["important"] = is_important(facts)
     return facts
 
@@ -240,15 +387,32 @@ def _when(facts):
     return to_local_str(a.get("finished_at") or a.get("started_at")) if a else ""
 
 
-def _ext_sentence(facts):
+COMPARED = ("persistent", "resolved", "new")
+# Estado de los elementos de un grupo, en plural cuando son varios: «2 nuevos».
+LIFECYCLE_WORDS = {hist.NEW: ("nuevo", "nuevos"), hist.PERSISTENT: ("persistente", "persistentes"),
+                   hist.RESOLVED: ("resuelto", "resueltos"), hist.REOPENED: ("reabierto", "reabiertos"),
+                   hist.PENDING_AUTHORIZATION: ("pendiente de autorización", "pendientes de autorización"),
+                   hist.REMEDIATED: ("corregido por el sistema", "corregidos por el sistema")}
+SEV_WORDS = {"INFO": "informativa", "LOW": "baja", "MEDIUM": "media", "HIGH": "alta", "CRITICAL": "crítica"}
+
+
+def _statuses_text(group, first=False) -> str:
+    """'2 nuevos, 1 persistente'. En la primera auditoría «nuevo» no compara con nada: no se muestra."""
+    statuses = {k: v for k, v in (group.get("statuses") or {}).items() if k}
+    if first and set(statuses) <= {hist.NEW}:
+        return ""
+    words = lambda k, v: (LIFECYCLE_WORDS.get(k) or (hist.STATE_LABEL.get(k, k).lower(),) * 2)[v != 1]  # noqa: E731
+    return ", ".join(f"{v} {words(k, v)}" for k, v in statuses.items())
+
+
+def _legacy_ext_sentence(facts):
+    """Frase de «Enlaces externos» del reporte v1 (su redacción de siempre)."""
     e = facts["external_links"]
     if not e["total"]:
         return ""
     n = e["total"]
     s = (f"Se analizaron {n} {'enlace externo (dominio)' if n == 1 else 'enlaces externos (dominios)'}. "
          f"{e['legit']} no {'representa' if e['legit'] == 1 else 'representan'} riesgo")
-    # Punto 2: no es lo mismo "coherente con el negocio" (institucional, declarado
-    # por la campania o juzgado por la IA) que "sin indicios, pero sin verificar".
     conf, unv = e.get("confirmed", 0), e.get("unverified", 0)
     if conf and unv:
         s += (f" ({conf} {'es fuente institucional, plataforma conocida o servicio declarado' if conf == 1 else 'son fuentes institucionales, plataformas conocidas o servicios declarados'}; "
@@ -261,6 +425,29 @@ def _ext_sentence(facts):
     return s
 
 
+def _ext_sentence(facts, analysis_text=""):
+    """Frase de «Enlaces externos» del informe v2. Vacía si el análisis general ya la dice con las mismas cifras."""
+    e = facts["external_links"]
+    if not e["total"]:
+        return ""
+    review_hosts = [safe_host(h, facts) for h in e.get("review_hosts") or []]
+    from .ai_context import _join  # noqa: PLC0415 (ai_context no importa este módulo al cargarse)
+
+    covered = external_lead(e, _join(review_hosts, 3, total=e.get("review")))
+    if analysis_text and covered and covered in analysis_text:
+        return ""
+    s = external_lead(e)[:-1]
+    # Punto 2: no es lo mismo "coherente con el negocio" (institucional, declarado
+    # por la campania o juzgado por la IA) que "sin indicios, pero sin verificar".
+    conf, unv = e.get("confirmed", 0), e.get("unverified", 0)
+    if conf and unv:
+        s += (f" ({conf} {'es fuente institucional, plataforma conocida o servicio declarado' if conf == 1 else 'son fuentes institucionales, plataformas conocidas o servicios declarados'}; "
+              f"{unv} sin indicios de riesgo pero sin verificar su coherencia)")
+    elif unv and not conf:
+        s += f" ({'ninguno está verificado' if unv > 1 else 'sin verificar su coherencia'})"
+    return s + "."
+
+
 def render_text(report: dict) -> str:
     f, an = report["facts"], report["analysis"]
     if f.get("review"):
@@ -270,7 +457,7 @@ def render_text(report: dict) -> str:
         f"Campaña: {f['site']['name']} ({f['site']['url']})",
         f"Auditoría #{f['audit']['id']} — {_when(f)}   Estado: {status_heading(f)}",
     ]
-    return "\n".join(L + _technical_text(f, an))
+    return "\n".join(L + _technical_text(f, an, narrative=False))
 
 
 def _when_label(f):
@@ -293,27 +480,53 @@ def _review_text(report: dict) -> str:
             L += ["", title.upper(), "-" * 40,
                   *(("  ◦ " if review_report.nested(line) else "- ") + line for line in lines)]
     L += ["", "", "DETALLE TÉCNICO", "=" * 40]
-    return "\n".join(L + _technical_text(f, an))
+    return "\n".join(L + _technical_text(f, an, narrative=True))
 
 
-def _technical_text(f: dict, an: dict) -> list:
-    """Contenido tradicional: resumen, análisis general, grupos, enlaces externos y pendientes."""
+def _indicators(s: dict, first: bool = False) -> list:
+    """[(rótulo, valor)] del resumen: los fijos y los adicionales que no son cero (texto y HTML v2).
+
+    En la primera auditoría, persistentes, resueltos y nuevos no comparan con nada: «—»."""
+    value = lambda k: "—" if first and k in COMPARED else s[k]  # noqa: E731
+    return [(lab, value(k)) for k, lab in SUMMARY_LINES] + [(lab, value(k)) for k, lab in EXTRA_LINES if s.get(k)]
+
+
+def _analysis_text(f: dict, an: dict) -> str:
+    """Texto del análisis general con los dominios externos desarmados (también en reportes ya guardados)."""
+    return defang_hosts(an.get("text") or "", f)
+
+
+def _legacy_status(g) -> str:
+    """'Nuevo 2' (formato del reporte v1)."""
+    return ", ".join(f"{hist.STATE_LABEL.get(k, k)} {v}" for k, v in (g.get("statuses") or {}).items() if k)
+
+
+def _technical_text(f: dict, an: dict, narrative: bool = True) -> list:
+    """Contenido tradicional: resumen, análisis general, grupos, enlaces externos y pendientes.
+
+    narrative=False (reporte v1) conserva su formato; solo cambian el desarme de dominios y las etiquetas."""
     s = f["summary"]
+    first = narrative and shown_first(f)
+    text = _analysis_text(f, an)
     L = ["", "RESUMEN", "-" * 40]
-    for k, lab in SUMMARY_LINES:
-        L.append(f"  {lab}: {s[k]}")
-    for k, lab in EXTRA_LINES:
-        if s.get(k):
-            L.append(f"  {lab}: {s[k]}")
-    L += ["", "ANÁLISIS GENERAL" + (" (IA)" if an.get("ai_used") else " (automático)"), "-" * 40, an["text"]]
+    for lab, value in _indicators(s, first):
+        L.append(f"  {lab}: {value}")
+    L += ["", "ANÁLISIS GENERAL" + (" (IA)" if an.get("ai_used") else " (automático)"), "-" * 40, text]
     if an.get("relationships"):
         L.append("")
-        L += [f"  • {r}" for r in an["relationships"]]
+        L += [f"  • {defang_hosts(r, f)}" for r in an["relationships"]]
     if f["groups"]:
         L += ["", "PROBLEMAS AGRUPADOS", "-" * 40]
         for i, g in enumerate(f["groups"], 1):
-            st = ", ".join(f"{hist.STATE_LABEL.get(k, k)} {v}" for k, v in g["statuses"].items() if k)
-            L.append(f"{i}. {g['label']} — {g['items']} elemento(s) · {g['pages']} página(s) · confianza {g['confidence']}% · {g['severity']}")
+            if narrative:
+                st = _statuses_text(g, first)
+                sev = SEV_WORDS.get(g["severity"], g["severity"])
+                L.append(f"{i}. {g['label']} — {_count(g['items'], 'elemento', 'elementos')} · "
+                         f"{_count(g['pages'], 'página', 'páginas')} · confianza {g['confidence']}% · severidad {sev}")
+            else:
+                st = _legacy_status(g)
+                L.append(f"{i}. {g['label']} — {g['items']} elemento(s) · {g['pages']} página(s) · "
+                         f"confianza {g['confidence']}% · {g['severity']}")
             if st:
                 L.append(f"   Estado: {st}")
             for e in g["examples"]:
@@ -321,11 +534,14 @@ def _technical_text(f: dict, an: dict) -> list:
                 act = {"APPLIED": " [corregido]", "PENDING_AUTHORIZATION": " [pendiente de autorización]",
                        "DRY_RUN": " [simulado]", "FAILED": " [corrección fallida]"}.get(e["action"], "")
                 L.append(f"   • {e['page']}{res} ({e['confidence']}%){act}")
-    if _ext_sentence(f):
-        L += ["", "ENLACES EXTERNOS", "-" * 40, _ext_sentence(f)]
-        for r in f["external_links"]["review_list"]:
-            L.append(f"   • {defang(r['host'])} — {r['reason']}")
-        unv = f["external_links"].get("unverified_list") or []
+    ext = _ext_sentence(f, text) if narrative else _legacy_ext_sentence(f)
+    review_list = f["external_links"]["review_list"] if f["external_links"]["total"] else []
+    unv = (f["external_links"].get("unverified_list") or []) if f["external_links"]["total"] else []
+    if ext or (narrative and (review_list or unv)):
+        # Sin repetir la frase con las cifras si el análisis general ya la dice.
+        L += ["", "ENLACES EXTERNOS", "-" * 40] + ([ext] if ext else [])
+        for r in review_list:
+            L.append(f"   • {defang(r['host'])} — {defang_hosts(r['reason'], f)}")
         if unv:
             L.append("   Sin indicios de riesgo, pero sin verificar (declara los que use la campaña):")
             for r in unv[:5]:
@@ -397,7 +613,7 @@ def _html_items(lines) -> str:
 def _review_html(report: dict) -> str:
     """Informe v2 para correo: veredicto destacado, secciones narrativas y el detalle técnico al final."""
     f, an = report["facts"], report["analysis"]
-    v = review_report.verdict(f)
+    v = review_report.verdict(f, defang)
     color = LEVEL_COLOR[v["level"]]
     narrative = "".join(
         f'<h3 style="margin:22px 0 6px">{_e(title)}</h3><ul style="margin:0;padding-left:18px;line-height:1.5">'
@@ -412,20 +628,35 @@ def _review_html(report: dict) -> str:
 <div style="margin:0 0 14px;padding:10px 14px;border-left:6px solid {color};background:#F8FAFC;font-size:15px;font-weight:600;line-height:1.5;color:{color}">{_e(v['sentence'])}</div>
 {narrative}
 <h3 style="margin:28px 0 6px;padding-top:12px;border-top:1px solid #E2E8F0">Detalle técnico</h3>
-{_technical_html(f, an)}
+{_technical_html(f, an, aligned=True)}
 <hr style="border:none;border-top:1px solid #E2E8F0;margin-top:24px"><p style="font-size:11px;color:#94A3B8">Las direcciones de recursos externos se muestran desarmadas (hxxp / [.]) para evitar clics accidentales.</p>
 </body></html>"""
 
 
-def _technical_html(f: dict, an: dict) -> str:
-    """Contenido tradicional del correo: indicadores, análisis general, grupos, enlaces y pendientes."""
+def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
+    """Contenido tradicional del correo: indicadores, análisis general, grupos, enlaces y pendientes.
+
+    aligned=True (informe v2) muestra los mismos indicadores y avisos que el texto: los adicionales que no son
+    cero y «(ver el dashboard)»; el reporte v1 conserva su formato."""
     s = f["summary"]
-    tiles = "".join(
-        f'<td style="padding:10px 14px;border:1px solid #E2E8F0;text-align:center;border-radius:6px">'
-        f'<div style="font-size:22px;font-weight:700;color:#0F172A">{_e(s[k])}</div>'
-        f'<div style="font-size:11px;color:#64748B">{_e(lab)}</div></td>'
-        for k, lab in SUMMARY_LINES
-    )
+    first = aligned and shown_first(f)
+    text = _analysis_text(f, an)
+    if aligned:
+        tiles_html = '<div style="margin:0 -3px">' + "".join(
+            f'<div style="display:inline-block;vertical-align:top;margin:3px;padding:10px 14px;min-width:96px;'
+            f'border:1px solid #E2E8F0;border-radius:6px;text-align:center">'
+            f'<div style="font-size:22px;font-weight:700;color:#0F172A">{_e(value)}</div>'
+            f'<div style="font-size:11px;color:#64748B">{_e(lab)}</div></div>'
+            for lab, value in _indicators(s, first)
+        ) + "</div>"
+    else:
+        tiles = "".join(
+            f'<td style="padding:10px 14px;border:1px solid #E2E8F0;text-align:center;border-radius:6px">'
+            f'<div style="font-size:22px;font-weight:700;color:#0F172A">{_e(value)}</div>'
+            f'<div style="font-size:11px;color:#64748B">{_e(lab)}</div></td>'
+            for lab, value in _indicators(s, first)[:len(SUMMARY_LINES)]
+        )
+        tiles_html = f'<table style="border-collapse:separate;border-spacing:6px"><tr>{tiles}</tr></table>'
     rows = ""
     for g in f["groups"]:
         ex = "".join(
@@ -434,10 +665,12 @@ def _technical_html(f: dict, an: dict) -> str:
             + f' <span style="color:#64748B">({_e(e["confidence"])}%)</span></li>'
             for e in g["examples"]
         )
-        st = ", ".join(f"{_e(hist.STATE_LABEL.get(k, k))} {_e(v)}" for k, v in g["statuses"].items() if k)
+        st = _e(_statuses_text(g, first) if aligned else _legacy_status(g))
+        # Sin estado no queda un <br><span> vacío bajo el rótulo.
+        state = f'<br><span style="color:#64748B;font-size:12px">{st}</span>' if st else ""
         rows += (
             f'<tr><td style="padding:8px;border-bottom:1px solid #E2E8F0;vertical-align:top">'
-            f'<b>{_e(g["label"])}</b><br><span style="color:#64748B;font-size:12px">{st}</span></td>'
+            f'<b>{_e(g["label"])}</b>{state}</td>'
             f'<td style="padding:8px;border-bottom:1px solid #E2E8F0;text-align:center">{_e(g["items"])}<br>'
             f'<span style="font-size:11px;color:#64748B">{_e(g["pages"])} pág.</span></td>'
             f'<td style="padding:8px;border-bottom:1px solid #E2E8F0;text-align:center">{_e(g["confidence"])}%</td>'
@@ -449,19 +682,22 @@ def _technical_html(f: dict, an: dict) -> str:
         '<th style="padding:8px">Problema</th><th style="padding:8px">Elementos</th><th style="padding:8px">Confianza</th>'
         f'<th style="padding:8px">Ejemplos</th></tr>{rows}</table>'
     ) if rows else ""
-    ext = _ext_sentence(f)
+    ext = _ext_sentence(f, text) if aligned else _legacy_ext_sentence(f)
     ext_html = ""
-    if ext:
-        li = "".join(f"<li><code>{_e(defang(r['host']))}</code> — {_e(r['reason'])}</li>" for r in f["external_links"]["review_list"])
-        unv = f["external_links"].get("unverified_list") or []
+    review_list = f["external_links"]["review_list"] if f["external_links"]["total"] else []
+    unv = (f["external_links"].get("unverified_list") or []) if f["external_links"]["total"] else []
+    if ext or (aligned and (review_list or unv)):
+        li = "".join(f"<li><code>{_e(defang(r['host']))}</code> — {_e(defang_hosts(r['reason'], f))}</li>"
+                     for r in review_list)
         unv_html = ""
         if unv:
             ul = "".join(f"<li><code>{_e(defang(r['host']))}</code> — {_e(r['links'])} enlace(s)</li>" for r in unv[:5])
             if f["external_links"].get("unverified", 0) > 5:
-                ul += f"<li>… y {_e(f['external_links']['unverified'] - 5)} más</li>"
+                more = " (ver el dashboard)" if aligned else ""
+                ul += f"<li>… y {_e(f['external_links']['unverified'] - 5)} más{more}</li>"
             unv_html = ('<p style="color:#64748B;font-size:13px;margin:8px 0 2px">Sin indicios de riesgo, pero sin '
                         f'verificar su coherencia con el negocio:</p><ul>{ul}</ul>')
-        ext_html = (f'<h3 style="margin:22px 0 6px">Enlaces externos</h3><p>{_e(ext)}</p>'
+        ext_html = ('<h3 style="margin:22px 0 6px">Enlaces externos</h3>' + (f"<p>{_e(ext)}</p>" if ext else "")
                     + (f"<ul>{li}</ul>" if li else "") + unv_html)
     pend_html = ""
     if f["pending"]:
@@ -471,11 +707,11 @@ def _technical_html(f: dict, an: dict) -> str:
         pend_html = (f'<h3 style="margin:22px 0 6px">⏳ Pendientes de autorización</h3><ul>{li}</ul>'
                      f'<p style="font-size:12px;color:#64748B">Autoriza o rechaza desde el dashboard (🧠 Auditoría IA)'
                      + (f': {_e(dash)}' if dash else '.') + '</p>')
-    rel = "".join(f"<li>{_e(r)}</li>" for r in an.get("relationships", []))
+    rel = "".join(f"<li>{_e(defang_hosts(r, f))}</li>" for r in an.get("relationships", []))
     note = f'<p style="font-size:12px;color:#94A3B8">Nota: {_e(an["error_human"])}</p>' if an.get("error_human") else ""
-    return f"""<table style="border-collapse:separate;border-spacing:6px"><tr>{tiles}</tr></table>
+    return f"""{tiles_html}
 <h3 style="margin:22px 0 6px">Análisis general {'(IA)' if an.get('ai_used') else '(automático)'}</h3>
-<p style="line-height:1.5">{_e(an['text'])}</p>{('<ul>' + rel + '</ul>') if rel else ''}
+<p style="line-height:1.5">{_e(text)}</p>{('<ul>' + rel + '</ul>') if rel else ''}
 {groups_html}{ext_html}{pend_html}{note}"""
 
 
@@ -492,13 +728,13 @@ def teams_lines(report: dict) -> list:
          f"{STATE_LABEL[f['site_state']]} · Auditoría #{f['audit']['id']} · {_when(f)}", ""]
     for k, lab in SUMMARY_LINES:
         L.append(f"• {lab}: {s[k]}")
-    L += ["", "Análisis general" + (" (IA)" if an.get("ai_used") else ""), an["text"][:1400]]
+    L += ["", "Análisis general" + (" (IA)" if an.get("ai_used") else ""), _analysis_text(f, an)[:1400]]
     if f["groups"]:
         L += ["", "Problemas agrupados"]
         for g in f["groups"][:8]:
             ex = ", ".join(e["page"] for e in g["examples"][:2] if e["page"])
             L.append(f"• {g['label']}: {g['items']} elemento(s), confianza {g['confidence']}%" + (f" — ej. {ex}" if ex else ""))
-    ext = _ext_sentence(f)
+    ext = _legacy_ext_sentence(f)
     if ext:
         L += ["", ext]
     if f["pending"]:
@@ -528,7 +764,7 @@ def _review_teams_lines(report: dict) -> list:
     parts = review_report.sections(f, _teams_resource)
     checked, (changes_title, changes), details = parts[0][1], parts[1], parts[2][1]
     head = [f"SAAF Pro — {f['site']['name']}", f"Auditoría #{f['audit']['id']} · {_when_label(f)}", "",
-            review_report.verdict(f)["sentence"]]
+            review_report.verdict(f, _teams_resource)["sentence"]]
     dash = os.environ.get("SAAF_DASHBOARD_URL", "")
     actions = review_report.action_lines(f, _teams_resource, max_chars=TEAMS_ACTION_CHARS)
     tail = ["", "Acciones en WordPress: " + " ".join(actions), "",
@@ -539,13 +775,17 @@ def _review_teams_lines(report: dict) -> list:
     if signals:
         # Lo primero tras el veredicto: qué se encontró.
         optional.append(["", *("• " + line for line in signals)])
-    optional.append(["", "Qué revisé", *("• " + line for line in checked[:4])])
+    alerts = review_report.alert_lines(f, _teams_resource, 3)
+    if alerts:
+        # Qué marcó el analizador base y dónde, antes del alcance de la revisión.
+        optional.append(["", *("• " + line for line in alerts)])
+    scope = [line for line in checked if line not in alerts]
+    optional.append(["", "Qué revisé", *("• " + line for line in scope[:4])])
     if changes:
         optional.append(["", changes_title, *("• " + line for line in changes[:3])])
     if details:
-        count = review.get("editorial_count") or 0
-        noun = "observación editorial" if count == 1 else "observaciones editoriales"
-        optional.append(["", f"Detalles menores (no son malware): {count} {noun} en el informe completo."])
+        optional.append(["", "Detalles menores (no son malware): "
+                         + review_report.details_summary(review, _teams_resource)])
     used = sum(len(line) + 1 for line in head + tail)
     body = []
     for line in (line for block in optional for line in block):

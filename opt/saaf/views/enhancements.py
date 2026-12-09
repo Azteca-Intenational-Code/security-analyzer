@@ -240,7 +240,8 @@ def _tab_reports(sites):
     for key, lbl in (("new_examples", "🆕 Nuevos"), ("persistent_examples", "♻️ Persistentes"),
                      ("reopened_examples", "🔁 Reabiertos"), ("resolved_examples", "✅ Resueltos")):
         if h.get(key):
-            st.markdown(f"**{lbl}:** " + _esc(", ".join(h[key])))
+            # Los ejemplos citan recursos de terceros '/pagina/ (host/ruta)': se muestran desarmados.
+            st.markdown(f"**{lbl}:** " + _esc(reporting.defang_hosts(", ".join(h[key]), f)))
     if s.get("unverified"):
         st.caption(f"{s['unverified']} hallazgo(s) no aparecieron esta vez pero no se pudo verificar la página, "
                    "así que no se cuentan como resueltos.")

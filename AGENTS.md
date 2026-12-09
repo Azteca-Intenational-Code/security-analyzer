@@ -23,13 +23,13 @@ La ruta de Chrome es un ejemplo ajustable. Con Chromium gestionado por Puppeteer
 
 La inspección de URLs con Search Console requiere acceso a la propiedad y credenciales de aplicación de Google con permiso de lectura de Webmasters. Una cuenta de servicio puede usar `GOOGLE_APPLICATION_CREDENTIALS` con una ruta de credenciales fuera de Git. La búsqueda por términos usa la primera página orgánica de SerpApi si hay términos en la campaña y `SAAF_SERPAPI_KEY` en el entorno. Ambas fuentes son opcionales y muestran el resultado disponible o el motivo de la limitación. WordPress se consulta por REST público para obtener fechas. Las credenciales de remediación pertenecen a su integración independiente.
 
-El grafo de `enhancements/review_graph.py` lleva el inventario, metadatos, alcance, capturas, señales, comparación, Google opcional, revisión editorial y persistencia. El HTML vive en memoria. La tabla `enh_review_snapshots` conserva la evidencia por `audit_id`, y `enhancements/review_report.py` provee los hechos para el reporte versión 2. El reporte tradicional está disponible para las campañas con el informe detallado desactivado. El flujo guarda la evidencia al completar el grafo. Los campos nuevos en la salida de Chromium se solicitan mediante `--review-evidence`. Sin esa opción, la salida del scraper mantiene el contrato tradicional. Con ella añade `review`, que incluye zonas, enlaces con región, visibilidad y sección, última llamada a la acción, extractos, huellas por zona y `css_gaps`.
+El grafo de `enhancements/review_graph.py` lleva el inventario, metadatos, alcance, capturas, comprobación de destinos internos (nodo `targets`, entre capturas y análisis), señales, comparación, Google opcional, revisión editorial y persistencia. El HTML vive en memoria. La tabla `enh_review_snapshots` conserva la evidencia por `audit_id`, y `enhancements/review_report.py` provee los hechos para el reporte versión 2. El reporte tradicional está disponible para las campañas con el informe detallado desactivado. El flujo guarda la evidencia al completar el grafo. Los campos nuevos en la salida de Chromium se solicitan mediante `--review-evidence`. Sin esa opción, la salida del scraper mantiene el contrato tradicional. Con ella añade `review`, que incluye zonas, enlaces con región, visibilidad y sección, última llamada a la acción, extractos, huellas por zona y `css_gaps`.
 
 Si el grafo falla con una excepción ajena a la cancelación, la auditoría sigue por el camino tradicional con `COMPLETED_WITH_WARNINGS` y sin snapshot. Un fallo al leer la configuración del informe solo queda en el log. Una auditoría `FAILED` con evidencia genera un reporte marcado `diagnostic`, que no se usa como revisión anterior ni como último reporte programado.
 
 ### Informe narrativo (versión 2)
 
-`review_report.py` convierte los hechos en el informe del ejemplo de referencia. El correo, el dashboard y Teams comparten veredicto y secciones, en este orden: veredicto, **Qué revisé**, **Cambios respecto a la revisión anterior**, **Detalles menores (no son malware)**, **Acciones en WordPress** y **Fuentes**. Debajo queda el detalle técnico tradicional. Teams resume el veredicto, hasta tres señales y las acciones, y remite al dashboard. Los reportes versión 1 conservan sus textos.
+`review_report.py` convierte los hechos en el informe del ejemplo de referencia. El correo, el dashboard y Teams comparten veredicto y secciones, en este orden: veredicto, **Qué revisé**, **Cambios respecto a la revisión anterior**, **Detalles menores (no son malware)**, **Acciones en WordPress** y **Fuentes**. Debajo queda el detalle técnico tradicional. Teams resume el veredicto, hasta tres señales y las acciones, y remite al dashboard. Los reportes versión 1 conservan su formato y sus frases. Solo reciben las correcciones de hechos que comparten con la versión 2, a través de `ai_context.fallback_analysis` y `reporting`: dominios desarmados, «y N más» con el total real, la frase de primera auditoría y la concordancia. Las funciones compartidas distinguen la versión con `narrative`.
 
 - **Veredicto** (`verdict()`): ✅ limpio, 🟠 requiere revisión, ⚠️ revisión incompleta, 🔴 comprometido. ✅ exige todas estas condiciones:
   - Ninguna señal de seguridad.
@@ -38,9 +38,41 @@ Si el grafo falla con una excepción ajena a la cancelación, la auditoría sigu
   - Sitemaps de páginas y posts legibles.
   - Ninguna URL del sitio para la búsqueda de spam en Google.
 
-  Una ruta vigilada que no carga no impide ✅. Si la ruta carga, o redirige dentro de sí misma, cuenta como señal.
+  Una ruta vigilada que no carga no impide ✅. Si la ruta carga, o redirige dentro de sí misma, cuenta como señal. Un enlace interno que redirige fuera del sitio hacia un dominio de spam conocido o con términos del tema cuenta como `offsite_redirect`. Uno que redirige a una ruta vigilada cuenta como `watched_link`; los dos usan la región `link_redirect`. Un destino fuera del sitio sin indicios solo deja una nota neutra en **Qué revisé**.
+
+  Un script de un dominio no declarado en la campaña y sin indicios deja 🟠. El veredicto lo explica y propone declararlo en **Campañas → IA → Servicios de terceros**. Esa propuesta, y la frase «sin indicios de spam», solo aparecen si `reporting.no_evidence(group)` lo confirma y ningún host del grupo está en las señales de la revisión. Con enlaces ocultos o un dominio de la lista de spam, el informe cita el motivo.
 - **Cambios**: sitemaps y autores respecto a la revisión anterior. También lotes de modificaciones agrupados por proximidad: masivos en el mismo segundo, manuales o sueltos. Cada lote indica la hora local y la UTC, si fue de madrugada y cuántas URL del lote se revisaron. Las fechas sin hora no producen afirmaciones horarias.
-- **Detalles menores**: enlaces de relleno (`example.*`) o vacíos, anclas que no coinciden con su destino y texto que no corresponde al título. No cambian el veredicto.
+- **Detalles menores**: no cambian el veredicto. Empiezan por los enlaces rotos (destinos internos con 404 o 410) y las redirecciones internas. Siguen los códigos editoriales, en el orden de `EDITORIAL_RANK`:
+  - `placeholder_text`: texto de relleno, como lorem ipsum.
+  - `unclosed_link`: un `<a>` sin cerrar, incluido el mismo bloque repetido en varias páginas.
+  - `title_mismatch`: el título SEO nombra otra página.
+  - `placeholder_link`: destino de ejemplo (`example.*`).
+  - `image_links_without_alt`: imágenes enlazadas sin texto alternativo, agrupadas por galería.
+  - `empty_link`: enlace sin texto. En el cuerpo solo lo nombra otro enlace con texto del cuerpo.
+  - `anchor_mismatch`: el ancla no coincide con su destino.
+  - `topic_mismatch`: el texto no corresponde al título.
+
+  `anchor_mismatch` no se marca:
+  - hacia destinos rotos o que salen del sitio;
+  - si el ancla contiene la entidad del último segmento del slug;
+  - si el destino es un post sin captura y el ancla no nombra un lugar del sitio.
+
+  Una redirección se compara con el documento final (`redirected_to`). Teams suma por página las unidades del mismo tipo.
+- **Destinos internos** (`review_sources.check_internal_targets`): se comprueban los `href` internos visibles que no están en el inventario. Como máximo hace `TARGET_LIMIT` = 20 GET con `stream=True` y sin leer el cuerpo, con la pausa de `CRAWL_DELAY` entre peticiones.
+  - Sigue la cadena interna hasta 3 saltos, con un plazo de 45 s.
+  - Un 429, un 503 con `Retry-After` o tres fallos de red seguidos detienen la comprobación (`stopped`).
+  - Solo 404 y 410 cuentan como `missing`.
+  - Solo recomienda actualizar los enlaces hacia el destino final si ese final dio `ok`.
+  - Si el nodo falla, el informe lo indica y la revisión sigue.
+  - El resultado va en la clave `internal_targets` del snapshot: `status`, `limit`, `candidates`, `checked`, `skipped`, `stopped` y `results`. Cada resultado lleva `url`, `pages`, `links`, `status`, `final_status`, `final_url`, `final_http` y `redirected_to`. No se suma a `editorial_count`.
+- **Claves aditivas** de snapshot y reporte (los consumidores toleran su ausencia en reportes antiguos):
+  - En los registros de sitemaps: `final_url` y `redirects`, y el estado `redirected_outside`.
+  - `sitemap_timeline.undated_urls` y `compact.blog_has_sitemap_posts`.
+  - `history.first`.
+  - `hidden_count` y `hard_bad` en `external_links.review_list`.
+  - `groups[].no_evidence`.
+
+  «Sin cambios en los últimos N días» exige todas las URL fechadas y un inventario sin truncar, o bien posts y páginas leídos en WordPress. Si una lectura de WordPress falla, el informe nombra el tipo afectado y su HTTP. Sobre los demás tipos sí afirma la ausencia de ediciones.
 - **Acciones**: se leen de `enh_remediations` con `remediation.audit_actions()`. Las aplicadas, simuladas, pendientes y fallidas se presentan por separado. Las acciones sin efecto (`noop`), como una entrada que ya estaba en la papelera, no cuentan como correcciones. Una acción fallida que pudo escribir no se presenta como «No modifiqué nada». Las señales de la revisión no crean remediaciones: la sección refleja lo que registró el motor existente.
 - El texto del sitio es dato no confiable. Sus URL salen desarmadas (`hxxps://`) en el texto, el HTML, el dashboard y Teams, salvo `example.*`.
 
@@ -55,21 +87,41 @@ La prueba de Python usa SQLite temporal, dos auditorías simuladas y el recorrid
 
 Para repetir las pruebas HTTP con la simulación local, iniciar `postman simulation run postman/simulations/saaf-review/saaf-review.sim.yaml --port 43182 --no-history` en otra terminal. Fijar `$env:SAAF_POSTMAN_PORT = '43182'` y ejecutar la misma suite Python. El contexto de la simulación documenta las respuestas observadas.
 
-Resultado al 2026-12-09 (Windows, Python 3.11.13, Node 18.20.4, sin cambios confirmados en Git):
+Resultado al 2026-12-09, después del commit `f811e84` y con las correcciones de la prueba real sin confirmar (Windows, Python 3.11.13, Node 18.20.4):
 
-- Python: 35 OK y 1 omitida sin la simulación; 36 OK con la simulación de Postman.
+- `test_review_langgraph.py`: 75 OK y 1 omitida sin la simulación; 76 OK con la simulación de Postman.
+- `test_trusted_players.py` y `test_cdn_scripts.py`: 8 OK.
 - Node: 5/5.
+- Líneas base sin cambios: fase 1 da 33 OK / 3 FAIL y la selección de fase 5, 83 OK / 1 FAIL. `t_orch_*` da 43 OK / 0 FAIL con `SAAF_ENHANCEMENTS=0` y `=1`, y la UI, 2 OK / 6 FAIL.
+
+**Prueba con un sitio real** (chicagotopmaids.com, WordPress con Elementor, 2026-12-09). Fue de solo lectura, con GET públicos y sin login. Usó una BD temporal en `opt/saaf/logs/prueba-real/`, ignorada por Git, sin IA y sin envíos.
+
+1. Primera auditoría, antes de las correcciones: 🟠 por los scripts de la API de YouTube. Ese resultado era un falso positivo.
+2. Contraste de la primera con el sitio:
+   - Cobertura, fechas y ausencia de spam eran correctas.
+   - Faltaban 8 destinos internos 404.
+   - 282 anclas marcadas, casi todas falsos positivos.
+   - El lorem ipsum se describía como «tema distinto».
+   - Había cifras falsas en el detalle técnico y dominios sin desarmar.
+3. Segunda auditoría (10 min, 49 URL):
+   - ✅ con los scripts de YouTube como INFO. El hash de `s/player/` había cambiado entre auditorías.
+   - Destinos internos: 10 de 10 comprobados, 8 con 404 y 2 redirecciones 301.
+   - 5 detalles editoriales reales: relleno, galería sin `alt`, enlace sin cerrar, título SEO de otra página y enlace vacío.
+   - Cambios en 30 días, Google sin configurar y ningún dominio sin desarmar.
+4. Las copias responsivas de Elementor ocultas en escritorio no cuentan como enlaces. La cifra que importa es la de Chromium a 1366×900, no la del HTML crudo.
 
 El scraper y la prueba de Node respetan `PUPPETEER_EXECUTABLE_PATH`. Si Puppeteer informa `Could not find Chrome (ver. …)` porque su caché tiene otra versión, apuntar la variable a un Chrome instalado en lugar de descargar otro navegador.
 
 Límites conocidos del informe:
 
 - Teams muestra «14: 40» en lugar de «14:40». `teams_browser.sanitize_line` inserta un espacio después de los dos puntos.
-- Las heurísticas no se han contrastado con un sitio real:
-  - región del cuerpo en temas sin `<main>`;
-  - extracto sin título ni metadatos;
-  - ancla frente a destino por slug;
-  - tema frente a título.
+- Las heurísticas se contrastaron con un solo sitio real (Elementor). Siguen sin contrastar:
+  - la región del cuerpo en temas sin `<main>`;
+  - el extracto sin título ni metadatos;
+  - la regla de entidades del ancla cuando dos lugares comparten una palabra («The Loop» → /west-loop/);
+  - el tema frente al título;
+  - la caché del léxico de lugares en sitios muy grandes.
+- La comprobación de destinos internos aplica su plazo de 45 s entre saltos. Dentro de cada petición solo rige `REQUEST_TIMEOUT` por lectura.
 - Los cambios de `scraper.js` para `css_gaps` y para el campo `url` no tienen prueba automática. Requieren el scraper real.
 - Al reenviar un reporte guardado en `enh_reports` no se recalcula el estado de sus acciones. El informe versión 2 no tiene PDF.
 
@@ -134,7 +186,7 @@ Esta fotografía no sustituye revisar el código actual. Al actualizarla, indica
 | `wordpress.py`, `remediation.py` | Cliente WordPress, decisiones, autorización, aplicación y reversión |
 | `reporting.py`, `distribution.py`, `teams_browser.py` | Reportes, SMTP y publicación/verificación en Teams con Playwright |
 | `schedule.py` | Calendarios de auditorías y reportes por campaña |
-| `review_graph.py`, `review_sources.py` | Grafo LangGraph del informe detallado; sitemaps, WordPress REST, Google y capturas (rama `feature/informe-langgraph`) |
+| `review_graph.py`, `review_sources.py` | Grafo LangGraph del informe detallado; sitemaps, WordPress REST, Google, capturas y destinos internos (rama `feature/informe-langgraph`) |
 | `review_facts.py`, `review_report.py` | Señales, cobertura y comparación; veredicto y secciones del informe narrativo versión 2 |
 
 `views/enhancements.py` expone Reportes, Autorizaciones, Campañas, Alertas omitidas y General. Los imports principales son módulos sueltos (`from database import ...`), con ajustes manuales de `sys.path`; no convertirlos en paquete durante una tarea ajena a esa refactorización.
@@ -157,6 +209,8 @@ Esta fotografía no sustituye revisar el código actual. Al actualizarla, indica
 - **Estados de auditoría:** `PENDING`, `RUNNING`, `COMPLETED`, `COMPLETED_WITH_WARNINGS`, `FAILED`, `CANCELLED`. Usar `audit_state.py`; no sustituirlos por etiquetas locales. Un hallazgo no implica que la ejecución haya fallado.
 - **Cierre y latidos:** no sobrescribir estados terminales; conservar cancelación, watchdog y actualización de las auditorías en cola. Un proceso fallido debe dejar un motivo explícito.
 - **Severidad:** `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`. Usar normalizadores existentes para valores heredados en español. No duplicar el cálculo de señales en las vistas.
+  - Los recursos cargados se evalúan con prefijos exactos de `risk_signals.TRUSTED_RESOURCE_PREFIXES`. Incluyen la API del reproductor de YouTube (`iframe_api`, `player_api`, `s/player/`) y `player.vimeo.com/api/`. `links.TRUSTED_DOMAINS` solo se aplica a enlaces `<a href>`.
+  - Un `<script>` de una CDN de contenido de usuario (`USER_CONTENT_CDNS`: jsDelivr, unpkg, Cloud Storage y Firebase) recibe puntuación neutra (`user_content_cdn`, INFO). Solo sube de nivel con `CDN_ESCALATION_SIGNALS`. Pruebas: `tests/test_trusted_players.py` y `tests/test_cdn_scripts.py`.
 - **URLs:** reutilizar `url_utils.py`. La coincidencia exige límites de dominio y segmento de ruta; `example.com` no incluye `example.com.evil` ni `notexample.com`.
 - **Persistencia:** SQLite con WAL, claves foráneas y transacciones mediante `database.get_conn()`. `database.SCHEMA_VERSION = 2`, con `PRAGMA user_version`; las extensiones tienen tablas `enh_*` en la misma BD. Probar migraciones con `tests/fixtures/legacy_v1.sql`.
 - **Tiempo:** guardar timestamps en UTC y presentar/programar en `America/Bogota` mediante las utilidades existentes.

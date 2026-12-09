@@ -348,12 +348,13 @@ def validate_analysis(text: str, facts: dict):
     return True, ""
 
 
-def write_analysis(facts: dict):
+def write_analysis(facts: dict, narrative: bool = None):
     """
     Devuelve {'text','relationships','site_state','ai_used','error','error_human'}.
     Si la IA no esta disponible o su texto no pasa la validacion, usa el analisis deterministico.
+    narrative: el reporte será el informe v2 (ver fallback_analysis).
     """
-    fb = fallback_analysis(facts)
+    fb = fallback_analysis(facts, narrative)
     out = {"text": fb["text"], "relationships": fb["relationships"], "site_state": fb["site_state"],
            "ai_used": False, "error": None, "error_human": None}
     body = json.dumps(facts, ensure_ascii=False)
@@ -368,15 +369,22 @@ def write_analysis(facts: dict):
     if not analysis:
         out.update(error="invalid_response", error_human="La IA devolvió un análisis vacío o inválido; se usó el análisis automático.")
         return out
+    from .reporting import defang, defang_hosts
+
     ok, why = validate_analysis(analysis, facts)
     if not ok:
         log.warning("Análisis de IA descartado: %s", why)
+        # La nota del reporte cita lo inventado: el dominio o la URL van desarmados (las rutas quedan igual).
+        why = re.sub(r"(?<=: ).+$", lambda m: defang(m.group(0)), why)
         out.update(error="unverified", error_human=f"El análisis de la IA citaba datos que no están en la auditoría ({why}); se usó el análisis automático.")
         return out
+
     state = str(data.get("site_state") or "").lower()
     rel = [_clip(r, 220) for r in (data.get("relationships") or []) if isinstance(r, str)][:3]
-    out.update(text=analysis, ai_used=True,
-               relationships=rel or fb["relationships"],
+    # Después de validar: solo se desarman las URL y los dominios que están en los hechos (nunca nombres de
+    # archivo como www-widgetapi.js); el dominio propio y los example.* quedan igual.
+    out.update(text=defang_hosts(analysis, facts), ai_used=True,
+               relationships=[defang_hosts(r, facts) for r in rel] or fb["relationships"],
                site_state=state if state in ("limpio", "atencion", "comprometido") else fb["site_state"])
     return out
 
@@ -384,12 +392,14 @@ def write_analysis(facts: dict):
 # ------------------------------------------------------------------
 # Analisis deterministico (sin IA): tambien concreto, nunca generico
 # ------------------------------------------------------------------
-def _join(items, n=3):
+def _join(items, n=3, total=None):
+    """a, b, c y N más. total: cuántos hay de verdad cuando la lista llega recortada (los hechos guardan 30)."""
     items = list(dict.fromkeys(i for i in items if i))  # sin repetidos, conservando el orden
     shown = items[:n]
     s = ", ".join(shown)
-    if len(items) > n:
-        s += f" y {len(items) - n} más"
+    rest = max(total or 0, len(items)) - len(shown)
+    if shown and rest > 0:
+        s += f" y {rest} más"
     return s
 
 
@@ -412,25 +422,29 @@ def _conf_word(c) -> str:
     return "alta" if c >= 85 else "media" if c >= 60 else "baja"
 
 
-def _findings_sentence(g: dict) -> str:
-    """Que se encontro concretamente en un grupo: terminos, dominios y huellas de codigo."""
+def _findings_sentence(g: dict, facts: dict = None) -> str:
+    """Que se encontro concretamente en un grupo: terminos, dominios (desarmados) y huellas de codigo."""
+    from .reporting import safe_host
+
     bits = []
     if g.get("terms"):
         bits.append(f"términos asociados a {_join_and(g['terms'], 4)}")
     if g.get("hosts"):
-        hosts = _join_and(g["hosts"], 3)
+        hosts = _join_and([safe_host(h, facts or {}) for h in g["hosts"]], 3)
         bits.append(f"el dominio {hosts}" if len(g["hosts"]) == 1 else f"dominios como {hosts}")
     if not bits:
         return ""
     txt = ", además de ".join(bits).replace("además de el ", "además del ")  # de + el = del
-    return f"Entre los hallazgos de «{g['label']}» aparecen {txt}."
+    # El verbo concuerda con el primer sujeto: «aparece el dominio», «aparecen términos / dominios».
+    verb = "aparece" if not g.get("terms") and len(g["hosts"]) == 1 else "aparecen"
+    return f"Entre los hallazgos de «{g['label']}» {verb} {txt}."
 
 
 def _code_sentence(groups: list) -> str:
     """Huellas de cargador malicioso encontradas en el codigo (lo mas grave que se puede detectar sin IA)."""
     for g in groups:
         if g.get("code_notes"):
-            ex = _join([e["page"] for e in g["examples"] if e.get("page")], 2)
+            ex = _join([e["page"] for e in g["examples"] if e.get("page")], 2, total=g.get("pages"))
             return (f"El código revisado{f' en {ex}' if ex else ''} "
                     f"{_join_and(g['code_notes'], 3)}, un comportamiento propio de un cargador malicioso "
                     f"y no de un script legítimo.")
@@ -446,23 +460,57 @@ def _pattern_sentence(groups: list) -> str:
         quien = "Estos elementos" if i == 0 else f"Los elementos de «{g['label']}»"
         donde = f"están repartidos en {_plural(g['pages'], 'página', 'páginas distintas')}"
         if i != 0:
-            ex = _join([e["page"] for e in g["examples"] if e.get("page")], 3)
+            ex = _join([e["page"] for e in g["examples"] if e.get("page")], 3, total=g.get("pages"))
             donde += f" ({ex})" if ex else ""
         return (f"{quien} {donde} y comparten los mismos indicadores, lo que indica que probablemente "
                 f"pertenecen al mismo patrón de spam SEO o inyección y no a hallazgos sueltos.")
     return ""
 
 
-def _ext_parts(ext: dict) -> list:
-    """Enlaces externos (punto 2): cuantos no son alerta, y con que respaldo."""
+def _ext_parts(ext: dict, facts: dict = None) -> list:
+    """Enlaces externos (punto 2): cuantos no son alerta, y con que respaldo. Los dominios van desarmados y
+    «y N más» cuenta los que hay de verdad, aunque los hechos guarden solo los 30 primeros."""
+    from .reporting import external_lead, safe_host
+
     if not ext.get("total"):
         return []
+    shown = lambda key: [safe_host(h, facts or {}) for h in ext.get(key) or []]  # noqa: E731
+    out = [external_lead(ext, _join(shown("review_hosts"), 3, total=ext.get("review")))]
+    conf, unv = ext.get("confirmed", 0), ext.get("unverified", 0)
+    conf_ex = _join(shown("confirmed_hosts"), 3, total=conf)
+    unv_ex = _join(shown("unverified_hosts"), 3, total=unv)
+    if conf and unv:
+        lead = "De ellos" if not ext.get("review") else "De los que no representan riesgo"
+        out.append(f"{lead}, {_plural(conf, 'es una fuente institucional', 'son fuentes institucionales')}, "
+                   f"plataforma{'' if conf == 1 else 's'} conocida{'' if conf == 1 else 's'} o servicio{'' if conf == 1 else 's'} "
+                   f"declarado{'' if conf == 1 else 's'} por la campaña{f' (p. ej. {conf_ex})' if conf_ex else ''}, "
+                   f"y {_plural(unv, 'no muestra indicios', 'no muestran indicios')} de riesgo, aunque su coherencia con el "
+                   f"negocio no se ha verificado{f' ({unv_ex})' if unv_ex else ''}.")
+    elif conf:
+        out.append(f"{_plural(conf, 'es una fuente institucional, una plataforma conocida o un servicio declarado', 'son fuentes institucionales, plataformas conocidas o servicios declarados')} "
+                   f"por la campaña{f' (p. ej. {conf_ex})' if conf_ex else ''}.")
+    elif unv:
+        out.append(f"{_plural(unv, 'no muestra indicios', 'no muestran indicios')} de riesgo, pero su coherencia con la "
+                   f"actividad del sitio no se ha verificado{f' ({unv_ex})' if unv_ex else ''}: conviene revisarlos a mano "
+                   f"o declarar los que sean servicios de la campaña.")
+    return out
+
+
+def _legacy_ext_parts(ext: dict, facts: dict = None) -> list:
+    """Enlaces externos del reporte v1, con su redacción de siempre; los dominios van desarmados y «y N más»
+    cuenta los que hay de verdad."""
+    from .reporting import safe_host
+
+    if not ext.get("total"):
+        return []
+    shown = lambda key: [safe_host(h, facts or {}) for h in ext.get(key) or []]  # noqa: E731
     out = [f"Se analizaron {_plural(ext['total'], 'dominio externo', 'dominios externos')}: "
            f"{_plural(ext['legit'], 'no representa', 'no representan')} riesgo"
            + (f" y {_plural(ext['review'], 'requiere revisión', 'requieren revisión')} "
-              f"({_join(ext['review_hosts'], 3)})." if ext.get("review") else ".")]
+              f"({_join(shown('review_hosts'), 3, total=ext['review'])})." if ext.get("review") else ".")]
     conf, unv = ext.get("confirmed", 0), ext.get("unverified", 0)
-    conf_ex, unv_ex = _join(ext.get("confirmed_hosts", []), 3), _join(ext.get("unverified_hosts", []), 3)
+    conf_ex = _join(shown("confirmed_hosts"), 3, total=conf)
+    unv_ex = _join(shown("unverified_hosts"), 3, total=unv)
     if conf and unv:
         out.append(f"De los que no representan riesgo, {_plural(conf, 'es una fuente institucional', 'son fuentes institucionales')}, "
                    f"plataforma{'' if conf == 1 else 's'} conocida{'' if conf == 1 else 's'} o servicio{'' if conf == 1 else 's'} "
@@ -470,16 +518,74 @@ def _ext_parts(ext: dict) -> list:
                    f"y {_plural(unv, 'no muestra indicios', 'no muestran indicios')} de riesgo, aunque su coherencia con el "
                    f"negocio no se ha verificado{f' ({unv_ex})' if unv_ex else ''}.")
     elif conf:
-        out.append(f"{_plural(conf, 'Es una fuente institucional', 'Son fuentes institucionales')}, plataformas conocidas "
+        out.append(f"{_plural(conf, 'es una fuente institucional', 'son fuentes institucionales')}, plataformas conocidas "
                    f"o servicios declarados por la campaña{f' (p. ej. {conf_ex})' if conf_ex else ''}.")
     elif unv:
-        out.append(f"{_plural(unv, 'No muestra indicios', 'No muestran indicios')} de riesgo, pero su coherencia con la "
+        out.append(f"{_plural(unv, 'no muestra indicios', 'no muestran indicios')} de riesgo, pero su coherencia con la "
                    f"actividad del sitio no se ha verificado{f' ({unv_ex})' if unv_ex else ''}: conviene revisarlos a mano "
                    f"o declarar los que sean servicios de la campaña.")
     return out
 
 
-def fallback_analysis(facts: dict) -> dict:
+def _pages_phrase(g: dict) -> str:
+    """'en /south-loop/' si se ven todas las páginas; si no, 'en 4 páginas, por ejemplo en /a/, /b/ y /c/'."""
+    pages = list(dict.fromkeys(e["page"] for e in g["examples"] if e.get("page")))
+    if not pages and not g["pages"]:
+        return ""
+    if pages and g["pages"] <= len(pages):
+        return f" en {_join_and(pages, 3)}"
+    ex = _join(pages, 3, total=g["pages"])
+    return f" en {_plural(g['pages'], 'página', 'páginas')}" + (f", por ejemplo en {ex}" if ex else "")
+
+
+def _links_vs_scripts(groups: list, ext: dict, facts: dict) -> str:
+    """Un dominio cuyos enlaces no son de riesgo y cuyos scripts se marcaron: se dice que son cosas distintas."""
+    from .reporting import SCRIPT_TYPES, safe_host
+
+    safe = [str(h).lower() for k in ("legit_hosts", "confirmed_hosts", "unverified_hosts") for h in ext.get(k) or []]
+    found = []  # el dominio de los enlaces (ytimg.com), aunque el script venga de un subdominio (s.ytimg.com)
+    for g in groups:
+        for e in g["examples"]:
+            host = str(e.get("resource") or "").split("/")[0].lower()
+            if e.get("type") not in SCRIPT_TYPES or not host:
+                continue
+            match = next((d for d in safe if host == d or host.endswith("." + d)), None)
+            if match and match not in found:
+                found.append(match)
+    if not found:
+        return ""
+    names = _join_and([safe_host(h, facts) for h in found], 3)
+    return (f"Los enlaces a {names} no representan riesgo; lo marcado son "
+            f"{'sus scripts' if len(found) == 1 else 'scripts de esos dominios'}, que se evalúan aparte.")
+
+
+# Cierre del análisis automático. pipeline lo cambia por el del veredicto en el informe v2 (restate).
+STATE_SENTENCES = {"limpio": "Estado general: sin hallazgos relevantes.",
+                   "atencion": "Estado general: requiere atención.",
+                   "comprometido": "Estado general: posible compromiso del sitio, se recomienda revisión inmediata."}
+
+
+def restate(text: str, title: str, level: str = None) -> str:
+    """Cambia el cierre «Estado general: …» del análisis automático por el título del veredicto del informe v2
+    («requiere revisión»), para que el detalle técnico no use otra etiqueta. Un texto sin ese cierre no cambia."""
+    text = text or ""
+    for sentence in STATE_SENTENCES.values():
+        if title and text.endswith(sentence):
+            new = (STATE_SENTENCES["comprometido"] if level == "compromised"
+                   else f"Estado general: {title[:1].lower()}{title[1:]}.")
+            return text[:-len(sentence)] + new
+    return text
+
+
+def fallback_analysis(facts: dict, narrative: bool = None) -> dict:
+    """Análisis automático. narrative=True (informe v2) usa la redacción nueva: «sin indicios» en lugar del %,
+    las páginas contadas y la frase de enlaces del informe. El reporte v1 conserva su redacción; en ambos los
+    dominios van desarmados, «y N más» cuenta los reales y la primera auditoría no compara con nada.
+    Por defecto se deduce de los hechos (facts['review'])."""
+    from .reporting import defang_hosts, first_audit, no_evidence, safe_host
+
+    if narrative is None:
+        narrative = bool(facts.get("review"))
     s = facts["summary"]
     groups = facts["groups"]
     ext = facts.get("external_links", {})
@@ -490,44 +596,64 @@ def fallback_analysis(facts: dict) -> dict:
     else:
         top = groups[0] if groups else None
         if top:
-            ex_pages = _join([e["page"] for e in top["examples"] if e.get("page")])
+            conf = f"confianza {_conf_word(top['confidence'])}, {top['confidence']}%"
+            if narrative:
+                # Sin indicios, el porcentaje es solo la severidad base: no se presenta como confianza.
+                how = "sin indicios de spam ni de código malicioso" if no_evidence(top) else conf
+                where = _pages_phrase(top)
+            else:
+                how = conf
+                ex_pages = _join([e["page"] for e in top["examples"] if e.get("page")], total=top["pages"])
+                where = (f" en {_plural(top['pages'], 'página', 'páginas')}"
+                         + (f", por ejemplo en {ex_pages}" if ex_pages else ""))
             parts.append(
-                f"La auditoría detectó {_plural(s['alerts'], 'alerta', 'alertas')} agrupadas en "
+                f"La auditoría detectó {_plural(s['alerts'], 'alerta', 'alertas')} "
+                f"{'agrupada' if s['alerts'] == 1 else 'agrupadas'} en "
                 f"{_plural(s['groups'], 'problema', 'problemas')}. El principal es «{top['label']}»: "
-                f"{_plural(top['items'], 'elemento', 'elementos')} en {_plural(top['pages'], 'página', 'páginas')}"
-                + (f", por ejemplo en {ex_pages}" if ex_pages else "")
-                + f" (confianza {_conf_word(top['confidence'])}, {top['confidence']}%)."
+                f"{_plural(top['items'], 'elemento', 'elementos')}{where} ({how})."
             )
         for g in groups[1:3]:
-            ex_pages = _join([e["page"] for e in g["examples"] if e.get("page")], 2)
+            ex_pages = _join([e["page"] for e in g["examples"] if e.get("page")], 2, total=g.get("pages"))
             parts.append(
                 f"También hay «{g['label']}»: {_plural(g['items'], 'elemento', 'elementos')}"
                 + (f" (p. ej. {ex_pages})" if ex_pages else "") + "."
             )
         # Que se encontro, que comportamiento tiene y si todo apunta al mismo patron
-        for sentence in (_findings_sentence(top) if top else "", _code_sentence(groups), _pattern_sentence(groups)):
+        for sentence in (_findings_sentence(top, facts) if top else "", _code_sentence(groups),
+                         _pattern_sentence(groups)):
             if sentence:
                 parts.append(sentence)
         for g in groups:
             hosts = Counter(e["resource"] for e in g["examples"] if e.get("resource"))
             if g["items"] >= 2 and hosts and hosts.most_common(1)[0][1] >= 2:
                 h = hosts.most_common(1)[0][0]
-                rel.append(f"Varias alertas de «{g['label']}» comparten el mismo origen ({h}): probablemente la misma inyección.")
+                rel.append(f"Varias alertas de «{g['label']}» comparten el mismo origen ({safe_host(h, facts)}): "
+                           f"probablemente la misma inyección.")
                 break
-    parts.extend(_ext_parts(ext))
+    if narrative:
+        parts.extend(_ext_parts(ext, facts))
+        sentence = _links_vs_scripts(groups, ext, facts)
+        if sentence:
+            parts.append(sentence)
+    else:
+        parts.extend(_legacy_ext_parts(ext, facts))
 
     h = facts.get("history", {})
     if s.get("persistent"):
-        ex = _join(h.get("persistent_examples", []), 2)
+        ex = _join(h.get("persistent_examples", []), 2, total=s["persistent"])
         parts.append(f"{_plural(s['persistent'], 'elemento continúa presente', 'elementos continúan presentes')} desde auditorías anteriores"
                      + (f" (p. ej. {ex})" if ex else "") + ", por lo que no son hallazgos nuevos.")
-    if s["new"]:
+    if s["new"] and first_audit(facts):
+        parts.append("Es la primera auditoría analizada de la campaña; no hay una anterior con la que comparar.")
+    elif s["new"]:
         parts.append(f"{_plural(s['new'], 'elemento es nuevo', 'elementos son nuevos')} respecto a la auditoría anterior.")
     if s["reopened"]:
         parts.append(f"{_plural(s['reopened'], 'elemento reapareció', 'elementos reaparecieron')} tras haber desaparecido.")
     if s["resolved"]:
-        rex = _join(h.get("resolved_examples", []), 2)
-        parts.append(f"{_plural(s['resolved'], 'elemento ya no aparece', 'elementos ya no aparecen')} desde la última auditoría"
+        rex = _join(h.get("resolved_examples", []), 2, total=s["resolved"])
+        # «Ya no se registra» y no «ya no aparece»: también cuenta un elemento que sigue en la página pero dejó de
+        # ser alerta (reclasificado como INFO o excluido por la campaña).
+        parts.append(f"{_plural(s['resolved'], 'elemento ya no se registra como alerta', 'elementos ya no se registran como alertas')} desde la última auditoría"
                      + (f" (p. ej. {rex})" if rex else "") + ".")
     prev = h.get("previous_alerts")
     if prev is not None and groups:
@@ -547,7 +673,7 @@ def fallback_analysis(facts: dict) -> dict:
         parts.append(f"{_plural(s['dry_run'], 'corrección se simuló', 'correcciones se simularon')} sin modificar el sitio (modo simulación).")
     if s["pending"]:
         pend = facts.get("pending") or []
-        pg = _join([p.get("page") or p.get("resource") for p in pend], 3)
+        pg = _join([p.get("page") or safe_host(p.get("resource"), facts) for p in pend], 3)
         blob = " ".join(p.get("reason") or "" for p in pend).lower()
         why = []
         if "umbral" in blob:
@@ -565,7 +691,7 @@ def fallback_analysis(facts: dict) -> dict:
         parts.append(f"{_plural(s['failed'], 'corrección falló', 'correcciones fallaron')} y requieren intervención manual.")
 
     state = facts.get("site_state", "atencion")
-    parts.append({"limpio": "Estado general: sin hallazgos relevantes.",
-                  "atencion": "Estado general: requiere atención.",
-                  "comprometido": "Estado general: posible compromiso del sitio, se recomienda revisión inmediata."}[state])
-    return {"text": " ".join(parts), "relationships": rel[:3], "site_state": state}
+    parts.append(STATE_SENTENCES[state])
+    # Ningún dominio externo queda clicable (ejemplos de historial y pendientes incluidos), salvo el propio y example.*.
+    return {"text": defang_hosts(" ".join(parts), facts), "relationships": [defang_hosts(r, facts) for r in rel[:3]],
+            "site_state": state}

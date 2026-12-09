@@ -7,13 +7,20 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from audit_state import AuditAborted, AuditCancelled, AuditError
 from crawler import CrawlResult, _make_session
 from database import get_conn
 
 from . import ai_context, store
-from .review_facts import (LOADED, REASON_AUTHORS, REASON_BLOG, REASON_CONFIRM_PENDING, REASON_LINK_LIMIT,
-                           REQUIRED_ZONES, analyze_content, compare_review, count_coverage)
-from .review_sources import campaign_url, inspect_google, now_iso, read_sitemaps, read_wordpress, search_google, url_key, utc_time
+from .log import get_logger
+from .review_facts import (LIVE, LOADED, REASON_AUTHORS, REASON_BLOG, REASON_CONFIRM_PENDING, REASON_LINK_LIMIT,
+                           REQUIRED_ZONES, analyze_content, analyze_review, compare_review, count_coverage,
+                           link_targets)
+from .review_sources import (campaign_url, check_internal_targets, inspect_google, now_iso, read_sitemaps,
+                             read_wordpress, search_google, url_key, utc_time)
+
+
+log = get_logger()
 
 
 class ReviewState(TypedDict, total=False):
@@ -22,8 +29,10 @@ class ReviewState(TypedDict, total=False):
     plan: list
     blog: dict
     observations: list
+    internal_targets: dict
     security: list
     editorial: list
+    weak_links: dict
     coverage: dict
     changes: dict
     inspection: dict
@@ -290,11 +299,41 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
                 rows.append({**item, **row})
             return {"observations": rows}
 
+        def targets(state):
+            # Destinos internos enlazados que no están en el inventario: un GET acotado antes de analizar, para
+            # que los enlaces rotos no pasen por texto discordante y las redirecciones se comparen con su destino.
+            rows = state["observations"]
+            routes = [row["url"] for row in rows if row["watch"]]
+            inventory = [row["url"] for row in (*state["sitemaps"]["entries"], *state["wordpress"]["entries"])]
+            candidates = link_targets(site, routes, rows, documents, inventory)
+            # Lo ya comprobado: el inventario (salvo lo que hoy no cargó) y los destinos 2xx de las capturas.
+            failed = {url_key(row["url"])[:3] for row in rows if row.get("outcome") not in (*LIVE, "deferred")}
+            finals = [attempt.get("final_url") for row in rows for attempt in row.get("attempts") or []
+                      if isinstance(attempt.get("http"), int) and 200 <= attempt["http"] < 300]
+            known = ({url_key(url)[:3] for url in inventory if isinstance(url, str)} - failed) | {
+                url_key(url)[:3] for url in finals if isinstance(url, str) and campaign_url(base, url)}
+            try:
+                return {"internal_targets": check_internal_targets(
+                    base, candidates, session, lambda message: progress(message, 66), pause, known=known,
+                )}
+            except (AuditCancelled, AuditAborted, AuditError):
+                raise
+            except Exception:
+                # Un fallo de la comprobación no tumba la revisión: el informe dice que no se comprobaron.
+                log.warning("No se pudo comprobar los destinos internos", exc_info=True)
+                return {"internal_targets": {"status": "unavailable", "limit": len(candidates), "candidates":
+                                             len(candidates), "checked": 0, "skipped": len(candidates),
+                                             "results": []}}
+
         def analyze(state):
             progress("Contrastando la evidencia del informe", 66)
             rows = state["observations"]
             routes = [row["url"] for row in rows if row["watch"]]
-            security, editorial = analyze_content(site, routes, rows, documents, spam_hosts)
+            inventory = [{"url": row["url"], "kind": row["kind"]}
+                         for row in (*state["sitemaps"]["entries"], *state["wordpress"]["entries"])]
+            found = analyze_review(
+                site, routes, rows, documents, spam_hosts, targets=state.get("internal_targets"), inventory=inventory,
+                progress=lambda done, total: progress(f"Contrastando la evidencia ({done}/{total} URL)", 66))
             reasons = []
             if not state["sitemaps"]["entries"]:
                 reasons.append("Sitemap sin entradas verificables. Se usaron los enlaces encontrados en la portada.")
@@ -308,7 +347,8 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
                 reasons.append(REASON_BLOG)
             if config["recent_posts_only"] and state["wordpress"]["status"] != "ok":
                 reasons.append("El alcance de posts recientes se estimó con las fuentes disponibles.")
-            return {"security": security, "editorial": editorial, "coverage": count_coverage(rows, reasons)}
+            return {"security": found["security"], "editorial": found["editorial"], "weak_links": found["weak_links"],
+                    "coverage": count_coverage(rows, reasons)}
 
         def compare(state):
             return {"changes": compare_review(previous, state["sitemaps"], state["wordpress"],
@@ -352,12 +392,12 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
 
         graph = StateGraph(ReviewState)
         for name, node in (("inventory", inventory), ("metadata", source_metadata), ("scope", define_scope),
-                           ("capture", capture), ("analyze", analyze), ("compare", compare),
+                           ("capture", capture), ("targets", targets), ("analyze", analyze), ("compare", compare),
                            ("google", google), ("annotate", annotate), ("save", save)):
             graph.add_node(name, node)
         graph.add_edge(START, "inventory")
-        for left, right in zip(("inventory", "metadata", "scope", "capture", "analyze"),
-                               ("metadata", "scope", "capture", "analyze", "compare")):
+        for left, right in zip(("inventory", "metadata", "scope", "capture", "targets", "analyze"),
+                               ("metadata", "scope", "capture", "targets", "analyze", "compare")):
             graph.add_edge(left, right)
         graph.add_conditional_edges(
             "compare", lambda _: "google" if config["search_property"] or config["google_terms"] else "annotate",

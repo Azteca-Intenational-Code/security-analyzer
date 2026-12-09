@@ -10,8 +10,7 @@ sus URL se desarman con la misma función que los recursos antes de presentarlo.
 """
 
 from collections import Counter
-from datetime import timedelta, timezone
-from os.path import commonprefix
+from datetime import date, timedelta, timezone
 import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -30,13 +29,19 @@ OUTCOMES = {
 STATUS = {
     "ok": "Consultado", "partial": "Parcial", "not_configured": "Sin configurar",
     "unavailable": "Sin verificar", "missing": "No encontrado", "outside": "Fuera de la campaña",
-    "unclassified": "Entradas sin identificar",
+    "unclassified": "Entradas sin identificar", "redirected_outside": "Redirige fuera de la campaña",
 }
 EDITORIAL = {
     "empty_link": "Enlace sin etiqueta accesible", "placeholder_link": "Destino de ejemplo",
     "anchor_mismatch": "El texto del enlace parece apuntar a otra página",
     "topic_mismatch": "El tema del cuerpo puede diferir del título",
+    "placeholder_text": "Texto de relleno (lorem ipsum)", "unclosed_link": "Enlace sin cerrar",
+    "image_links_without_alt": "Imágenes enlazadas sin texto alternativo",
+    "title_mismatch": "El título SEO nombra otra página",
 }
+# Orden de las páginas en «Detalles menores»: primero las que tienen el detalle más visible para un lector.
+EDITORIAL_RANK = {"placeholder_text": 0, "unclosed_link": 1, "title_mismatch": 2, "placeholder_link": 3,
+                  "image_links_without_alt": 4, "empty_link": 5, "anchor_mismatch": 6, "topic_mismatch": 7}
 CLEAN_MIN_RATIO = 0.95
 COMPACT_LIMIT = 10
 UNREACHABLE_LIMIT = 20
@@ -71,6 +76,39 @@ ACTION_STATES = {"APPLIED": "aplicada", "DRY_RUN": "simulada, sin cambios",
 EXPLAINED = {"authors": REASON_AUTHORS_PREFIX, "blog": REASON_BLOG_PREFIX}
 # Cualquier token con forma de URL dentro de un texto libre del sitio.
 URL_TOKEN = re.compile(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s«»()]+")
+# Ciudad de una zona IANA con su nombre en español cuando difiere del identificador.
+CITY_NAMES = {"Bogota": "Bogotá", "Mexico_City": "Ciudad de México", "New_York": "Nueva York",
+              "Los_Angeles": "Los Ángeles", "Sao_Paulo": "São Paulo", "Panama": "Panamá",
+              "Asuncion": "Asunción", "Merida": "Mérida", "Cancun": "Cancún", "Mazatlan": "Mazatlán",
+              "Monterrey": "Monterrey", "Havana": "La Habana", "Puerto_Rico": "Puerto Rico"}
+# Alertas del analizador base: cómo se nombran sus elementos según el tipo de amenaza (singular, plural).
+ALERT_NOUNS = {
+    "external_script": ("script externo", "scripts externos"), "hidden_iframe": ("iframe oculto", "iframes ocultos"),
+    "external_link_review": ("enlace externo", "enlaces externos"),
+    "hidden_spam_link": ("enlace oculto", "enlaces ocultos"), "obfuscated_js": ("script ofuscado", "scripts ofuscados"),
+    "casino_pharma_adult": ("enlace con términos de spam", "enlaces con términos de spam"),
+    "unexpected_language": ("página en otro idioma", "páginas en otro idioma"),
+    "broken_internal_link": ("enlace interno roto", "enlaces internos rotos"),
+}
+# «Detalles menores» en una frase (Teams): singular y plural con {n}.
+DETAIL_PHRASES = {
+    "placeholder_text": ("texto de relleno", "texto de relleno"),
+    "unclosed_link": ("un enlace sin cerrar", "{n} enlaces sin cerrar"),
+    "title_mismatch": ("un título SEO que nombra otra página", "{n} títulos SEO que nombran otra página"),
+    "placeholder_link": ("un enlace a un destino de ejemplo", "{n} enlaces a un destino de ejemplo"),
+    "placeholder_empty": ("un enlace vacío a un destino de ejemplo", "{n} enlaces vacíos a un destino de ejemplo"),
+    "image_links_without_alt": ("una imagen enlazada sin texto alternativo",
+                                "{n} imágenes enlazadas sin texto alternativo"),
+    "empty_link": ("un enlace sin texto", "{n} enlaces sin texto"),
+    "anchor_mismatch": ("un enlace cuyo texto no coincide con su destino",
+                        "{n} enlaces cuyo texto no coincide con su destino"),
+    "topic_mismatch": ("un texto que no coincide con su título", "{n} textos que no coinciden con su título"),
+    "missing": ("un destino interno que no existe", "{n} destinos internos que no existen"),
+    "outside": ("un destino que redirige fuera del sitio", "{n} destinos que redirigen fuera del sitio"),
+    "redirected": ("una redirección interna", "{n} redirecciones internas"),
+}
+# Orden de los destinos comprobados entre los detalles de las páginas (mismas unidades que EDITORIAL_RANK).
+TARGET_RANK = {"missing": 1, "outside": 2, "redirected": 5.5}
 
 
 class Sub(str):
@@ -204,6 +242,66 @@ def _local_note(value, zone):
     return f" ({when.astimezone(_zone(zone)):%Y-%m-%d %H:%M:%S %Z})" if when else ""
 
 
+def _city(zone):
+    """'America/Bogota' -> 'Bogotá'; 'America/Chicago' -> 'Chicago'."""
+    name = str(zone or "UTC").rsplit("/", 1)[-1]
+    return CITY_NAMES.get(name, name.replace("_", " "))
+
+
+def _moment(when, zone, ref_year):
+    """'del 15 de septiembre a las 12:32 hora de Bogotá (17:32 UTC)': la hora local de la revisión y la UTC.
+
+    Si la fecha UTC es otra, se indica: 'del 3 de diciembre a las 19:10 hora de Chicago (01:10 UTC del 4)'."""
+    tz = _zone(zone)
+    if tz is timezone.utc or _city(zone) in ("UTC", "GMT", "Universal", "Zulu"):
+        return f"del {_day(when, ref_year)} a las {when:%H:%M} UTC"
+    local = when.astimezone(tz)
+    utc_note = f"{when:%H:%M} UTC"
+    if when.date() != local.date():
+        utc_note += f" del {when.day}" + (f" de {MONTHS[when.month - 1]}" if when.month != local.month else "")
+    return f"del {_day(local, ref_year)} a las {local:%H:%M} hora de {_city(zone)} ({utc_note})"
+
+
+def _window_start(review):
+    """Inicio de la ventana de la revisión (UTC) o None."""
+    scope = review.get("scope") or {}
+    start = _utc(scope.get("window_start"))
+    if start is None and scope.get("lookback_days") and _utc(review.get("reviewed_at")):
+        start = _utc(review["reviewed_at"]) - timedelta(days=scope["lookback_days"])
+    return start
+
+
+def _window_days(review, start):
+    days = (review.get("scope") or {}).get("lookback_days")
+    if isinstance(days, int) and days > 0:
+        return days
+    end = _utc(review.get("reviewed_at"))
+    return round((end - start).total_seconds() / 86400) if end and start else None
+
+
+def _squash(text):
+    return "".join(ch for ch in str(text or "").casefold() if ch.isalnum())
+
+
+def _bare_title(title, site_name=None, host=None):
+    """Título de una página sin el sufijo del sitio: 'Booking - Chicago Top Maids' -> 'Booking'.
+
+    Solo se quita el último segmento tras « - », « | », « – », « — » o « · » si es el nombre de la campaña o el
+    dominio (con o sin su terminación)."""
+    text = str(title or "").strip()
+    names = {_squash(site_name), _squash(host), _squash(str(host or "").rsplit(".", 1)[0])} - {""}
+    separators = list(re.finditer(r"\s+[|\-–—·]\s+", text))
+    if names and separators and _squash(text[separators[-1].end():]) in names:
+        return text[:separators[-1].start()].rstrip() or text
+    return text
+
+
+def _default_safe(url):
+    """Desarme por defecto (el mismo de los reportes): se importa al usarlo porque reporting importa este módulo."""
+    from .reporting import defang
+    return defang(url)
+
+
 def _reviewed_local(facts):
     review = facts.get("review") or {}
     audit = facts.get("audit") or {}
@@ -241,29 +339,95 @@ def _under_watch(url, review):
 # ------------------------------------------------------------------
 # Hechos compactos del reporte
 # ------------------------------------------------------------------
+def _layout_key(row):
+    """Mismo detalle en varias páginas: el texto del enlace se compara sin mayúsculas ni espacios repetidos."""
+    return row.get("code"), row.get("resource"), " ".join(str(row.get("anchor") or "").split()).casefold()
+
+
 def _editorial_layout(rows, limit=EDITORIAL_LIMIT):
-    """Agrupa los detalles por página; los repetidos en 3 o más páginas pasan a 'en todo el sitio'."""
-    spread = {}
+    """Agrupa los detalles por página; los repetidos en 3 o más páginas pasan a una línea «En N páginas».
+
+    Devuelve (páginas, grupos repetidos, total de páginas, total de grupos repetidos)."""
+    spread, first = {}, {}
     for row in rows:
         if row.get("resource") and row.get("code") != "topic_mismatch":
-            key = (row.get("code"), row.get("resource"), row.get("anchor") or "")
+            key = _layout_key(row)
             spread.setdefault(key, []).append(row.get("page"))
+            first.setdefault(key, row)
     shared, sitewide = set(), []
     for key, pages in spread.items():
         unique = list(dict.fromkeys(pages))
         if len(unique) >= 3:
             shared.add(key)
-            sitewide.append({"code": key[0], "resource": key[1], "anchor": key[2], "pages": len(unique),
-                             "examples": unique[:5]})
+            sitewide.append({"code": key[0], "resource": key[1], "anchor": first[key].get("anchor") or "",
+                             "pages": len(unique), "examples": unique[:5]})
+    sitewide.sort(key=lambda entry: (EDITORIAL_RANK.get(entry["code"], len(EDITORIAL_RANK)), -entry["pages"]))
     by_page = {}
     for row in rows:
-        if (row.get("code"), row.get("resource"), row.get("anchor") or "") in shared:
+        if _layout_key(row) in shared:
             continue
         by_page.setdefault(row.get("page"), []).append(row)
     pages = [{"page": page, "items": items[:limit]} for page, items in by_page.items()]
-    pages.sort(key=lambda entry: (-sum(item.get("region") == "main" for item in entry["items"]),
+    pages.sort(key=lambda entry: (min(EDITORIAL_RANK.get(item.get("code"), len(EDITORIAL_RANK))
+                                      for item in entry["items"]),
+                                  -sum(item.get("region") == "main" for item in entry["items"]),
                                   -len(entry["items"])))
-    return pages[:limit], sitewide[:limit], len(pages)
+    return pages[:limit], sitewide[:limit], len(pages), len(sitewide)
+
+
+def _in_window(value, start, end):
+    """Marca dentro de [start, end]; una fecha sin hora se compara por día (como el plan del grafo)."""
+    stamp = _utc(value)
+    if stamp:
+        return start <= stamp <= end
+    text = str(value or "").strip()[:10]
+    try:
+        day = date.fromisoformat(text) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) else None
+    except ValueError:
+        return False
+    return bool(day) and start.date() <= day <= end.date()
+
+
+def _posts_in_window(snapshot):
+    """Posts modificados dentro de la ventana, con el criterio del plan del grafo: WordPress si leyó los posts
+    completos; si no, también los lastmod del sitemap. None si no se puede saber."""
+    wordpress = snapshot.get("wordpress") or {}
+    sources = [s for s in wordpress.get("sources") or [] if isinstance(s, dict)]
+    entries = wordpress.get("entries")
+    if not isinstance(entries, list):
+        return None
+    keys = {url_key(row["url"]) for row in entries
+            if isinstance(row, dict) and row.get("kind") == "posts" and isinstance(row.get("url"), str)}
+    if any(s.get("type") == "posts" and s.get("status") == "ok" for s in sources):
+        return len(keys)
+    start, end = _window_start(snapshot), _utc(snapshot.get("reviewed_at") or snapshot.get("captured_at"))
+    rows = (snapshot.get("sitemaps") or {}).get("entries")
+    if start is None or end is None or not isinstance(rows, list):
+        return None
+    posts = [row for row in rows
+             if isinstance(row, dict) and row.get("kind") == "posts" and isinstance(row.get("url"), str)]
+    keys |= {url_key(row["url"]) for row in posts if _in_window(row.get("lastmod"), start, end)}
+    if keys:
+        return len(keys)
+    # Cero solo se afirma si el sitemap de posts se leyó entero y cada entrada trae su lastmod.
+    sitemaps = snapshot.get("sitemaps") or {}
+    read = any(r.get("kind") == "posts" and r.get("status") == "ok" for r in sitemaps.get("records") or []
+               if isinstance(r, dict))
+    if read and not sitemaps.get("truncated") and all(row.get("lastmod") for row in posts):
+        return 0
+    return None
+
+
+def _blog_has_sitemap_posts(snapshot):
+    """True si el blog muestra todos los posts de los sitemaps (por url_key); None si no se puede saber."""
+    rows = (snapshot.get("sitemaps") or {}).get("entries")
+    selected = (snapshot.get("blog") or {}).get("selected")
+    if not isinstance(rows, list) or not isinstance(selected, list):
+        return None
+    posts = {url_key(row["url"]) for row in rows
+             if isinstance(row, dict) and row.get("kind") == "posts" and isinstance(row.get("url"), str)}
+    shown = {url_key(url) for url in selected if isinstance(url, str)}
+    return bool(posts) and posts <= shown
 
 
 def _unreachable_entry(row, context):
@@ -279,6 +443,21 @@ def _unreachable_entry(row, context):
     }
 
 
+def _compact_targets(data):
+    """Comprobación de destinos internos sin la lista completa de páginas que enlazan cada uno; guarda cuántas
+    páginas distintas enlazan los destinos rotos y los que redirigen."""
+    if not isinstance(data, dict):
+        return {}
+    rows = [row for row in data.get("results") or [] if isinstance(row, dict)]
+
+    def pages(status):
+        return len({page for row in rows if row.get("status") == status for page in row.get("evidence") or []})
+
+    return {**{key: value for key, value in data.items() if key != "results"},
+            "results": [{key: value for key, value in row.items() if key != "evidence"} for row in rows],
+            "missing_pages": pages("missing"), "redirected_pages": pages("redirected")}
+
+
 def compact(snapshot):
     """El reporte referencia la auditoría. La evidencia completa vive en su propia tabla."""
     observations = snapshot.get("observations") or []
@@ -291,7 +470,7 @@ def compact(snapshot):
     unreachable = [_unreachable_entry(row, context) for row in observations
                    if not pure_watch(row) and row.get("outcome") in UNREACHABLE]
     kept = {row["url"] for row in unreachable[:UNREACHABLE_LIMIT]}
-    editorial_pages, editorial_sitewide, editorial_pages_count = _editorial_layout(editorial)
+    editorial_pages, editorial_sitewide, editorial_pages_count, sitewide_count = _editorial_layout(editorial)
     outcomes = {url_key(r["url"]): r.get("outcome") for r in observations if isinstance(r.get("url"), str)}
     return {
         "version": snapshot.get("version", 1),
@@ -314,7 +493,11 @@ def compact(snapshot):
         "security": security[:COMPACT_LIMIT], "security_count": len(security),
         "editorial": editorial[:COMPACT_LIMIT], "editorial_count": len(editorial),
         "editorial_pages": editorial_pages, "editorial_pages_count": editorial_pages_count,
-        "editorial_sitewide": editorial_sitewide,
+        "editorial_sitewide": editorial_sitewide, "editorial_sitewide_count": sitewide_count,
+        "posts_in_window": _posts_in_window(snapshot),
+        "blog_has_sitemap_posts": _blog_has_sitemap_posts(snapshot),
+        "internal_targets": _compact_targets(snapshot.get("internal_targets")),
+        "weak_links": snapshot.get("weak_links") or {},
         "priority": [{**r, "security_hits": hits.get(r.get("id"), 0)} for r in observations if r.get("priority")],
         "watch": [r for r in observations if r.get("watch")],
         "gaps": [r for r in observations
@@ -406,24 +589,214 @@ def _search_reason(review, host):
     return text
 
 
-def _attention_reason(facts, review, host):
+# ------------------------------------------------------------------
+# Alertas del analizador base (las que no salen de la revisión detallada)
+# ------------------------------------------------------------------
+def _open_alerts(facts):
+    """[(grupo, elementos sin corregir)] de los grupos del analizador base que siguen abiertos."""
+    found = []
+    for group in facts.get("groups") or []:
+        if isinstance(group, dict):
+            pending = (group.get("items") or 0) - (group.get("auto_fixed") or 0)
+            if pending > 0:
+                found.append((group, pending))
+    return found
+
+
+def _alert_noun(group, n):
+    """('scripts externos', True) según el tipo de los ejemplos; el rótulo del grupo si son de tipos distintos."""
+    types = {e.get("type") for e in group.get("examples") or [] if isinstance(e, dict)}
+    if len(types) == 1 and next(iter(types)) in ALERT_NOUNS:
+        one, many = ALERT_NOUNS[next(iter(types))]
+        return (one if n == 1 else many), True
+    return ("elemento" if n == 1 else "elementos"), False
+
+
+def _alert_hosts(group, safe_resource):
+    hosts = [str(h) for h in group.get("hosts") or [] if h]
+    shown = [h if host_in(h, EXAMPLE_HOSTS) else safe_resource(h) for h in hosts[:2]]
+    return (", ".join(shown) + ", …") if len(hosts) > 2 else _join(shown)
+
+
+def _alert_pages(group, safe_resource):
+    pages = list(dict.fromkeys(e.get("page") for e in group.get("examples") or [] if isinstance(e, dict)
+                               and e.get("page")))
+    names = [_page_ref(page, safe_resource) for page in pages]
+    total = group.get("pages") or len(names)
+    if not names:
+        return ""
+    if total <= len(names):
+        return f" en {_join(names)}"
+    return f" en {total} páginas, entre ellas {_join(names[:2])}"
+
+
+def _alert_files(group, safe_resource):
+    """Último segmento de cada script o iframe de ejemplo: 'iframe_api y www-widgetapi.js' (sin dominio, no es
+    enlace). Los enlaces no lo llevan: su página de destino ya se nombra con el dominio."""
+    names = []
+    for example in group.get("examples") or []:
+        if (example or {}).get("type") not in ("external_script", "hidden_iframe", "obfuscated_js"):
+            continue
+        resource = str((example or {}).get("resource") or "")
+        if "/" in resource:
+            name = resource.rstrip("/").rsplit("/", 1)[-1]
+            if name and name not in names:
+                names.append(_inert(name, safe_resource))
+    return f" ({_join(names[:3])})" if 0 < len(names) <= 3 else ""
+
+
+def _alert_evidence(group):
+    """'none', 'terms' o 'code': solo para redactar; no cambia el estado ni la distribución del informe."""
+    if group.get("code_notes"):
+        return "code"
+    if group.get("terms"):
+        return "terms"
+    return "none"
+
+
+def _untrusted(text, safe_resource):
+    """Texto del sitio o de la IA (un motivo): URL y dominios sueltos desarmados, salvo example.*."""
+    from .reporting import _HOST_TOKEN  # noqa: PLC0415 (reporting importa este módulo)
+
+    def bare(match):
+        token = match.group(1)
+        return token if host_in(token.lower(), EXAMPLE_HOSTS) else safe_resource(token)
+
+    return _HOST_TOKEN.sub(bare, _inert(text, safe_resource))
+
+
+def _hosts_match(a, b):
+    return host_in(a, (b,)) or host_in(b, (a,))
+
+
+def _no_evidence(facts, group):
+    """Scripts o iframes de terceros sin ningún indicio (reporting.no_evidence) cuyo dominio tampoco aparece en
+    las señales de la revisión: solo entonces el informe dice «sin indicios» y propone declararlo."""
+    from .reporting import no_evidence  # noqa: PLC0415 (reporting importa este módulo)
+
+    if group.get("key") != "external_review" or not no_evidence(group):
+        return False
+    flagged = {_hostname(row.get("resource")) for row in (facts.get("review") or {}).get("security") or []
+               if isinstance(row, dict)} - {""}
+    hosts = [str(h).lower() for h in group.get("hosts") or [] if h]
+    return not any(_hosts_match(h, f) for h in hosts for f in flagged)
+
+
+def _link_reasons(facts, group):
+    """Filas de external_links.review_list de los dominios del grupo, si guardan hidden_count y hard_bad.
+
+    None si el grupo no tiene enlaces por revisar o el reporte es anterior a esas claves: no se afirma nada."""
+    if not any((e or {}).get("type") == "external_link_review" for e in group.get("examples") or []):
+        return None
+    hosts = [str(h).lower() for h in group.get("hosts") or [] if h]
+    rows = [r for r in (facts.get("external_links") or {}).get("review_list") or [] if isinstance(r, dict)
+            and any(_hosts_match(h, str(r.get("host") or "").lower()) for h in hosts)]
+    if not rows or any("hidden_count" not in r or "hard_bad" not in r for r in rows):
+        return None
+    return rows
+
+
+def _evidence_text(facts, group, n, safe_resource):
+    kind = _alert_evidence(group)
+    if kind == "code":
+        return f", con huellas de código sospechoso como «{_inert(group['code_notes'][0], safe_resource)}»"
+    if kind == "terms":
+        terms = [f"«{_inert(t, safe_resource)}»" for t in group["terms"][:3]]
+        return f", con términos de spam como {_join(terms)}"
+    if _no_evidence(facts, group):
+        return ", sin indicios de spam"
+    rows = _link_reasons(facts, group)
+    reasons = list(dict.fromkeys(str(r.get("reason") or "").strip() for r in rows or [] if r.get("reason")))
+    if reasons:
+        # El motivo puede venir de la IA, que lee el sitio: es dato no confiable.
+        return f" (motivo: {'; '.join(_untrusted(r, safe_resource) for r in reasons[:2])})"
+    return ""
+
+
+def _alert_subject(group, n, safe_resource):
+    """'2 scripts externos de youtube[.]com en /south-loop/'."""
+    noun, typed = _alert_noun(group, n)
+    hosts = _alert_hosts(group, safe_resource)
+    text = f"{n} {noun}" + ("" if typed else f" de «{group.get('label') or label(group.get('key'))}»")
+    return text + (f" de {hosts}" if hosts else "") + _alert_pages(group, safe_resource)
+
+
+def _declarable(facts, group):
+    """Script o iframe de terceros sin ningún indicio: la campaña puede declararlo como servicio de terceros.
+
+    Nunca un enlace oculto con CSS, un dominio de la lista de spam ni otro recurso con indicios."""
+    return _no_evidence(facts, group) and bool(group.get("hosts"))
+
+
+def _alert_reason(facts, safe_resource):
+    """(titular, consejo) del veredicto para las alertas abiertas del analizador base, o None."""
+    groups = _open_alerts(facts)
+    if not groups:
+        return None
+    group, n = groups[0]
+    head = f"Marqué {_alert_subject(group, n, safe_resource)}"
+    advice = ""
+    if _declarable(facts, group):
+        hosts = group.get("hosts") or []
+        many = len(hosts) > 1
+        head += (f" porque {'esos dominios no están declarados' if many else 'el dominio no está declarado'} en la "
+                 f"campaña; no {'tienen' if n > 1 else 'tiene'} indicios de spam")
+        advice = (f". Si {_alert_hosts(group, safe_resource)} {'son servicios' if many else 'es un servicio'} que usa "
+                  f"el sitio, {'decláralos' if many else 'decláralo'} en Campañas → IA → «Servicios de terceros»")
+    else:
+        head += _evidence_text(facts, group, n, safe_resource)
+    rest = sum(pending for _, pending in groups[1:])
+    if rest:
+        head += f"; hay {_plural(rest, 'alerta más', 'alertas más')} en el detalle técnico"
+    return head, advice
+
+
+def alert_lines(facts, safe_resource, limit=3):
+    """Una línea por grupo abierto del analizador base, para «Qué revisé» y Teams."""
+    lines = []
+    for group, n in _open_alerts(facts)[:limit]:
+        noun, typed = _alert_noun(group, 2)
+        title = _upper_first(noun) if typed else (group.get("label") or label(group.get("key")))
+        hosts = _alert_hosts(group, safe_resource)
+        only = "solo " if _declarable(facts, group) else ""
+        lines.append(f"{title}: {only}marqué {n}" + (f" de {hosts}" if hosts else "")
+                     + _alert_pages(group, safe_resource) + _alert_files(group, safe_resource)
+                     + _evidence_text(facts, group, n, safe_resource) + ".")
+    return lines
+
+
+def _attention_reason(facts, review, host, safe_resource):
+    """(titular, añadido tras la fecha) del veredicto 🟠, o (None, '') si no hay motivo."""
     count = review.get("security_count") or 0
     if count:
-        return f"Encontré {_plural(count, 'señal', 'señales')} de spam en {host}"
+        return f"Encontré {_plural(count, 'señal', 'señales')} de spam en {host}", ""
     for row in review.get("watch") or []:
         if row.get("outcome") in LOADED:
-            return f"La ruta vigilada {_label(row.get('url'))} sigue cargando en {host}"
+            return f"La ruta vigilada {_label(row.get('url'))} sigue cargando en {host}", ""
     alerts = (facts.get("summary") or {}).get("alerts") or 0
     if facts.get("site_state") == "atencion":
+        # Qué marcó el analizador base, dónde y si tiene indicios; la política del veredicto no cambia.
+        reason = _alert_reason(facts, safe_resource)
+        if reason:
+            return reason
         return (f"El análisis registró {_plural(alerts, 'alerta', 'alertas')} que conviene revisar en {host}"
-                if alerts else f"El análisis marcó {host} para revisión")
+                if alerts else f"El análisis marcó {host} para revisión"), ""
     if alerts:
         # Alertas del analizador base que ya se corrigieron: el sitio tuvo spam y el informe no lo oculta.
-        return f"Encontré {_plural(alerts, 'alerta', 'alertas')} del análisis en {host}"
+        return f"Encontré {_plural(alerts, 'alerta', 'alertas')} del análisis en {host}", ""
+    return _review_reason(review, host), ""
+
+
+def _review_reason(review, host):
+    """Motivo de la revisión detallada (cobertura, sitemaps, Google) o None."""
     for row in review.get("priority") or []:
         if row.get("outcome") != "complete":
             return f"No pude confirmar {_label(row.get('url'))} con dos capturas completas en {host}"
     sitemaps = review.get("sitemaps") or {}
+    for record in sitemaps.get("records") or []:
+        if record.get("status") == "redirected_outside":
+            # Un sitemap que lleva a otro dominio no es un fallo de lectura: alguien cambió adónde apunta.
+            return f"{_label(record.get('url'))} de {host} redirige a otro dominio"
     for record in sitemaps.get("records") or []:
         if (record.get("listed") and record.get("parent") and record.get("kind") in ("pages", "posts")
                 and record.get("status") != "ok"):
@@ -439,8 +812,11 @@ def _attention_reason(facts, review, host):
     return _search_reason(review, host)
 
 
-def verdict(facts):
-    """{level, icon, title, sentence, date_words} a partir de los hechos del reporte."""
+def verdict(facts, safe_resource=None):
+    """{level, icon, title, sentence, date_words} a partir de los hechos del reporte.
+
+    Los dominios que nombra la frase se desarman con safe_resource (por defecto, el de los reportes)."""
+    safe_resource = safe_resource or _default_safe
     review = facts.get("review") or {}
     coverage = review.get("coverage") or {}
     audit = facts.get("audit") or {}
@@ -463,7 +839,7 @@ def verdict(facts):
     elif failed and security_count:
         # El spam observado antes del error se muestra en el titular.
         level = "attention"
-        head = _attention_reason(facts, review, host)
+        head, _ = _attention_reason(facts, review, host, safe_resource)
         tail = "; la auditoría terminó con error, así que la revisión puede estar incompleta"
     elif coverage.get("status") == "unavailable" or failed:
         level = "incomplete"
@@ -476,7 +852,7 @@ def verdict(facts):
             head = f"No pude revisar el contenido de {host}"
             tail = ": la auditoría terminó con error, así que el resultado no es concluyente"
     else:
-        head = _attention_reason(facts, review, host)
+        head, tail = _attention_reason(facts, review, host, safe_resource)
         level = "attention" if head else "clean"
         if not head:
             routes = "".join(f", de {root}" for root in _watch_roots(review))
@@ -505,15 +881,39 @@ def _source_name(url):
     return path
 
 
-def _selection(review, zone, ref_year):
+def _posts_window_count(review):
+    """Posts que aportó la ventana: el dato del informe o, en reportes anteriores, WordPress si leyó los posts."""
+    count = review.get("posts_in_window")
+    if isinstance(count, int):
+        return count
+    for source in (review.get("wordpress") or {}).get("sources") or []:
+        if (isinstance(source, dict) and source.get("type") == "posts" and source.get("status") == "ok"
+                and isinstance(source.get("observed"), int)):
+            return source["observed"]
+    return None
+
+
+def _posts_sitemap(review):
+    """(nombre, URL) de los sitemaps de posts leídos: ('post-sitemap', 5)."""
+    records = [r for r in (review.get("sitemaps") or {}).get("records") or []
+               if r.get("kind") == "posts" and r.get("listed") and r.get("status") == "ok"]
+    if not records:
+        return None, None
+    name = _sitemap_name(records[0].get("url")) if len(records) == 1 else "los sitemaps de posts"
+    return name, sum(r.get("count") or 0 for r in records)
+
+
+def _selection(review, zone, ref_year, planned=None):
     """(texto, True si el listado del blog no se pudo leer)."""
     scope = review.get("scope") or {}
     blog = review.get("blog") or {}
     changes = review.get("changes") or {}
-    start = _utc(scope.get("window_start"))
-    if start is None and scope.get("lookback_days") and _utc(review.get("reviewed_at")):
-        start = _utc(review["reviewed_at"]) - timedelta(days=scope["lookback_days"])
-    if start:
+    start = _window_start(review)
+    # La ventana no aportó ningún post: la frase no sugiere ediciones que no hubo.
+    none_changed = bool(start) and _posts_window_count(review) == 0
+    if none_changed:
+        text = f"Ninguno se modificó desde el {_day(start.astimezone(_zone(zone)), ref_year)}"
+    elif start:
         text = f"Son los modificados desde el {_day(start.astimezone(_zone(zone)), ref_year)}"
     elif scope.get("lookback_days"):
         text = f"Son los modificados en los últimos {scope['lookback_days']} días"
@@ -523,8 +923,17 @@ def _selection(review, zone, ref_year):
     if path and blog.get("status") == "ok":
         selected = len(blog.get("selected") or [])
         shown = blog.get("displayed")
-        text += (f" más los {selected} primeros de los {shown} que muestra {path}"
-                 if isinstance(shown, int) and selected < shown else f" más los {selected} que muestra {path}")
+        some = isinstance(shown, int) and selected < shown
+        if none_changed and selected == 1:
+            text += f"; es el primero de los {shown} que muestra {path}" if some else f"; es el único que muestra {path}"
+        else:
+            lead = "; son" if none_changed else " más"
+            text += (f"{lead} los {selected} primeros de los {shown} que muestra {path}" if some
+                     else f"{lead} los {selected} que muestra {path}")
+        name, listed = _posts_sitemap(review)
+        # Todos los posts del sitemap están en el blog (comparados por URL): la revisión no dejó ninguno fuera.
+        if none_changed and name and review.get("blog_has_sitemap_posts") is True:
+            text += f" (todos los de {name})" if listed > 1 else f" ({name} solo tiene ese)"
         before = changes.get("blog_previous_count")
         if isinstance(before, int) and isinstance(shown, int) and before != shown:
             text += f" (hoy solo aparecen {shown}, no {before})" if shown < before else f" (hoy aparecen {shown}, antes {before})"
@@ -543,7 +952,7 @@ def _group_line(kind, group, review, zone, ref_year):
     limit_note = f" {deferred} sin intentar por el límite de URL." if deferred else ""
     if kind == "posts" and (review.get("scope") or {}).get("recent_posts_only"):
         reach = "todos accesibles" if loaded == planned else f"{loaded} accesibles"
-        selection, blog_unread = _selection(review, zone, ref_year)
+        selection, blog_unread = _selection(review, zone, ref_year, planned)
         return f"Posts: {planned} en total, {reach}. {selection}{limit_note}", blog_unread
     sources = {url: n for url, n in (group.get("sources") or {}).items() if n}
     article = "las" if gender == "f" else "los"
@@ -755,6 +1164,17 @@ def _signal_line(row, safe_resource):
         else:
             text = f"{page}: la ruta vigilada sigue cargando"
         return text + (f" (HTTP {row['http']})" if row.get("http") else "") + "."
+    if row.get("region") == "link_redirect":
+        # Un enlace de la página lleva a un destino interno que redirige: el destino es la señal.
+        via = _inert(_label(row.get("via")), safe_resource)
+        if code == "watched_link":
+            return f"{page}: el enlace a {via} redirige a {_inert(_label(resource), safe_resource)}, bajo la ruta vigilada."
+        text = f"{page}: el enlace a {via} redirige fuera del sitio a {safe_resource(resource)}"
+        if row.get("known_spam"):
+            text += ", un dominio de spam conocido"
+        if row.get("category"):
+            text += f" ({label(row['category'])})"
+        return text + "."
     if code == "offsite_redirect":
         text = f"{page}: redirige fuera del sitio a {safe_resource(resource)}"
         if row.get("known_spam"):
@@ -797,10 +1217,23 @@ def _security_lines(facts, review, safe_resource, limit):
         roots = _watch_roots(review)
         niche = (facts.get("site") or {}).get("niche") or ""
         topics = [_lower_first(label(c)) for c in taxonomy.TOPIC_CATEGORIES if not taxonomy.niche_exempt(niche, c)]
-        routes = (", ".join(roots) + " ni a ") if roots else ""
         where = "de las páginas revisadas" if inspected >= loaded else f"de las {inspected} URL cuyos enlaces revisé"
-        return [f"No hay enlaces a {routes}{_join(topics, 'o')} en ninguna zona {where} "
-                "(cabecera, navegación, cuerpo y pie, incluidos los enlaces ocultos con CSS)."]
+        weak = review.get("weak_links") or {}
+        # Si el análisis base marcó spam, la negación se limita a lo que vio Chromium y no lo contradice.
+        spam = [group for group, _ in _open_alerts(facts)
+                if group.get("terms") or group.get("key") in (*taxonomy.TOPIC_CATEGORIES, "injected_links")]
+        lead = "En la captura de Chromium no encontré enlaces" if spam else "No hay enlaces"
+        names = ["«" + (group.get("label") or label(group.get("key"))) + "»" for group in spam[:3]]
+        base = f"; el análisis base sí marcó {_join(names)} (ver el detalle técnico)" if spam else ""
+        if not weak.get("count"):
+            routes = (", ".join(roots) + " ni a ") if roots else ""
+            return [f"{lead} a {routes}{_join(topics, 'o')} en ninguna zona {where} "
+                    f"(cabecera, navegación, cuerpo y pie, incluidos los enlaces ocultos con CSS){base}."]
+        # Un enlace externo visible con un solo término débil no es señal, pero existe: la frase no lo niega.
+        routes = ("a " + ", ".join(roots) + " ni ") if roots else ""
+        return [f"{lead} {routes}con indicios de {_join(topics, 'o')} en ninguna zona {where} "
+                f"(cabecera, navegación, cuerpo y pie, incluidos los enlaces ocultos con CSS){base}. "
+                + _weak_sentence(weak, safe_resource)]
     rows = (review.get("security") or [])[:limit]
     lines = [f"Encontré {_plural(count, 'señal', 'señales')}:"]
     lines.extend(_signal_line(row, safe_resource) for row in rows)
@@ -809,11 +1242,33 @@ def _security_lines(facts, review, safe_resource, limit):
     return lines
 
 
+def _weak_sentence(weak, safe_resource):
+    """'2 enlaces externos contienen un término aislado (p. ej. «poker» en /a/ → hxxps://…); …'."""
+    count = weak.get("count") or 0
+    example = next((row for row in weak.get("examples") or [] if isinstance(row, dict)), None)
+    text = (f"{count} enlace externo contiene un término aislado" if count == 1 else
+            f"{count} enlaces externos contienen un término aislado")
+    if example:
+        terms = ", ".join(f"«{_inert(term, safe_resource)}»" for term in (example.get("terms") or [])[:2])
+        page = _label(example.get("page"))
+        text += (f" (p. ej. {terms + ' en ' if terms else ''}{'la portada' if page == '/' else page} → "
+                 f"{safe_resource(example.get('resource'))})")
+    return text + ("; no es indicio por sí solo." if count == 1 else "; no son indicio por sí solos.")
+
+
 def _google_lines(review, safe_resource, limit):
     lines = []
     search = review.get("search") or {}
     status = search.get("status")
     query = search.get("query") or ""
+    inspection = review.get("inspection") or {}
+    # Sin términos de búsqueda ni propiedad de Search Console en la campaña: se dice, sin inventar una consulta.
+    idle_search = status in (None, "not_configured")
+    idle_inspection = inspection.get("status") in (None, "not_configured")
+    if idle_search and idle_inspection:
+        lines.append("Google: no consulté la búsqueda ni Search Console porque no están configurados en la campaña.")
+    elif idle_search:
+        lines.append("Google: no consulté la búsqueda porque no está configurada en la campaña.")
     if status == "ok":
         results = search.get("results") or []
         count = search.get("count", len(results))
@@ -831,8 +1286,9 @@ def _google_lines(review, safe_resource, limit):
         else:
             code = f" (HTTP {search['http']})" if search.get("http") else ""
             lines.append(f"Google: no pude completar la búsqueda {query}{code}.".replace("  ", " "))
-    inspection = review.get("inspection") or {}
-    if inspection.get("status") not in (None, "not_configured"):
+    if idle_inspection and not idle_search:
+        lines.append("Search Console: no lo consulté porque no está configurado en la campaña.")
+    if not idle_inspection:
         results = inspection.get("results") or []
         if not results and inspection.get("reason"):
             lines.append(f"Search Console: no consulté la inspección ({inspection['reason']}).")
@@ -904,6 +1360,8 @@ def _checked_lines(facts, review, safe_resource, zone, ref_year, host, explained
     if watch:
         lines.append(watch)
     lines.extend(_security_lines(facts, review, safe_resource, limit))
+    lines.extend(outside_lines(review, safe_resource))
+    lines.extend(alert_lines(facts, safe_resource, limit))
     lines.extend(_google_lines(review, safe_resource, limit))
     lines.append(_limit_line(review, explained))
     return lines
@@ -997,6 +1455,11 @@ def _author_lines(review, changes, authors):
             lines[-1] += extra
         else:
             lines.append("Autores:" + extra)
+    sitemaps = review.get("sitemaps") or {}
+    if not lines and sitemaps.get("index_ok") and not sitemaps.get("truncated"):
+        # Sin peticiones nuevas: solo se dice lo que muestra el índice leído.
+        lines.append("Autores: el índice no publica sitemap de autores, así que no tengo una lista de autores con "
+                     "la que comparar.")
     return lines
 
 
@@ -1136,7 +1599,7 @@ def _batch_line(item, zone, ref_year, previous_at, safe_resource):
     pattern = group.get("pattern") or ("single" if count == 1 else "mixed")
     kinds = _batch_kinds(group)
     examples = _batch_examples(group)
-    city = (zone or "UTC").rsplit("/", 1)[-1].replace("_", " ")
+    city = _city(zone)
     night = group["night"] if "night" in group else any(t.hour < 6 for t in (start, end))
     flagged = group.get("flagged") or 0
     day = _day(start, ref_year)
@@ -1163,7 +1626,81 @@ def _batch_line(item, zone, ref_year, previous_at, safe_resource):
     return text
 
 
-def _recent_line(review, changes, ref_year):
+def _latest_text(timeline, zone, ref_year):
+    """'el último lastmod es del … hora de Bogotá (… UTC), en /lincoln-park/'; la URL solo si nadie comparte la
+    marca (en un lote masivo, la última URL es una de tantas)."""
+    latest = _utc(timeline.get("latest"))
+    if not latest:
+        return ""
+    day = timeline.get("latest_date")
+    try:
+        day = date.fromisoformat(day) if day else None
+    except ValueError:
+        day = None
+    text = (f"el último lastmod es del {_day(day, ref_year)} (solo fecha, sin hora)" if day else
+            f"el último lastmod es {_moment(latest, zone, ref_year)}")
+    url = timeline.get("latest_url")
+    if url and timeline.get("latest_count") == 1:
+        path = _label(url)
+        text += f", en {'la portada' if path == '/' else path}"
+    return text
+
+
+def _quiet_line(review, changes, zone, ref_year):
+    """Ni los sitemaps ni WordPress muestran ediciones en toda la ventana: una sola línea con la última fecha.
+
+    None si hubo cambios en la ventana o no se puede afirmar (sitemaps sin fechas, WordPress sin el recuento)."""
+    timeline = changes.get("sitemap_timeline") or {}
+    latest, start = _utc(timeline.get("latest")), _window_start(review)
+    days = _window_days(review, start)
+    if not latest or not start or not days or latest >= start:
+        return None
+    since = _day(start.astimezone(_zone(zone)), ref_year)
+    head = f"Sin cambios en los últimos {days} días"
+    tail = f"desde el {since}; {_latest_text(timeline, zone, ref_year)}."
+    wordpress = review.get("wordpress") or {}
+    sources = [s for s in wordpress.get("sources") or [] if isinstance(s, dict)]
+    # Los sitemaps solo prueban la ausencia de cambios si se leyeron enteros y cada URL trae fecha con hora.
+    dated = timeline.get("undated_urls") == 0 and not (review.get("sitemaps") or {}).get("truncated")
+    if not dated:
+        types = {s.get("type") for s in sources if s.get("status") == "ok" and s.get("observed") == 0}
+        if wordpress.get("status") == "ok" and {"posts", "pages"} <= types:
+            undated = timeline.get("undated_urls")
+            note = (f" ({_plural(undated, 'URL de los sitemaps no tiene', 'URL de los sitemaps no tienen')} fecha con hora)"
+                    if isinstance(undated, int) and undated else "")
+            return (f"{head}: WordPress no registra ediciones de posts ni páginas desde el {since}. En los "
+                    f"sitemaps, {_latest_text(timeline, zone, ref_year)}{note}.")
+        return None
+    if not wordpress.get("status") or wordpress.get("status") == "not_configured":
+        return f"{head}: los sitemaps no muestran ediciones {tail}"
+    read = [s for s in sources if s.get("status") in ("ok", "partial")]
+    unread = [s for s in sources if s.get("status") == "unavailable"]
+    if sources:
+        if not all(isinstance(s.get("observed"), int) for s in read) or sum(s["observed"] for s in read):
+            return None
+    elif wordpress.get("status") == "ok":
+        # Reportes sin el detalle por tipo: las filas de WordPress ya son solo las de la ventana.
+        if (changes.get("wp_timeline") or {}).get("dated_urls"):
+            return None
+    elif wordpress.get("status") == "unavailable":
+        return f"{head}: los sitemaps no muestran ediciones {tail} No pude leer las fechas de WordPress."
+    else:
+        return None
+    if not unread:
+        return f"{head}: ni los sitemaps ni WordPress muestran ediciones {tail}"
+    names = {"posts": "posts", "pages": "páginas"}
+    found = sorted({str(s["http"]) for s in unread if isinstance(s.get("http"), int)})
+    codes = f" (HTTP {_join(found)})" if found else ""
+    text = f"{head}: los sitemaps no muestran ediciones {tail}"
+    if not read:
+        return text + f" No pude leer las fechas de WordPress{codes}."
+    seen = _join(names.get(s.get("type"), str(s.get("type"))) for s in read)
+    missing = _join(names.get(s.get("type"), str(s.get("type"))) + (
+        f" (HTTP {s['http']})" if isinstance(s.get("http"), int) else "") for s in unread)
+    return text + f" WordPress no registra ediciones de {seen} desde el {since}; no pude leer las fechas de {missing}."
+
+
+def _recent_line(review, changes, zone, ref_year):
     timeline = changes.get("sitemap_timeline") or {}
     recent = timeline.get("last_24h")
     if recent is None:
@@ -1172,19 +1709,49 @@ def _recent_line(review, changes, ref_year):
         text = "Últimas 24 horas: los sitemaps no muestran cambios."
     else:
         text = f"Últimas 24 horas: los sitemaps muestran {_plural(recent, 'URL modificada', 'URL modificadas')}."
-    latest = _utc(timeline.get("latest"))
+    latest = _latest_text(timeline, zone, ref_year)
     if latest:
-        text += f" El último lastmod es del {_day(latest, ref_year)} a las {latest:%H:%M} UTC."
-    status = (review.get("wordpress") or {}).get("status")
-    if status and status != "not_configured":
-        edits = (changes.get("wp_timeline") or {}).get("last_24h")
-        if edits:
-            text += f" WordPress registra {_plural(edits, 'edición', 'ediciones')} en las últimas 24 horas."
-        elif status == "unavailable":
-            text += " No pude leer las fechas de WordPress."
-        else:
-            text += " WordPress no registra ediciones en las últimas 24 horas."
+        text += f" {_upper_first(latest)}."
+    wordpress = review.get("wordpress") or {}
+    if wordpress.get("status") and wordpress.get("status") != "not_configured":
+        text += _wordpress_recent(wordpress, (changes.get("wp_timeline") or {}).get("last_24h"))
     return text
+
+
+def _wordpress_recent(wordpress, edits):
+    """Ediciones de las últimas 24 horas según WordPress, tipo por tipo.
+
+    Solo se afirma la ausencia de ediciones de los tipos que se leyeron. Un tipo 'partial' leyó al menos su
+    primera página, ordenada por fecha de modificación descendente, así que cubre lo más reciente. Un tipo
+    'unavailable' no se leyó: se nombra con su código HTTP.
+    """
+    sources = [s for s in wordpress.get("sources") or [] if isinstance(s, dict)]
+    unread = [s for s in sources if s.get("status") == "unavailable"]
+    read = [s for s in sources if s.get("status") in ("ok", "partial")]
+
+    def codes(rows):
+        found = sorted({str(s["http"]) for s in rows if isinstance(s.get("http"), int)})
+        return f" (HTTP {_join(found)})" if found else ""
+
+    if not sources:
+        # Reportes sin el detalle por tipo: solo el estado global.
+        if edits:
+            return f" WordPress registra {_plural(edits, 'edición', 'ediciones')} en las últimas 24 horas."
+        if wordpress.get("status") == "unavailable":
+            return " No pude leer las fechas de WordPress."
+        return " WordPress no registra ediciones en las últimas 24 horas."
+    if not read:
+        return f" No pude leer las fechas de WordPress{codes(unread)}."
+    if not unread:
+        if edits:
+            return f" WordPress registra {_plural(edits, 'edición', 'ediciones')} en las últimas 24 horas."
+        return " WordPress no registra ediciones en las últimas 24 horas."
+    names = {"posts": "posts", "pages": "páginas"}
+    seen = _join(names.get(s.get("type"), str(s.get("type"))) for s in read)
+    missing = _join(names.get(s.get("type"), str(s.get("type"))) + codes([s]) for s in unread)
+    head = (f" WordPress registra {_plural(edits, 'edición', 'ediciones')} de {seen} en las últimas 24 horas" if edits
+            else f" WordPress no registra ediciones de {seen} en las últimas 24 horas")
+    return f"{head}; no pude leer las fechas de {missing}."
 
 
 def _examples(urls, total):
@@ -1234,11 +1801,16 @@ def _change_lines(review, zone, ref_year, authors, safe_resource):
     lines = []
     if not changes.get("previous_id"):
         lines.append("Es la primera revisión comparable; guardé la referencia para la siguiente.")
+    # Sin cambios en toda la ventana: es el titular de la sección y va antes del detalle de los sitemaps.
+    quiet = _quiet_line(review, changes, zone, ref_year)
+    if quiet:
+        lines.append(quiet)
     lines.extend(_sitemap_lines(review, changes, authors, safe_resource))
     lines.extend(_author_lines(review, changes, authors))
     previous_at = _utc(changes.get("previous_at"))
     lines.extend(_batch_line(item, zone, ref_year, previous_at, safe_resource) for item in _batches(changes))
-    lines.append(_recent_line(review, changes, ref_year))
+    if not quiet:
+        lines.append(_recent_line(review, changes, zone, ref_year))
     lines.extend(_url_change_lines(review, changes))
     return lines
 
@@ -1268,6 +1840,28 @@ def _detail_line(row, host, safe_resource):
                     f"{target}{section}, un destino de ejemplo que parece {'un resto' if n == 1 else 'restos'} del editor.")
     elif code == "empty_link":
         text = f"Tiene {'un enlace' if n == 1 else f'{n} enlaces'} sin texto hacia {target}{section}."
+    elif code == "placeholder_text":
+        text = (f"Tiene texto de relleno (lorem ipsum) en el cuerpo: «{_inert(row.get('quote'), safe_resource)}». "
+                "Cámbialo por texto real y revisa también la meta descripción (og:description) de la página.")
+    elif code == "unclosed_link":
+        where = f"El enlace «{anchor}»{section}" if anchor else f"Un enlace{section}"
+        counts = (f" ({row['links']} enlaces, {row['empty']} sin texto)"
+                  if isinstance(row.get("links"), int) and isinstance(row.get("empty"), int) else "")
+        text = (f"{where} parece no estar cerrado (falta </a>): el resto de la página, incluido el pie, enlaza a "
+                f"{target}{counts}.")
+    elif code == "image_links_without_alt":
+        count = row.get("images") or 1
+        text = (f"Tiene una imagen enlazada sin texto alternativo ({target}){section}; añade el texto alternativo."
+                if count == 1 else
+                f"Tiene {count} imágenes enlazadas sin texto alternativo{section} (por ejemplo {target}); añade el "
+                "texto alternativo.")
+    elif code == "title_mismatch":
+        title = _inert(row.get("title"), safe_resource)
+        named = _inert(row.get("named"), safe_resource)
+        own = f" ({_show(row['named_url'], host, safe_resource)})" if row.get("named_url") else ""
+        heading = _inert(row.get("heading"), safe_resource)
+        text = (f"El título SEO «{title}» habla de {named}, que tiene su propia página{own}"
+                + (f", y no del tema del H1 «{heading}»." if heading else "."))
     elif code == "topic_mismatch":
         terms = [_inert(t, safe_resource) for t in row.get("body_terms") or [] if t]
         title = _inert(row.get("title"), safe_resource)
@@ -1278,39 +1872,125 @@ def _detail_line(row, host, safe_resource):
     return text + _ai_note(row)
 
 
-def _mismatch_line(resource, rows, host, safe_resource):
+def _mismatch_line(resource, rows, host, safe_resource, checked=None, site_name=None):
+    """Una línea por destino. Entre paréntesis va el título capturado del destino, sin el sufijo del sitio; una
+    etiqueta sacada del slug no es un título y no se muestra. Un destino que redirige se nombra con su destino
+    final. Se muestran hasta 3 textos completos; el número concuerda con el total de enlaces."""
     anchors = list(dict.fromkeys(_inert(r.get("anchor"), safe_resource) for r in rows if r.get("anchor")))
-    if len(anchors) <= 1:
-        shown = f"«{anchors[0]}»" if anchors else "«»"
-    else:
-        prefix = commonprefix(anchors)
-        if any(len(a) > len(prefix) and a[len(prefix)].isalnum() for a in anchors) and " " in prefix.strip():
-            prefix = prefix.rsplit(" ", 1)[0]
-        prefix = prefix.rstrip(" ,.;:-–")
-        shown = (f"«{prefix}…»" if len(prefix) >= 4 else
-                 ", ".join(f"«{a}»" for a in anchors[:3]) + (" y otros" if len(anchors) > 3 else ""))
+    quoted = [f"«{anchor}»" for anchor in anchors[:3]] or ["«»"]
+    extra = len(anchors) - 3
+    shown = (", ".join(quoted) + f" y {_plural(extra, 'texto', 'textos')} más") if extra > 0 else _join(quoted)
+    total = sum(r.get("occurrences") or 1 for r in rows)
     first = rows[0]
     target = _show(resource, host, safe_resource)
-    destination = first.get("destination_label") or first.get("destination_title")
-    destination = _inert(destination, safe_resource) if destination else destination
-    text = f"Los enlaces con texto {shown} llevan a {target}" + (
-        f" ({destination})" if destination and destination != target else "") + "."
+    title = first.get("destination_title")
+    title = _inert(_bare_title(title, site_name, host), safe_resource) if title else None
+    state = (checked or {}).get(_target_key(resource)) or {}
+    if state.get("status") == "missing":
+        note = f" (no existe: HTTP {state.get('http')})"
+    elif first.get("redirected_to"):
+        final = _show(first["redirected_to"], host, safe_resource)
+        note = f", que redirige a {final}" + (f" ({title})" if title and title != final else "")
+    else:
+        note = f" ({title})" if title and title != target else ""
+    if first.get("rule") == "place" and first.get("named"):
+        named = _inert(first["named"], safe_resource)
+        own = f" ({_show(first['named_url'], host, safe_resource)})" if first.get("named_url") else ""
+        note += f", no a la página de {named}{own}"
+    text = (f"El enlace con texto {shown} lleva a {target}{note}." if total == 1 else
+            f"Los {total} enlaces con texto {shown} llevan a {target}{note}.")
     return text + next((note for r in rows if (note := _ai_note(r))), "")
 
 
-def _detail_items(items, host, safe_resource):
-    order, mismatches = [], {}
+def _target_key(url):
+    try:
+        return url_key(str(url or ""))
+    except ValueError:
+        return None
+
+
+def _detail_units(items):
+    """Detalles de una página en su orden: las discrepancias de texto se agrupan por destino."""
+    units, mismatches = [], {}
     for row in items:
         if row.get("code") == "anchor_mismatch":
             key = row.get("resource")
             if key not in mismatches:
                 mismatches[key] = []
-                order.append(("mismatch", key))
+                units.append(mismatches[key])
             mismatches[key].append(row)
         else:
-            order.append(("row", row))
-    return [_mismatch_line(value, mismatches[value], host, safe_resource) if kind == "mismatch"
-            else _detail_line(value, host, safe_resource) for kind, value in order]
+            units.append([row])
+    return units
+
+
+def _unit_line(rows, host, safe_resource, checked=None, site_name=None):
+    if rows[0].get("code") == "anchor_mismatch":
+        return _mismatch_line(rows[0].get("resource"), rows, host, safe_resource, checked, site_name)
+    return _detail_line(rows[0], host, safe_resource)
+
+
+def _detail_items(items, host, safe_resource, checked=None, site_name=None):
+    return [_unit_line(rows, host, safe_resource, checked, site_name) for rows in _detail_units(items)]
+
+
+def _phrase(key, n=None):
+    """Frase corta de un tipo de detalle: n=1 en singular, n>1 con la cifra, None en plural sin cifra."""
+    one, many = DETAIL_PHRASES.get(key) or (None, None)
+    if one is None:
+        return _lower_first(EDITORIAL.get(key, str(key)))
+    if n == 1:
+        return one
+    return many.format(n=n) if n else many.replace("{n} ", "")
+
+
+def _phrase_key(row):
+    """Tipo de detalle para las frases cortas, con la misma distinción que _detail_line (vacío o con texto)."""
+    code = row.get("code")
+    if code == "placeholder_link" or (code == "empty_link" and _placeholder(row.get("resource"))):
+        empty = row["empty"] if "empty" in row else not row.get("anchor")
+        return "placeholder_empty" if empty else "placeholder_link"
+    return code
+
+
+def _unit_weight(rows):
+    """Enlaces (o imágenes) que reúne el detalle: desempata dentro del mismo tipo."""
+    total = 0
+    for row in rows:
+        value = next((row[key] for key in ("links", "images", "occurrences")
+                      if isinstance(row.get(key), int) and row[key] > 0), 1)
+        total += value
+    return total
+
+
+def _unit_phrase(rows):
+    row = rows[0]
+    key = _phrase_key(row)
+    if key in ("placeholder_link", "placeholder_empty", "empty_link"):
+        return _phrase(key, row.get("occurrences") or 1)
+    if key == "anchor_mismatch":
+        return _phrase(key, sum(r.get("occurrences") or 1 for r in rows))
+    if key == "image_links_without_alt":
+        return _phrase(key, row.get("images") or 1)
+    return _phrase(key, 1)
+
+
+def _unit_count(rows):
+    """{key, count} para sumar en el resumen corto los detalles del mismo tipo en una página (enlaces vacíos,
+    imágenes, textos que no coinciden); los tipos que no se cuentan no llevan la clave."""
+    row = rows[0]
+    key = _phrase_key(row)
+    if key in ("placeholder_link", "placeholder_empty", "empty_link"):
+        return {"key": key, "count": sum(r.get("occurrences") or 1 for r in rows)}
+    if key == "anchor_mismatch":
+        return {"key": key, "count": sum(r.get("occurrences") or 1 for r in rows)}
+    if key == "image_links_without_alt":
+        return {"key": key, "count": sum(r.get("images") or 1 for r in rows)}
+    return {}
+
+
+def _rank(code):
+    return EDITORIAL_RANK.get(code, len(EDITORIAL_RANK))
 
 
 def _sitewide_line(row, host, safe_resource):
@@ -1323,30 +2003,250 @@ def _sitewide_line(row, host, safe_resource):
                 f"enlaces vacíos a {target}, que parecen restos del editor")
     elif code == "empty_link":
         what = f"enlaces sin texto hacia {target}"
+    elif code == "image_links_without_alt":
+        what = f"imágenes enlazadas sin texto alternativo (por ejemplo {target})"
     elif code == "anchor_mismatch":
         what = f"enlaces con texto «{anchor}» que llevan a {target}"
     else:
         what = f"{_lower_first(EDITORIAL.get(code, str(code)))} ({target})"
-    return f"En todo el sitio: {count} páginas tienen {what}."
+    return f"En {count} páginas hay {what}."
 
 
-def _detail_lines(review, host, safe_resource, limit):
+def _page_ref(url, safe_resource):
+    path = _label(url)
+    return "la portada" if path == "/" else _inert(path, safe_resource)
+
+
+def _linked_from(row, safe_resource):
+    """'lo enlaza /a/ (6 enlaces)' o 'lo enlazan 24 páginas, entre ellas /a/, /b/ y /c/ (28 enlaces)'."""
+    examples = [_page_ref(url, safe_resource) for url in row.get("examples") or [] if url]
+    pages = row.get("pages") or len(examples)
+    where = _join(examples) if pages <= len(examples) else f"{pages} páginas, entre ellas {_join(examples)}"
+    links = _plural(row.get("links") or 0, "enlace", "enlaces")
+    return f"{'lo enlaza' if pages == 1 else 'lo enlazan'} {where} ({links})"
+
+
+def _flagged_targets(review):
+    """Destinos internos que la revisión ya presenta como señal de seguridad (redirigen a un dominio con indicios
+    o a una ruta vigilada): no se repiten como detalle menor."""
+    return {_target_key(row.get("via")) for row in review.get("security") or []
+            if isinstance(row, dict) and row.get("region") == "link_redirect" and row.get("via")}
+
+
+def _target_rows(review):
+    """[(estado efectivo, fila)] de los destinos comprobados sin los que son señal. Un destino que redirige dentro
+    del sitio y acaba en otro dominio cuenta como 'outside' (con su destino final en 'location')."""
+    flagged = _flagged_targets(review)
+    rows = []
+    for row in (review.get("internal_targets") or {}).get("results") or []:
+        if not isinstance(row, dict) or not row.get("url") or _target_key(row.get("url")) in flagged:
+            continue
+        status = row.get("status")
+        if status == "redirected" and row.get("final_status") == "outside" and row.get("final_url"):
+            status, row = "outside", {**row, "location": row["final_url"]}
+        elif status == "redirected" and _under_watch(row.get("final_url") or row.get("location"), review):
+            continue  # destino vigilado: es señal aunque la lista compacta de señales no la incluya
+        rows.append((status, row))
+    return rows
+
+
+def target_counts(review):
+    """(destinos internos que no existen, destinos que redirigen) según la comprobación de la revisión."""
+    rows = _target_rows(review)
+    return (sum(status == "missing" for status, _ in rows),
+            sum(status in ("redirected", "outside") for status, _ in rows))
+
+
+def _block(rank, weight, lines, entries):
+    return {"rank": rank, "weight": weight, "lines": lines, "entries": entries}
+
+
+def _broken_text(row, path):
+    """'/a/ no existe (HTTP 404)' o '/a/ redirige a /x/, que no existe (HTTP 404)'."""
+    code = row.get("final_http") or row.get("http")
+    if row.get("redirected_to"):
+        return f"{path(row['url'])} redirige a {path(row['redirected_to'])}, que no existe (HTTP {code})"
+    return f"{path(row['url'])} no existe (HTTP {code})"
+
+
+STOPPED = {"rate_limited": "el sitio pidió esperar (HTTP 429 o 503 con Retry-After)",
+           "unreachable": "varios destinos seguidos no respondieron"}
+
+
+def _target_blocks(review, host, safe_resource, limit):
+    """Bloques de los destinos internos comprobados (rotos y que redirigen) y las notas finales (sin comprobar,
+    límite de la comprobación). Los que salen del sitio sin indicios van en «Qué revisé» (outside_lines) y los
+    que tienen indicios son señales de seguridad."""
+    data = review.get("internal_targets") or {}
+    by_status = {}
+    for status, row in _target_rows(review):
+        by_status.setdefault(status, []).append(row)
+    path = lambda url: _inert(_label(url), safe_resource)  # noqa: E731
+    links = lambda group: sum(row.get("links") or 0 for row in group)  # noqa: E731
+    blocks, notes = [], []
+    missing = by_status.get("missing") or []
+    if missing:
+        if len(missing) == 1:
+            row = missing[0]
+            lines = [f"Enlace roto: {_broken_text(row, path)}; {_linked_from(row, safe_resource)}."]
+        else:
+            codes = _join(sorted({str(row.get("final_http") or row.get("http")) for row in missing}), "o")
+            pages = data.get("missing_pages")
+            where = f"; los enlazan {_plural(pages, 'página', 'páginas')}" if pages else ""
+            lines = [f"Enlaces rotos: {len(missing)} destinos internos no existen (HTTP {codes}){where}:"]
+            lines.extend(Sub(f"{path(row['url'])}: " + (f"redirige a {path(row['redirected_to'])}, que no existe; "
+                                                         if row.get("redirected_to") else "")
+                             + f"{_linked_from(row, safe_resource)}.") for row in missing[:limit])
+            if len(missing) > limit:
+                lines.append(Sub(f"Y {len(missing) - limit} más en la evidencia del dashboard."))
+        weight = links(missing)
+        blocks.append(_block(TARGET_RANK["missing"], weight, lines, [
+            {"rank": TARGET_RANK["missing"], "weight": weight, "text": _phrase("missing", len(missing)),
+             "where": None}]))
+    moved = by_status.get("redirected") or []
+    # Solo se recomienda apuntar al destino final si se comprobó (los reportes anteriores no guardan el dato).
+    final = [row for row in moved if row.get("final_status", "ok") == "ok"]
+    unchecked = [row for row in moved if row.get("final_status", "ok") != "ok"]
+    if final:
+        shown = [f"{path(row['url'])} redirige ({row.get('http')}) a {_show(row.get('location'), host, safe_resource)}"
+                 for row in final[:5]]
+        total = links(final)
+        pages = (data.get("redirected_pages") if not unchecked else None) or max(row.get("pages") or 0 for row in final)
+        line = (f"Redirecciones internas: {_listing(shown, len(final))}. Conviene actualizar "
+                f"{_plural(total, 'enlace', 'enlaces')} en {_plural(pages, 'página', 'páginas')} para que "
+                f"{'apunte' if total == 1 else 'apunten'} al destino final.")
+        blocks.append(_block(TARGET_RANK["redirected"], total, [line], [
+            {"rank": TARGET_RANK["redirected"], "weight": total, "text": _phrase("redirected", len(final)),
+             "where": None}]))
+    for row in unchecked:
+        notes.append(f"{path(row['url'])} redirige ({row.get('http')}) a {_show(row.get('location'), host, safe_resource)} "
+                     f"(no comprobé el destino final); {_linked_from(row, safe_resource)}.")
+    unverified = by_status.get("unverified") or []
+    if unverified:
+        codes = sorted({f"HTTP {row['http']}" if isinstance(row.get("http"), int) else "sin respuesta"
+                        for row in unverified})
+        notes.append(f"No pude comprobar {_plural(len(unverified), 'destino enlazado', 'destinos enlazados')} "
+                     f"({_listing([path(row['url']) for row in unverified], len(unverified), 3)}: {_join(codes, 'o')}); "
+                     "no es concluyente.")
+    if data.get("status") == "unavailable":
+        notes.append("No pude comprobar los destinos internos enlazados que no están en los sitemaps (falló la "
+                     "comprobación); no es concluyente.")
+    elif data.get("stopped"):
+        notes.append(f"Paré la comprobación de destinos internos porque {STOPPED.get(data['stopped'], 'no respondía')}; "
+                     f"comprobé {data.get('checked') or 0} y {_plural(data.get('skipped') or 0, 'quedó', 'quedaron')} "
+                     "sin comprobar.")
+    elif data.get("skipped"):
+        notes.append(f"Comprobé los {data.get('checked') or 0} destinos internos más enlazados que no están "
+                     f"en los sitemaps; {_plural(data['skipped'], 'quedó', 'quedaron')} sin comprobar.")
+    return blocks, notes
+
+
+def outside_lines(review, safe_resource):
+    """Destinos internos que redirigen a otro dominio sin indicios: una nota neutra, no un detalle menor."""
+    path = lambda url: _inert(_label(url), safe_resource)  # noqa: E731
+    return [f"{path(row['url'])} redirige (HTTP {row.get('http')}) a otro dominio ({safe_resource(row.get('location'))}); "
+            f"no pude confirmar que sea tuyo. {_upper_first(_linked_from(row, safe_resource))}."
+            for status, row in _target_rows(review) if status == "outside"]
+
+
+def _target_lines(review, host, safe_resource, limit):
+    """Enlaces internos a destinos fuera del sitemap: rotos (404/410), que redirigen y sin comprobar."""
+    blocks, notes = _target_blocks(review, host, safe_resource, limit)
+    return [line for block in blocks for line in block["lines"]] + notes
+
+
+def _editorial_pages(review):
     pages = review.get("editorial_pages")
     if pages is None:
         grouped = {}
         for row in review.get("editorial") or []:
             grouped.setdefault(row.get("page"), []).append(row)
         pages = [{"page": page, "items": items} for page, items in grouped.items()]
-    lines = []
-    for entry in pages[:limit]:
-        items = _detail_items(entry.get("items") or [], host, safe_resource)
-        if items:
-            lines.append(f"{_label(entry.get('page'))}:")
-            lines.extend(Sub(item) for item in items)
+    return pages
+
+
+def _detail_blocks(review, host, safe_resource, limit, site_name=None, shown=None):
+    """Bloques de «Detalles menores» ordenados por tipo (relleno, enlaces rotos o sin cerrar, título SEO,
+    destinos de ejemplo, imágenes sin texto alternativo, enlaces vacíos, redirecciones, textos que no coinciden)
+    y, a igual tipo, por número de enlaces. `shown` limita las páginas y los grupos repetidos (None: todos)."""
+    blocks, notes = _target_blocks(review, host, safe_resource, limit)
+    checked = {_target_key(row.get("url")): row
+               for row in (review.get("internal_targets") or {}).get("results") or [] if isinstance(row, dict)}
+    pages = _editorial_pages(review)
+    for entry in pages if shown is None else pages[:shown]:
+        units = _detail_units(entry.get("items") or [])
+        if not units:
+            continue
+        where = _page_ref(entry.get("page"), safe_resource)
+        entries = [{"rank": _rank(rows[0].get("code")), "weight": _unit_weight(rows), "text": _unit_phrase(rows),
+                    "where": where, **_unit_count(rows)} for rows in units]
+        lines = [f"{_label(entry.get('page'))}:",
+                 *(Sub(_unit_line(rows, host, safe_resource, checked, site_name)) for rows in units)]
+        blocks.append(_block(min(e["rank"] for e in entries), sum(e["weight"] for e in entries), lines, entries))
+    sitewide = review.get("editorial_sitewide") or []
+    for row in sitewide if shown is None else sitewide[:shown]:
+        rank, weight = _rank(row.get("code")), row.get("pages") or 0
+        blocks.append(_block(rank, weight, [_sitewide_line(row, host, safe_resource)], [
+            {"rank": rank, "weight": weight, "text": _phrase(_phrase_key(row)), "where": f"{weight} páginas"}]))
+    blocks.sort(key=lambda block: (block["rank"], -block["weight"]))
+    return blocks, notes
+
+
+def details_summary(review, safe_resource=None, shown=3):
+    """«Detalles menores» en una frase para los canales cortos (Teams): los más importantes con su página y
+    cuántos detalles agrupados quedan en el informe completo."""
+    safe_resource = safe_resource or _default_safe
+    blocks, _ = _detail_blocks(review, "", safe_resource, EDITORIAL_LIMIT)
+    entries = sorted((e for block in blocks for e in block["entries"]), key=lambda e: (e["rank"], -e["weight"]))
+    if not entries:
+        # Reportes sin las listas compactadas: solo hay el recuento de filas.
+        count = review.get("editorial_count") or 0
+        return (f"{_plural(count, 'observación editorial', 'observaciones editoriales')} en el informe completo."
+                if count else "el detalle está en el informe completo.")
+    # Detalles del mismo tipo en la misma página se suman: «3 enlaces sin texto en /x/», no tres frases iguales.
+    merged = []
+    for entry in entries:
+        same = next((m for m in merged if entry["where"] and m["where"] == entry["where"]
+                     and m.get("key") and m["key"] == entry.get("key")), None)
+        if same:
+            same["count"] += entry.get("count") or 1
+            same["text"] = _phrase(same["key"], same["count"])
+        else:
+            merged.append(dict(entry))
+    rest = len(merged) - min(shown, len(merged))
+    chunks = []
+    for entry in merged[:shown]:
+        if chunks and entry["where"] and chunks[-1][0] == entry["where"]:
+            chunks[-1][1].append(entry["text"])
+        else:
+            chunks.append((entry["where"], [entry["text"]]))
+    parts = [_join(texts) + (f" en {where}" if where else "") for where, texts in chunks]
+    # Con una página nombrada, «;» evita que esa página parezca la de todos los detalles.
+    text = "; ".join(parts) if len(parts) > 1 and any(where for where, _ in chunks) else _join(parts)
+    pages = _editorial_pages(review)
+    sitewide = review.get("editorial_sitewide") or []
+    hidden = (review.get("editorial_pages_count", len(pages)) > len(pages)
+              or review.get("editorial_sitewide_count", len(sitewide)) > len(sitewide))
+    if hidden:
+        return text + "; hay más en el informe completo."
+    if rest:
+        return text + f"; {'otro detalle' if rest == 1 else f'otros {rest} detalles'} en el informe completo."
+    return text + "."
+
+
+def _detail_lines(review, host, safe_resource, limit, site_name=None):
+    blocks, notes = _detail_blocks(review, host, safe_resource, limit, site_name, shown=limit)
+    lines = [line for block in blocks for line in block["lines"]]
+    pages = _editorial_pages(review)
     total = review.get("editorial_pages_count", len(pages))
     if total > limit:
         lines.append(f"Y {_plural(total - limit, 'página', 'páginas')} más con detalles menores.")
-    lines.extend(_sitewide_line(row, host, safe_resource) for row in (review.get("editorial_sitewide") or [])[:limit])
+    sitewide = review.get("editorial_sitewide") or []
+    rest = review.get("editorial_sitewide_count", len(sitewide)) - min(limit, len(sitewide))
+    if rest > 0:
+        lines.append(f"Y {rest} {'grupo más repetido' if rest == 1 else 'grupos más repetidos'} en varias páginas "
+                     "(ver la evidencia en el dashboard).")
+    lines.extend(notes)
     return ["No cambian el veredicto de seguridad.", *lines] if lines else []
 
 
@@ -1419,19 +2319,36 @@ def _off_index_line(record):
     return f"{_sitemap_name(record.get('url'))} · fuera del índice · {_status_word(record.get('status'))}{code}"
 
 
+def _moved_to(record, host, safe_resource):
+    """Destino final de un sitemap que se leyó tras una redirección: su nombre de archivo si está en el sitio."""
+    final = record.get("final_url")
+    if not record.get("redirects") or not final or record.get("status") != "ok":
+        return None
+    if not _internal(final, host):
+        return safe_resource(final)
+    return _label(final).split("?")[0].rstrip("/").rsplit("/", 1)[-1] or _label(final)
+
+
 def _source_lines(review, host, zone, safe_resource):
     lines = []
     sitemaps = review.get("sitemaps") or {}
     records = sitemaps.get("records") or []
+    root = next((r for r in records if r.get("url") == sitemaps.get("root") and not r.get("parent")), {})
+    moved = _moved_to(root, host, safe_resource)
+    via = f" ({_label(root.get('url'))} → {moved})" if moved else ""
     if sitemaps.get("index_ok"):
-        lines.append(f"Índice de sitemaps de {host}")
+        lines.append(f"Índice de sitemaps de {host}{via}")
     elif sitemaps.get("root"):
-        lines.append(f"Sitemap de {host} ({_sitemap_name(sitemaps['root'])}, sin índice)")
+        lines.append(f"Sitemap de {host} ({_sitemap_name(sitemaps['root'])}, sin índice){via}")
     elif records:
         lines.append(f"Índice de sitemaps de {host} · no disponible")
     for record in records:
         if record.get("status") == "outside":
             lines.append(f"{safe_resource(record.get('url'))} · {_status_word('outside')}")
+            continue
+        if record.get("status") == "redirected_outside":
+            code = f" (HTTP {record['http']})" if record.get("http") else ""
+            lines.append(f"{_label(record.get('url'))} redirige{code} a {safe_resource(record.get('final_url'))}")
             continue
         if not record.get("parent"):
             continue
@@ -1440,12 +2357,15 @@ def _source_lines(review, host, zone, safe_resource):
             lines.append(_off_index_line(record))
         elif record.get("status") == "ok":
             name = _sitemap_name(record.get("url"))
-            lines.append(f"{name} ({record.get('count') or 0} URL)" if record.get("kind") != "index"
-                         else f"{name} (índice, {record.get('count') or 0} sitemaps)")
+            moved = _moved_to(record, host, safe_resource)
+            via = f"; redirige a {moved}" if moved else ""
+            lines.append(f"{name} ({record.get('count') or 0} URL{via})" if record.get("kind") != "index"
+                         else f"{name} (índice, {record.get('count') or 0} sitemaps{via})")
         else:
             lines.append(f"{_sitemap_name(record.get('url'))} · no disponible{code}")
     for record in records:
-        if not record.get("parent") and not record.get("listed") and record.get("status") != "outside":
+        if (not record.get("parent") and not record.get("listed")
+                and record.get("status") not in ("outside", "redirected_outside")):
             lines.append(_off_index_line(record))
     blog = review.get("blog") or {}
     if blog.get("url") and blog.get("status") != "not_configured":
@@ -1454,7 +2374,13 @@ def _source_lines(review, host, zone, safe_resource):
     for source in (review.get("wordpress") or {}).get("sources") or []:
         kind = {"posts": "posts", "pages": "páginas"}.get(source.get("type"), source.get("type"))
         code = f" (HTTP {source['http']})" if source.get("http") and source.get("status") != "ok" else ""
-        lines.append(f"WP REST API ({kind} por fecha de modificación) · {_status_word(source.get('status'))}{code}")
+        # Cuántos registros de la ventana devolvió: con lectura parcial es un mínimo.
+        seen = source.get("observed")
+        window = ""
+        if isinstance(seen, int) and source.get("status") in ("ok", "partial"):
+            window = f" · {'al menos ' if source.get('status') == 'partial' else ''}{seen} en la ventana"
+        lines.append(f"WP REST API ({kind} por fecha de modificación) · {_status_word(source.get('status'))}"
+                     f"{code}{window}")
     search = review.get("search") or {}
     if search.get("status") not in (None, "not_configured"):
         lines.append("Google vía SerpApi" + ("" if search.get("status") == "ok" else " · sin resultados verificables"))
@@ -1468,6 +2394,19 @@ def _source_lines(review, host, zone, safe_resource):
 # ------------------------------------------------------------------
 # Secciones
 # ------------------------------------------------------------------
+def changes_title(review, ref_year=None):
+    """«Cambios respecto a la revisión anterior (fecha)», o «Cambios recientes» si no hay revisión anterior."""
+    changes = review.get("changes") or {}
+    previous_at = _utc(changes.get("previous_at"))
+    if not changes.get("previous_id") and not previous_at:
+        return "Cambios recientes"
+    title = "Cambios respecto a la revisión anterior"
+    if previous_at:
+        zone = review.get("timezone") or "UTC"
+        title += f" ({_day(previous_at.astimezone(_zone(zone)), ref_year)})"
+    return title
+
+
 def sections(facts, safe_resource, limit=8):
     """Las mismas secciones narrativas alimentan la pantalla, el texto, el correo y Teams.
 
@@ -1483,14 +2422,11 @@ def sections(facts, safe_resource, limit=8):
     authors = _author_entries(review)
     explained = {"authors"} if authors else set()
     checked = _checked_lines(facts, review, safe_resource, zone, ref_year, host, explained, limit)
-    title = "Cambios respecto a la revisión anterior"
-    previous_at = _utc((review.get("changes") or {}).get("previous_at"))
-    if previous_at:
-        title += f" ({_day(previous_at.astimezone(_zone(zone)), ref_year)})"
+    site_name = (facts.get("site") or {}).get("name")
     return [
         ("Qué revisé", checked),
-        (title, _change_lines(review, zone, ref_year, authors, safe_resource)),
-        ("Detalles menores (no son malware)", _detail_lines(review, host, safe_resource, limit)),
+        (changes_title(review, ref_year), _change_lines(review, zone, ref_year, authors, safe_resource)),
+        ("Detalles menores (no son malware)", _detail_lines(review, host, safe_resource, limit, site_name)),
         ("Acciones en WordPress", action_lines(facts, safe_resource, limit)),
         ("Fuentes", _source_lines(review, host, zone, safe_resource)),
     ]

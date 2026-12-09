@@ -18,6 +18,7 @@
 
 import re
 from dataclasses import dataclass, asdict
+from urllib.parse import unquote
 
 from url_utils import (
     split_url,
@@ -154,7 +155,13 @@ TRUSTED_RESOURCE_PREFIXES = (
     "google.com/maps/embed",
     "youtube.com/embed/",
     "youtube-nocookie.com/embed/",
+    # API oficial del reproductor (la cargan los widgets de vídeo de Elementor,
+    # Divi, etc.). s/player/ lleva un hash de versión que cambia con cada release.
+    "youtube.com/iframe_api",
+    "youtube.com/player_api",
+    "youtube.com/s/player/",
     "player.vimeo.com/video/",
+    "player.vimeo.com/api/",
     "facebook.com/plugins/",
     "connect.facebook.net/",
     "platform.twitter.com/",
@@ -165,6 +172,33 @@ TRUSTED_RESOURCE_PREFIXES = (
     "fundingchoicesmessages.google.com/",
     "adtrafficquality.google/",
 )
+
+# CDN publicas que sirven JavaScript publicado por CUALQUIERA: paquetes npm,
+# repositorios de GitHub y buckets de Cloud Storage / Firebase. No se pueden
+# dar por legitimas (un payload puede alojarse ahi) ni son sospechosas por si
+# solas (muchos temas cargan librerias desde ellas). Un <script> servido desde
+# aqui se registra con puntuacion NEUTRA (INFO) y solo sube de nivel con las
+# señales de CDN_ESCALATION_SIGNALS. Prefijo -> como identificar el paquete o
+# repositorio en la ruta ("" = sin identidad: bucket o URL combinada).
+# Orden: lo especifico antes que lo general.
+USER_CONTENT_CDNS = (
+    ("jsdelivr.net/gh/", "repo"),  # cdn. y sus espejos (fastly., gcore.)
+    ("jsdelivr.net/npm/", "package"),
+    ("jsdelivr.net/", ""),  # otras rutas: /wp/, /combine/
+    ("unpkg.com/", "package"),
+    ("storage.googleapis.com/", ""),
+    ("commondatastorage.googleapis.com/", ""),
+    ("firebasestorage.googleapis.com/", ""),
+)
+
+# Unicas señales que pueden subir de nivel un script de esas CDN. El resto
+# (dominio nuevo, TLD, nicho...) no aporta: el dominio es el de la CDN.
+CDN_ESCALATION_SIGNALS = frozenset(
+    {"anomalous_path", "library_masquerade", "hidden_script", "spam_keywords"}
+)
+
+# Codigo de la señal informativa (0 puntos) que marca la puntuacion neutra
+USER_CONTENT_CDN = "user_content_cdn"
 
 # Leet-speak basico para detectar paypa1, g00gle, etc.
 _LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t"})
@@ -184,6 +218,7 @@ POINTS = {
     "hidden_script": 2,
     "new_domain": 1,
     "trusted_provider": -6,
+    USER_CONTENT_CDN: 0,
 }
 
 
@@ -202,6 +237,31 @@ def trusted_prefix(url: str):
         if url_matches(url, prefix):
             return prefix
     return None
+
+
+def user_content_cdn(url: str):
+    """Prefijo de USER_CONTENT_CDNS que cubre `url` (CDN de contenido de usuario), o None."""
+    for prefix, _ in USER_CONTENT_CDNS:
+        if url_matches(url, prefix):
+            return prefix
+    return None
+
+
+def _cdn_identity(prefix: str, path: str) -> str:
+    """
+    Paquete npm ('jquery', '@popperjs/core') o repositorio de GitHub
+    ('usuario/repo') que la CDN sirve en `path`, sin version. "" si la CDN no
+    tiene esa nocion (bucket, URL combinada).
+    """
+    style = dict(USER_CONTENT_CDNS).get(prefix, "")
+    if not style:
+        return ""
+    _, p_path, _ = split_url(prefix)
+    segs = [s for s in path[len(p_path.rstrip("/")):].split("/") if s]
+    if not segs:
+        return ""
+    n = 2 if style == "repo" or segs[0].startswith("@") else 1
+    return re.sub(r"@[^/]*$", "", "/".join(segs[:n]))
 
 
 def _filename(path: str) -> str:
@@ -302,7 +362,15 @@ def evaluate_resource(
     host, path, _ = split_url(url)
     if not host:
         return signals
-    
+
+    # Script de una CDN de contenido de usuario: puntuacion neutra (ver
+    # USER_CONTENT_CDNS). Un dominio que el operador puso en la lista de spam
+    # conserva la evaluacion normal. La ruta se decodifica: Firebase codifica
+    # las carpetas del objeto (uploads%2Fx.js).
+    cdn = user_content_cdn(url) if kind == SCRIPT and not is_spam_domain else None
+    if cdn:
+        path = unquote(path)
+
     # --- Confianza: servicio legitimo conocido (reduce) ---
     prefix = trusted_prefix(url)
     if prefix:
@@ -341,7 +409,14 @@ def evaluate_resource(
     if kind == SCRIPT:
         hay = f"{(tag_id or '').lower()} {fname.lower()}"
         lib = next((l for l in _KNOWN_LIBS if l in hay), None)
-        if lib:
+        if lib and cdn:
+            # En una CDN de paquetes la libreria es legitima si la sirve un
+            # paquete o repositorio con su nombre (npm/jquery@3/...).
+            ident = _cdn_identity(cdn, path)
+            if lib not in ident:
+                origin = f"el paquete o repositorio '{ident}'" if ident else f"un almacenamiento de terceros ({host})"
+                signals.append(_sig("library_masquerade", f"Aparenta ser '{lib}' pero la CDN lo sirve desde {origin}"))
+        elif lib:
             signals.append(_sig("library_masquerade", f"Aparenta ser '{lib}' pero se carga desde un dominio ajeno ({host})"))
 
     # --- Palabras spam (excluye el TLD para no duplicar con high_risk_tld) ---
@@ -355,6 +430,11 @@ def evaluate_resource(
         signals.append(_sig("hidden_script", "Script cargado dentro de un elemento oculto"))
     if new_domain:
         signals.append(_sig("new_domain", "Dominio nuevo: el sitio no había cargado recursos de aquí antes"))
+
+    if cdn:
+        signals = [
+            _sig(USER_CONTENT_CDN, f"CDN pública de contenido de usuario ({cdn}): informativo salvo otras señales")
+        ] + [s for s in signals if s.code in CDN_ESCALATION_SIGNALS]
 
     return signals
 

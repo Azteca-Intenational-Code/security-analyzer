@@ -241,6 +241,26 @@ class ClaudeResult:
 # =============================================================
 
 
+def _triggers_analysis(threat, niche: str) -> bool:
+    """
+    Si la amenaza de patrones justifica llamar a Claude. Un script de CDN de
+    contenido de usuario que severity.py deja en INFO (sin señales que lo
+    suban) es informativo: no gasta creditos de IA. Ante cualquier duda, si.
+    """
+    ctx = getattr(threat, "extra_context", None)
+    if not isinstance(ctx, dict) or not ctx.get("user_content_cdn"):
+        return True
+    try:
+        from severity import INFO, classify_threat
+
+        c = classify_threat(threat.threat_type, niche, ctx,
+                            resource_url=getattr(threat, "resource_url", None))
+        return c.severity != INFO
+    except Exception as e:  # sin clasificador: comportamiento anterior
+        logger.debug("Claude: no se pudo clasificar %r: %s", threat, e)
+        return True
+
+
 def analyze(
     html_results: list, site: dict, pattern_threats: list = None, force: bool = False
 ) -> ClaudeResult:
@@ -259,6 +279,9 @@ def analyze(
         retorna ClaudeResult(triggered=False, error=mensaje).
     """
     # --- Condiciones de activacion ---
+    # Las INFO de CDN de contenido de usuario no cuentan (ver _triggers_analysis)
+    niche = site.get("niche", "general")
+    pattern_threats = [t for t in (pattern_threats or []) if _triggers_analysis(t, niche)]
     has_html = any(r.get("html") for r in html_results if not r.get("error"))
     has_threats = bool(pattern_threats)
 

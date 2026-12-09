@@ -25,7 +25,8 @@ CATEGORY_LABELS = {
     "language": "Páginas en idiomas inesperados",
     "scripts": "Scripts o código sospechoso",
     "injected_links": "Enlaces inyectados o páginas spam",
-    "external_review": "Enlaces externos por revisar",
+    # Enlaces <a> por revisar y scripts o iframes de terceros sin indicios: «recursos» cubre ambos.
+    "external_review": "Recursos externos por revisar",
     "other": "Otros hallazgos",
 }
 CATEGORY_ORDER = list(CATEGORY_LABELS)
