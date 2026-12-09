@@ -133,7 +133,7 @@ Límites conocidos del informe:
 - Base analizada: rama `main`, commit `8478efd11d30d9bed67b3135291408af565a6ad9`, del 16 de noviembre de 2026: `Agregando correcciones Teams y WP`.
 - Historial descargado: seis commits. Los nombres de fases en comentarios y pruebas son históricos; no describen por sí solos el avance actual.
 - Situación: aplicación con bastante funcionalidad implementada, pero con instalación y pruebas acopladas a un servidor Ubuntu concreto. No se verificó un despliegue completo ni el funcionamiento de integraciones reales.
-- El repositorio original no incluye README, manifiesto Python versionado (`requirements.txt` o `pyproject.toml`), configuración de CI ni archivos de ejemplo para las variables de entorno. La lista Python se genera desde `install.sh`.
+- El repositorio original no incluye README, manifiesto Python versionado (`requirements.txt` o `pyproject.toml`), configuración de CI ni archivos de ejemplo para las variables de entorno. La lista Python se genera desde `install.sh`. La rama `feature/informe-langgraph` añade la plantilla `opt/saaf/config/saaf.env.example`.
 
 Esta fotografía no sustituye revisar el código actual. Al actualizarla, indicar fecha, commit y evidencias; distinguir implementación, prueba local e integración real.
 
@@ -267,11 +267,29 @@ python opt/saaf/orchestrator.py --dry-run --csv opt/saaf/config/sites.csv
 
 ### Configuración relevante
 
+`opt/saaf/config/saaf.env.example` es la plantilla versionada de todas las variables, con sus valores por defecto. Se copia como `opt/saaf/config/saaf.env`, que Git ignora. Todas sus líneas están comentadas, porque una variable activa con valor vacío no equivale a una ausente; por ejemplo, `SAAF_USER=` vacío deja un usuario vacío.
+
+SAAF no carga ese archivo por sí mismo:
+
+- En Linux lo cargan las unidades systemd con `EnvironmentFile=`. Esas unidades todavía apuntan a la ruta del servidor original.
+- En Windows se carga en la sesión de PowerShell antes de arrancar Streamlit:
+
+~~~powershell
+Get-Content opt/saaf/config/saaf.env | ForEach-Object {
+  if ($_ -match '^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=(.*)$') {
+    Set-Item -Path "env:$($Matches[1])" -Value ($Matches[2].Trim().Trim('"').Trim("'"))
+  }
+}
+~~~
+
 | Variable / almacenamiento | Uso |
 | --- | --- |
 | `SAAF_DB_PATH` | Ruta SQLite; definir antes de importar `database` |
 | `SAAF_USER`, `SAAF_PASSWORD`, `SAAF_AUTH_SALT` | Login del dashboard |
-| `ANTHROPIC_API_KEY` | Análisis Claude; también se intenta leer el `config/saaf.env` de la ruta original |
+| `ANTHROPIC_API_KEY` | Análisis Claude; si no está en el entorno, se lee de `opt/saaf/config/saaf.env` del checkout |
+| `SAAF_DASHBOARD_URL` | Enlace al dashboard en correos y Teams; las alertas base usan por defecto la IP del servidor original |
+| `SAAF_SERPAPI_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` | Búsqueda en Google y Search Console del informe detallado; opcionales |
+| `PUPPETEER_EXECUTABLE_PATH` | Chrome o Chromium del scraper |
 | `SAAF_CLAUDE_TIMEOUT`, `SAAF_CLAUDE_MAX_RETRIES` | Límites del cliente Anthropic |
 | `SAAF_AI_ERROR_FAILS_AUDIT` | Por defecto `1`; con `0` el fallo de IA base permite terminar con advertencias |
 | `SAAF_ENHANCEMENTS` | `0` desactiva las mejoras opcionales |
