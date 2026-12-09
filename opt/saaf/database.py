@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Ruta de la BD — sobreescribible con variable de entorno para tests
 DB_PATH = Path(
     os.environ.get(
-        "SAAF_DB_PATH", "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/data/saaf.db"
+        "SAAF_DB_PATH", Path(__file__).resolve().parent / "data" / "saaf.db"
     )
 )
 
@@ -747,6 +747,32 @@ def _pid_alive(pid):
     """True/False si el proceso existe en ESTE host; None si no se puede saber."""
     if not pid:
         return None
+    if os.name == "nt":
+        # En Windows os.kill(pid, 0) usa TerminateProcess. Consultar un handle
+        # de sincronización permite comprobar la existencia sin enviar señales.
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            process_id = int(pid)
+        except (TypeError, ValueError):
+            return None
+        if not 0 < process_id <= 0xFFFFFFFF:
+            return None
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, process_id)  # SYNCHRONIZE
+        if not handle:
+            return False if ctypes.get_last_error() == 87 else None  # ERROR_INVALID_PARAMETER
+        try:
+            return {0: False, 258: True}.get(kernel.WaitForSingleObject(handle, 0))
+        finally:
+            kernel.CloseHandle(handle)
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:

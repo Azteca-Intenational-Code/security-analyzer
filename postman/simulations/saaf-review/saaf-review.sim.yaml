@@ -1,0 +1,6 @@
+simulation: saaf-review
+routing: path
+mocks:
+  - name: saaf-read-sources
+    routeKey: sources
+    path: postman/mocks/saaf-read-sources/config.yaml

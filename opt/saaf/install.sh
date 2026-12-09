@@ -66,7 +66,7 @@ anthropic
 playwright>=1.45
 REQEOF
 
-"${PYTHON_VENV}/bin/pip" install --no-cache-dir -r "${SAAF_BASE}/requirements.txt"
+"${PYTHON_VENV}/bin/pip" install --no-cache-dir -r "${SAAF_BASE}/requirements.txt" -r "${SAAF_BASE}/requirements-review.txt"
 
 # Chromium de Playwright para enviar reportes a Teams (sin webhook). Se instala en una ruta
 # compartida para que el servicio (User=admin_ubuntu) lo encuentre aunque install.sh corra como root.

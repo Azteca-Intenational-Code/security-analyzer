@@ -46,14 +46,20 @@ STATE_ICON = {
 }
 
 
+# Reportes recientes que se revisan para saltar los diagnósticos (auditorías FAILED con informe detallado).
+REGULAR_SCAN = 20
+
+
 def previous_report(site_id: int, before_audit_id: int):
-    """(audit_id, created_at) del reporte anterior del sitio, o None."""
+    """(audit_id, created_at) del reporte anterior del sitio, o None. Los reportes diagnósticos no cuentan."""
     store.ensure_schema()
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT audit_id, created_at FROM enh_reports WHERE site_id=? AND audit_id<? ORDER BY audit_id DESC LIMIT 1",
-            (site_id, before_audit_id),
-        ).fetchone()
+        rows = conn.execute(
+            "SELECT audit_id, created_at, report FROM enh_reports WHERE site_id=? AND audit_id<? "
+            "ORDER BY audit_id DESC LIMIT ?",
+            (site_id, before_audit_id, REGULAR_SCAN),
+        ).fetchall()
+    row = next((r for r in rows if not store.jload(r["report"], {}).get("diagnostic")), None)
     return (row["audit_id"], row["created_at"]) if row else None
 
 

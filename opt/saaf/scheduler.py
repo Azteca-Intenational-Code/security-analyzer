@@ -15,7 +15,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-LOG_DIR = Path("/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/logs")
+_BASE = Path(__file__).resolve().parent
+LOG_DIR = Path(os.environ.get("SAAF_LOG_DIR", _BASE / "logs"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
@@ -28,8 +29,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("scheduler")
 
-sys.path.insert(0, "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf")
-sys.path.insert(0, "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/scripts/python")
+sys.path.insert(0, str(_BASE))
+sys.path.insert(0, str(_BASE / "scripts" / "python"))
 
 # =============================================================
 # Importaciones con manejo de errores claro

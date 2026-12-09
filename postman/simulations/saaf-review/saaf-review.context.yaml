@@ -1,0 +1,23 @@
+purpose:
+  stands_in_for: REST público de WordPress, inspección de Search Console y resultados orgánicos de SerpApi.
+  unblocks: Verificar los clientes de SAAF con HTTP local y respuestas sintéticas de lectura.
+assumptions:
+  - id: wp-pagination-and-separate-source-failures
+    status: supported
+    claim: El cliente sigue X-WP-TotalPages y conserva los posts si falla la colección de páginas.
+    reason: Los dos inventarios se registran con sus propios resultados.
+    verification: Los eventos del 7 dic 2026 registraron dos GET de posts con page 1 y 2 y respuesta 200. El GET de páginas devolvió 503. El cliente conservó los dos posts y marcó cobertura parcial.
+    source: https://developer.wordpress.org/rest-api/using-the-rest-api/pagination/
+    updated_at: "2026-12-07"
+  - id: google-index-and-search-states
+    status: supported
+    claim: El cliente distingue una URL desconocida para el índice, un acceso denegado y cero resultados orgánicos.
+    reason: El reporte conserva el significado de cada fuente.
+    verification: El registro local incluye dos POST de inspección con 200 y 403 y un GET de SerpApi con 200 y Fully empty. El cliente guardó tres estados distintos. Se usaron respuestas sintéticas a partir de la documentación pública. Las búsquedas de mocks de los proveedores no estuvieron disponibles en esta sesión. La simulación no mide autenticación ni acceso real a propiedades.
+    source: https://developers.google.com/webmaster-tools/v1/urlInspection.index/inspect
+    updated_at: "2026-12-07"
+fingerprints:
+  id: saaf-review
+  date: "2026-12-07"
+  commit: 8478efd11d30d9bed67b3135291408af565a6ad9
+  cli: 1.73.0

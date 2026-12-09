@@ -101,6 +101,37 @@ def _is_valid_http_url(url: str) -> bool:
 # =============================================================
 
 
+def sitemap_candidates(site: dict) -> list[str]:
+    base = site["url"]
+    urls = [site.get("sitemap_url"), *(urljoin(base.rstrip("/") + "/", name) for name in (
+        "sitemap.xml", "sitemap_index.xml", "sitemap-index.xml",
+    ))]
+    return list(dict.fromkeys(url for url in urls if url))
+
+
+def parse_sitemap(raw: str, content_type: str = "") -> tuple[str, list]:
+    """Retorna el tipo y los pares (loc, lastmod), incluso para el índice."""
+    raw = raw.strip()
+    if not raw.startswith("<") and "xml" not in content_type.lower():
+        rows = [(line.strip(), None) for line in raw.splitlines() if _is_valid_http_url(line.strip())]
+        if rows:
+            return "urlset", rows
+        raise ValueError("Sitemap de texto sin URLs válidas")
+
+    root = ElementTree.fromstring(raw.encode("utf-8"))
+    ns, kind = root.tag.rsplit("}", 1) if "}" in root.tag else ("", root.tag)
+    ns = ns + "}" if ns else ""
+    child = {"sitemapindex": "sitemap", "urlset": "url"}.get(kind)
+    if child is None:
+        raise ValueError("El documento no es un sitemap")
+    rows = []
+    for entry in root.iterfind(ns + child):
+        loc = entry.findtext(ns + "loc", "").strip()
+        if loc:
+            rows.append((loc, entry.findtext(ns + "lastmod", "").strip() or None))
+    return kind, rows
+
+
 def _fetch_sitemap_urls(
     sitemap_url: str, session: requests.Session, visited: set = None, depth: int = 0
 ) -> list:
@@ -121,68 +152,21 @@ def _fetch_sitemap_urls(
         logger.warning("Error descargando sitemap %s: %s", sitemap_url, e)
         return []
 
-    content_type = resp.headers.get("Content-Type", "")
-    raw = resp.text.strip()
-
-    # Detectar si es XML o texto plano
-    if not raw.startswith("<") and "xml" not in content_type:
-        # Puede ser un sitemap de texto plano (una URL por línea)
-        urls = [
-            line.strip()
-            for line in raw.splitlines()
-            if line.strip() and _is_valid_http_url(line.strip())
-        ]
-        logger.info("Sitemap texto plano: %d URLs en %s", len(urls), sitemap_url)
-        return urls[:MAX_SITEMAP_URLS]
-
-    # Parsear XML
     try:
-        root = ElementTree.fromstring(raw.encode("utf-8"))
-    except ElementTree.ParseError as e:
+        kind, rows = parse_sitemap(resp.text, resp.headers.get("Content-Type", ""))
+    except (ElementTree.ParseError, ValueError) as e:
         logger.warning("Error parseando XML del sitemap %s: %s", sitemap_url, e)
         return []
 
-    # Eliminar namespace para simplificar la búsqued
-    tag = root.tag
-    ns = ""
-    if tag.startswith("{"):
-        ns = tag.split("}")[0] + "}"
-
+    if kind == "urlset":
+        return [_normalize_url(loc) for loc, _ in rows if _is_valid_http_url(loc)][:MAX_SITEMAP_URLS]
     urls = []
-
-    # Sitemap index — contiene referencias a otros sitemaps
-    if root.tag in (f"{ns}sitemapindex", "sitemapindex"):
-        child_sitemaps = [
-            loc.text.strip()
-            for sm in root.findall(f"{ns}sitemap")
-            for loc in sm.findall(f"{ns}loc")
-            if loc.text and loc.text.strip()
-        ]
-        logger.info(
-            "Sitemap index: %d sitemaps hijos en %s", len(child_sitemaps), sitemap_url
-        )
-        for child_url in child_sitemaps:
-            if len(urls) >= MAX_SITEMAP_URLS:
-                break
-            child_urls = _fetch_sitemap_urls(child_url, session, visited, depth + 1)
-            remaining = MAX_SITEMAP_URLS - len(urls)
-            urls.extend(child_urls[:remaining])
-
-    # Sitemap normal — contiene URLs de páginas
-    elif root.tag in (f"{ns}urlset", "urlset"):
-        for url_el in root.findall(f"{ns}url"):
-            if len(urls) >= MAX_SITEMAP_URLS:
-                # Cortar durante el loop — no iterar millones de elementos innecesariamente
-                break
-            loc = url_el.find(f"{ns}loc")
-            if loc is not None and loc.text and loc.text.strip():
-                url = _normalize_url(loc.text.strip())
-                if _is_valid_http_url(url):
-                    urls.append(url)
-        logger.info("Sitemap normal: %d URLs en %s", len(urls), sitemap_url)
-
-    # Truncar por si acaso (sitemap index puede haber excedido via extend)
-    return urls[:MAX_SITEMAP_URLS]
+    for loc, _ in rows:
+        remaining = MAX_SITEMAP_URLS - len(urls)
+        if not remaining:
+            break
+        urls.extend(_fetch_sitemap_urls(loc, session, visited, depth + 1)[:remaining])
+    return urls
 
 
 def fetch_from_sitemap(
@@ -197,22 +181,7 @@ def fetch_from_sitemap(
     """
     s = session or _make_session()
     base_url = site["url"]
-    sitemap_url = site.get("sitemap_url")
-
-    # Candidatos a probar en orden
-    candidates = []
-    if sitemap_url:
-        candidates.append(sitemap_url)
-    candidates += [
-        urljoin(base_url + "/", "sitemap.xml"),
-        urljoin(base_url + "/", "sitemap_index.xml"),
-        urljoin(base_url + "/", "sitemap-index.xml"),
-    ]
-    # Eliminar duplicados preservando orden
-    seen = set()
-    candidates = [c for c in candidates if not (c in seen or seen.add(c))]
-
-    for candidate in candidates:
+    for candidate in sitemap_candidates(site):
         if on_progress:
             on_progress(f"Buscando sitemap ({candidate})")
         logger.info("Probando sitemap: %s", candidate)

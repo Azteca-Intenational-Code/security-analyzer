@@ -13,6 +13,7 @@ import net from 'net';
 import http from 'http';
 import https from 'https';
 import { URL } from "url";
+import { captureReviewEvidence } from "./review_evidence.js";
 
 // ============================================
 // 1. TODOS los logs van a stderr
@@ -231,7 +232,9 @@ async function preValidateRedirects(startUrl, maxRedirects = 5, timeoutMs = 1000
 // 4. Detectar Chromium
 // ============================================
 function getChromiumPath() {
-    const configPath = '/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/config/chromium.path';
+    const executable = process.env.PUPPETEER_EXECUTABLE_PATH;
+    if (executable && fs.existsSync(executable)) return executable;
+    const configPath = new URL('../../config/chromium.path', import.meta.url);
     if (fs.existsSync(configPath)) {
         const savedPath = fs.readFileSync(configPath, 'utf-8').trim();
         if (savedPath && fs.existsSync(savedPath)) return savedPath;
@@ -264,6 +267,7 @@ function getChromiumPath() {
 // ============================================
 (async () => {
     const rawUrl = process.argv[2];
+    const detailed = process.argv.includes("--review-evidence", 3);
     if (!rawUrl) {
         const errorResult = {
             html: null, url: null, status_code: null,
@@ -353,6 +357,22 @@ function getChromiumPath() {
 
         browser = await puppeteer.launch(launchOptions);
         const page = await browser.newPage();
+        const pendingStyles = new Set();
+        let failedStyles = 0;
+        if (detailed) {
+            await page.setViewport({width: 1366, height: 900});
+            page.on("request", req => {
+                if (req.resourceType() === "stylesheet") pendingStyles.add(req);
+            });
+            // Una hoja que responde con HTTP >=400 falla igual para cualquier visitante (no es un hueco de la
+            // captura): solo cuentan las abortadas o con error de red y las que siguen pendientes.
+            page.on("requestfinished", req => {
+                pendingStyles.delete(req);
+            });
+            page.on("requestfailed", req => {
+                if (pendingStyles.delete(req)) failedStyles++;
+            });
+        }
 
         const timeStart = Date.now();
 
@@ -372,14 +392,32 @@ function getChromiumPath() {
 
         let finalPageUrl = page.url();
         // Proteccion contra about:blank u otros esquemas no HTTP/HTTPS
-        if (finalPageUrl && !finalPageUrl.startsWith('http://') && finalPageUrl.startsWith('https://')) {
+        if (finalPageUrl && !finalPageUrl.startsWith('http://') && !finalPageUrl.startsWith('https://')) {
             log.warn(`URL final no es HTTP/HTTPS: ${finalPageUrl}, se reemplaza por ${finalUrl}`);
+            finalPageUrl = finalUrl;
+        } else if (!detailed && finalPageUrl.startsWith('https://')) {
+            // Semántica de la auditoría tradicional: en https se informa la URL prevalidada, no la navegación
+            // posterior por JS o meta refresh (url_found sigue siendo la página del sitio).
             finalPageUrl = finalUrl;
         }
         result.url = finalPageUrl;
         result.status_code = response ? response.status() : null;
         result.html = await page.content();
         result.response_time_ms = responseTimeMs;
+
+        if (detailed && result.status_code >= 200 && result.status_code < 300) {
+            try {
+                await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+                await new Promise(resolve => setTimeout(resolve, 300));
+                await page.evaluate(() => window.scrollTo(0, 0));
+                result.review = await captureReviewEvidence(page);
+                result.review.css_gaps = failedStyles + pendingStyles.size;
+                result.html = await page.content();
+            } catch (err) {
+                log.warn("No se pudo completar la inspección del DOM", err.name);
+                result.review = {status: "unavailable"};
+            }
+        }
 
         // Obtener la cadena de redirecciones de Puppeteer y validar cada una
         if (response && response.request().redirectChain().length > 0) {

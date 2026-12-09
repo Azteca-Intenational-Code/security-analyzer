@@ -22,10 +22,9 @@ from urllib.parse import urlparse, urlunparse
 # ------------------------------------------------------------------
 # Logging — archivo + consola
 # ------------------------------------------------------------------
-LOG_DIR = Path("/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/logs")
+_BASE = Path(__file__).resolve().parent
+LOG_DIR = Path(os.environ.get("SAAF_LOG_DIR", _BASE / "logs"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-DATA_DIR = Path("/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,7 +42,6 @@ logger = logging.getLogger("orchestrator")
 import json
 import subprocess
 
-_BASE = Path(__file__).parent
 sys.path.insert(0, str(_BASE))
 sys.path.insert(0, str(_BASE / "scripts" / "python"))
 
@@ -128,9 +126,7 @@ except ImportError as e:
     sys.exit(1)
 
 
-SCRAPER_PATH = Path(
-    "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/scripts/node/scraper.js"
-)
+SCRAPER_PATH = _BASE / "scripts" / "node" / "scraper.js"
 
 # =============================================================
 # Utilidades
@@ -290,7 +286,7 @@ def _extract_json_from_output(stdout: str) -> dict:
     raise ValueError("No se encontro un objeto JSON valido en stdout")
 
 
-def _run_scraper(url: str) -> dict:
+def _run_scraper(url: str, *, detailed=False) -> dict:
     """
     Llama a scraper.js via subprocess y devuelve el resultado JSON.
     Usa _extract_json_from_output() para manejar ruido en stdout
@@ -304,14 +300,15 @@ def _run_scraper(url: str) -> dict:
         "response_time_ms": None,
     }
     try:
-        proc = subprocess.run(
-            ["node", str(SCRAPER_PATH), url], capture_output=True, text=True, timeout=35
-        )
+        args = ["node", str(SCRAPER_PATH), url]
+        if detailed:
+            args.append("--review-evidence")
+        proc = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=35)
         return _extract_json_from_output(proc.stdout)
 
     except subprocess.TimeoutExpired:
         logger.warning("Timeout en scraper para %s", url)
-        return {**error_template, "error": "Timeout en scraper (60s)"}
+        return {**error_template, "error": "Timeout en scraper (35s)"}
 
     except ValueError as e:
         # _extract_json_from_output no encontro JSON valido
@@ -432,7 +429,31 @@ def _fail_result(result: dict, audit_id, status: str, error: str) -> dict:
     return result
 
 
-def _run_enhancements(site, site_id, audit_id, threats, html_results, result):
+def _detailed_settings(site_id, run):
+    # Interruptor de emergencia: con SAAF_ENHANCEMENTS=0 ni siquiera se importa el paquete.
+    if os.environ.get("SAAF_ENHANCEMENTS", "1").strip() == "0":
+        return None
+    from enhancements import config
+
+    if config.killed():
+        return None
+    global_config = config.get_global()
+    if not global_config["enabled"]:
+        return None
+    site_config = config.get_site_config(site_id)
+    review = site_config["review"]
+    if not review["enabled"]:
+        return None
+    try:
+        from enhancements.review_graph import collect_review
+    except ImportError:
+        run.warn("Informe detallado no disponible. Instala requirements-review.txt.")
+        return None
+    return collect_review, {**review, "wp_base": site_config["wp"]["base_url"],
+                            "ai_enabled": global_config["ai_enabled"]}
+
+
+def _run_enhancements(site, site_id, audit_id, threats, html_results, result, *, review=None, diagnostic=False):
     """
     Post-proceso OPCIONAL (paquete enhancements: agrupacion, IA contextual,
     historial, correccion autorizada y reportes por Teams/correo).
@@ -442,8 +463,8 @@ def _run_enhancements(site, site_id, audit_id, threats, html_results, result):
     try:
         from enhancements import run_after_audit
 
-        run_after_audit(site, site_id, audit_id, threats, html_results,
-                        audit_status=result.get("status"))
+        run_after_audit(site, site_id, audit_id, threats, html_results, audit_status=result.get("status"),
+                        review=review, diagnostic=diagnostic)
     except Exception:
         try:
             from enhancements import get_logger
@@ -515,11 +536,43 @@ def audit_site(
     ai_error = None
     classified = []
     enh_ctx = None  # se llena solo si la auditoria termino y quedo cerrada por este proceso
+    review = None
+    review_diagnostic = False
 
     try:
         # --- Paso 1: obtener URLs a auditar ---
         run.checkpoint("Obteniendo URLs del sitio", 3)
-        crawl_result = get_urls(site, on_progress=lambda t: run.checkpoint(t, 3))
+        try:
+            detailed = _detailed_settings(site_id, run)
+        except Exception as exc:
+            # Una avería del postproceso no cambia el estado del núcleo: solo queda en el log.
+            logger.warning("Configuración del informe detallado no disponible (%s)", type(exc).__name__)
+            detailed = None
+        if detailed:
+            collect, review_config = detailed
+            review_site = {**site, "sitemap_url": site.get("sitemap_url") or db_site["sitemap_url"]}
+            try:
+                review, crawl_result, homepage_result, html_results = collect(
+                    review_site, site_id, audit_id, review_config,
+                    scrape=lambda url: _run_scraper(url, detailed=True),
+                    progress=run.checkpoint, spam_hosts=get_spam_domains(),
+                )
+            except (AuditCancelled, AuditAborted, AuditError):
+                raise
+            except Exception as exc:
+                # El informe detallado está aislado: si falla, la auditoría sigue por el camino tradicional.
+                logger.error("Fallo en el informe detallado de la auditoría %s", audit_id, exc_info=True)
+                run.warn(f"No se pudo generar el informe detallado ({type(exc).__name__}); "
+                         "se usó la auditoría tradicional.")
+                detailed, review = None, None
+            else:
+                if review["coverage"]["status"] != "complete":
+                    run.warn("Cobertura incompleta en el informe detallado. Consulta el detalle por URL.")
+        if not detailed:
+            crawl_result = get_urls(site, on_progress=lambda t: run.checkpoint(t, 3))
+            run.checkpoint("Verificando disponibilidad", 8)
+            homepage_url = site["url"]
+            homepage_result = _run_scraper(homepage_url)
         crawl_method = crawl_result.method
         result["crawl"] = crawl_result
         logger.info("  Crawl [%s]: %d URLs", crawl_result.method, len(crawl_result.urls))
@@ -527,9 +580,6 @@ def audit_site(
         # --- Paso 2a: uptime desde la homepage explicita ---
         # Siempre medir uptime en site['url'], independientemente del orden del crawl.
         # Esto evita falsos DOWN cuando la primera URL del crawl es una pagina interna.
-        run.checkpoint("Verificando disponibilidad", 8)
-        homepage_url = site["url"]
-        homepage_result = _run_scraper(homepage_url)
         is_up = not bool(homepage_result.get("error")) and bool(homepage_result.get("html"))
         status_code = homepage_result.get("status_code")
         response_time = homepage_result.get("response_time_ms")
@@ -550,26 +600,28 @@ def audit_site(
                 run.warn(f"No se pudo enviar la alerta de sitio caído: {e}")
 
         # --- Paso 2b: fetch HTML de todas las URLs del crawl ---
-        html_results = [homepage_result]  # homepage ya scrapeada, incluir en analisis
-        pending_urls = [
-            u for u in crawl_result.urls if u.rstrip("/") != homepage_url.rstrip("/")
-        ]
-        total_pages = len(pending_urls) + 1
-        for i, url in enumerate(pending_urls, 1):
-            run.checkpoint(
-                f"Descargando páginas ({i + 1}/{total_pages})",
-                10 + int(60 * i / total_pages),
-                pages_done=i, pages_total=total_pages,
-            )
-            logger.debug(" Scraping: %s", url)
-            html_results.append(_run_scraper(url))
+        if not detailed:
+            html_results = [homepage_result]  # homepage ya scrapeada, incluir en analisis
+            pending_urls = [
+                u for u in crawl_result.urls if u.rstrip("/") != homepage_url.rstrip("/")
+            ]
+            total_pages = len(pending_urls) + 1
+            for i, url in enumerate(pending_urls, 1):
+                run.checkpoint(
+                    f"Descargando páginas ({i + 1}/{total_pages})",
+                    10 + int(60 * i / total_pages),
+                    pages_done=i, pages_total=total_pages,
+                )
+                logger.debug(" Scraping: %s", url)
+                html_results.append(_run_scraper(url))
         result["html_results"] = html_results
         urls_analyzed = len(html_results)
         logger.info("  HTML scrapeado: %d páginas", len(html_results))
 
         failed_pages = [r for r in html_results if r.get("error") or not r.get("html")]
         if len(failed_pages) == len(html_results):
-            first = (failed_pages[0].get("error") or "sin contenido")[:160]
+            failed = failed_pages[0] if failed_pages else homepage_result
+            first = (failed.get("error") or "sin contenido")[:160]
             raise AuditError(
                 f"No se pudo descargar ninguna página del sitio ({first}).", "connection"
             )
@@ -756,8 +808,10 @@ def audit_site(
         reason = f"{msg} (etapa: {run.stage})"
         # severidad de lo ya clasificado (si se llego a ese punto) para no perderla
         sev = max_severity(t.severity for t in classified if not getattr(t, "ignored", False) and t.severity != INFO) if classified else None
-        finish_audit(audit_id, crawl_method, urls_analyzed, FAILED, error_msg=reason,
-                     severity_max=sev, warnings="\n".join(run.warnings) or None)
+        review_diagnostic = finish_audit(
+            audit_id, crawl_method, urls_analyzed, FAILED, error_msg=reason,
+            severity_max=sev, warnings="\n".join(run.warnings) or None,
+        )
         result.update(status=FAILED, error=reason)
         logger.error(" ✗ %s — %s", site["name"], reason, exc_info=code == "internal")
         if isinstance(e, (KeyboardInterrupt, SystemExit)):
@@ -765,7 +819,9 @@ def audit_site(
         
     # --- Mejoras posteriores a la auditoria (aisladas; ver paquete enhancements) ---
     if enh_ctx is not None:
-        _run_enhancements(site, site_id, audit_id, enh_ctx[0], enh_ctx[1], result)
+        _run_enhancements(site, site_id, audit_id, enh_ctx[0], enh_ctx[1], result, review=review)
+    elif review is not None and review_diagnostic:
+        _run_enhancements(site, site_id, audit_id, classified, [], result, review=review, diagnostic=True)
 
     return result
 
@@ -966,7 +1022,7 @@ if __name__ == "__main__":
         "--csv",
         type=Path,
         default=None,
-        help="Ruta al archivo sites.csv (default: /home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/config/sites.csv)",
+        help=f"Ruta al archivo sites.csv (por defecto: {CSV_PATH})",
     )
     parser.add_argument(
         "--dry-run",

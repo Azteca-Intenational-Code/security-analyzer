@@ -23,14 +23,11 @@ from database import get_all_sites, init_db, to_local_str  # noqa: E402
 
 from enhancements import config as cfgmod  # noqa: E402
 from enhancements import alerts_sync, distribution, history, pipeline, remediation, reporting, teams_browser  # noqa: E402
-from enhancements import secrets_store, store  # noqa: E402
+from enhancements import review_report, secrets_store, store  # noqa: E402
 from enhancements import schedule as sched  # noqa: E402
 from enhancements.wordpress import WPClient, WPError  # noqa: E402
 
 SEV_ICON = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪"}
-STATE_UI = {"limpio": ("🟢", "Sin hallazgos relevantes"),
-            "atencion": ("🟠", "Requiere atención"),
-            "comprometido": ("🔴", "Posible compromiso")}
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
 
 
@@ -158,8 +155,11 @@ def _tab_reports(sites):
     rep = row["report"]
     f, an = rep["facts"], rep["analysis"]
 
-    icon, text = STATE_UI.get(f["site_state"], ("🟠", ""))
-    st.markdown(f"### {icon} {text}")
+    st.markdown("### " + _esc(reporting.status_heading(f)))
+    if f.get("review"):
+        # Informe v2: veredicto y secciones narrativas primero; el contenido tradicional queda como detalle técnico.
+        _render_detailed_report(row["audit_id"], f)
+        st.markdown("#### Detalle técnico")
     s = f["summary"]
     cols = st.columns(6)
     for col, (k, lbl) in zip(cols, reporting.SUMMARY_LINES):
@@ -178,7 +178,10 @@ def _tab_reports(sites):
 
     st.markdown("#### Problemas agrupados")
     if not f["groups"]:
-        st.success("No hay alertas en esta auditoría.")
+        if f.get("review"):
+            st.caption("La auditoría no registró alertas del analizador base.")
+        else:
+            st.success("No hay alertas en esta auditoría.")
     for g in f["groups"]:
         head = (f"{SEV_ICON.get(g['severity'], '')} {g['label']} — {g['items']} elemento(s) · "
                 f"{g['pages']} página(s) · confianza {g['confidence']}%")
@@ -229,7 +232,7 @@ def _tab_reports(sites):
         st.caption("No se encontraron enlaces externos.")
 
     h = f["history"]
-    st.markdown("#### Comparación con la auditoría anterior")
+    st.markdown("#### Historial de hallazgos" if f.get("review") else "#### Comparación con la auditoría anterior")
     if h.get("previous_audit_id"):
         st.caption(f"Comparado con la auditoría #{h['previous_audit_id']}.")
     else:
@@ -291,6 +294,37 @@ def _tab_reports(sites):
 # =============================================================
 # Autorizaciones
 # =============================================================
+def _render_detailed_report(audit_id, facts):
+    verdict = review_report.verdict(facts)
+    show = {"clean": st.success, "compromised": st.error}.get(verdict["level"], st.warning)
+    show(_esc(verdict["sentence"]))
+    for title, lines in review_report.sections(facts, reporting.defang):
+        if lines:
+            st.markdown("#### " + _esc(title))
+            # Los detalles de una página (líneas Sub) van anidados bajo «{ruta}:».
+            st.markdown("\n".join(("  - " if review_report.nested(line) else "- ") + _esc(line) for line in lines))
+    snapshot = store.get_review_snapshot(audit_id)
+    if snapshot is None:
+        return
+    with st.expander("Evidencia por URL"):
+        rows = []
+        for row in snapshot.get("observations") or []:
+            attempts = row.get("attempts") or []
+            last = attempts[-1] if attempts else {}
+            rows.append({
+                "ID": row.get("id"), "URL": row.get("url"), "Destino": reporting.defang(last.get("final_url")),
+                "Resultado": review_report.OUTCOMES.get(row.get("outcome"), row.get("outcome")),
+                "HTTP": last.get("http"), "Intentos": len(attempts),
+                "Zonas observadas": ", ".join(k for k, found in (row.get("zones") or {}).items() if found),
+                "Fuentes": ", ".join(row.get("sources") or []), "Límite": " ".join(row.get("reasons") or []),
+            })
+        if rows:
+            st.dataframe(rows, hide_index=True, use_container_width=True)
+        st.download_button("Descargar evidencia (JSON)", data=store.jdump(snapshot),
+                           file_name=f"evidencia_saaf_{audit_id}.json", mime="application/json",
+                           key=f"enh_review_download_{audit_id}")
+
+
 def _tab_authorizations():
     st.caption("La confianza de la IA y el permiso para actuar son cosas distintas: aquí aparece todo lo que el "
                "sistema NO se atreve a corregir solo. Nada se modifica en WordPress hasta que lo autorices.")
@@ -453,7 +487,11 @@ def _tab_campaigns(sites):
     site = _site_picker("enh_cfg_site", sites)
     sid = site["id"]
     cfg = cfgmod.get_site_config(sid)
-    t_sched, t_rep, t_ai, t_wp = st.tabs(["🗓️ Programación", "📨 Reportes", "🤖 IA", "🔧 WordPress"])
+    t_sched, t_rep, t_ai, t_wp, t_review = st.tabs(
+        ["🗓️ Programación", "📨 Reportes", "🤖 IA", "🔧 WordPress", "Informe detallado"]
+    )
+    with t_review:
+        _review_form(sid, cfg["review"])
 
     # ---------------- Programacion
     with t_sched:
@@ -654,6 +692,50 @@ def _tab_campaigns(sites):
 # =============================================================
 # General
 # =============================================================
+def _review_form(sid, review):
+    with st.form(f"enh_f_review_{sid}"):
+        enabled = st.checkbox("Generar informe detallado", value=review["enabled"])
+        blog = st.text_input("Ruta del blog", value=review["blog_path"], placeholder="/blog/")
+        left, right = st.columns(2)
+        blog_limit = left.number_input("Entradas del blog que se incluirán", 1, 30, review["blog_limit"])
+        lookback = right.number_input("Ventana de modificaciones (días)", 1, 90, review["lookback_days"])
+        wp = st.checkbox("Leer fechas públicas de WordPress", value=review["wordpress"])
+        recent = st.checkbox("Seleccionar posts recientes y entradas visibles del blog",
+                             value=review["recent_posts_only"])
+        priority = st.text_area("Páginas prioritarias (dos capturas, una ruta por línea)",
+                                value="\n".join(review["priority_paths"]))
+        watch = st.text_area("Rutas vigiladas (una por línea)", value="\n".join(review["watch_paths"]))
+        authors = st.text_area("Sitemaps de autor conocidos (una ruta por línea)",
+                               value="\n".join(review["author_sitemaps"]))
+        left, right = st.columns(2)
+        max_urls = left.number_input("Límite de URL por revisión", 1, 1000, review["max_urls"])
+        attempts = right.number_input("Intentos máximos por URL", 2, 5, review["attempts"])
+        watch_attempts = right.number_input("Intentos por ruta vigilada", 1, 5, review["watch_attempts"])
+        zone = st.text_input("Zona horaria del informe", value=review["timezone"], placeholder="America/Chicago")
+        prop = st.text_input("Propiedad de Search Console (opcional)", value=review["search_property"],
+                             placeholder="sc-domain:example.org")
+        terms = st.text_area("Términos para buscar en Google (uno por línea)",
+                             value="\n".join(review["google_terms"]),
+                             help="La consulta usa SerpApi si se configuró SAAF_SERPAPI_KEY en el servidor.")
+        if st.form_submit_button("Guardar informe detallado"):
+            fields = dict(enabled=enabled, wordpress=wp, recent_posts_only=recent, lookback_days=lookback,
+                          blog_path=blog, blog_limit=blog_limit, priority_paths=priority, watch_paths=watch,
+                          author_sitemaps=authors, max_urls=max_urls, attempts=attempts,
+                          watch_attempts=watch_attempts, timezone=zone,
+                          search_property=prop, google_terms=terms)
+            invalid_path = any(not cfgmod.normalize_review({"watch_paths": [path]})["watch_paths"]
+                               for text in (blog, priority, watch, authors)
+                               for path in text.splitlines() if path.strip())
+            if invalid_path:
+                st.error("Escribe rutas del sitio que comiencen con /, por ejemplo /blog/.")
+            elif cfgmod.normalize_review(fields)["timezone"] != (zone.strip() or "America/Bogota"):
+                st.error("La zona horaria debe ser un nombre IANA válido, por ejemplo America/Chicago.")
+            else:
+                cfgmod.set_site_config(sid, {"review": fields})
+                _flash("success", "Configuración del informe detallado guardada.")
+                st.rerun()
+
+
 def _teams_global_section(g, sites):
     st.markdown("#### 💬 Teams: chat y cuenta comunes")
     st.caption("Un solo chat de Teams para todas las campañas que marquen «Usar el chat común». "

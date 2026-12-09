@@ -13,7 +13,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-CSV_PATH = Path("/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/config/sites.csv")
+CSV_PATH = Path(__file__).resolve().parent / "config" / "sites.csv"
 
 # Columnas requeridas por el CSV
 REQUIRED_COLUMNS = {"name", "url"}

@@ -14,8 +14,9 @@ import logging
 from pathlib import Path
 import streamlit as st
 
-sys.path.insert(0, '/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf')
-sys.path.insert(0, '/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/scripts/python')
+_BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_BASE))
+sys.path.insert(0, str(_BASE / 'scripts' / 'python'))
 
 # =============================================================
 # Logging — igual que scheduler.py, para ver en consola/logs las
@@ -24,7 +25,7 @@ sys.path.insert(0, '/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/scripts/py
 # ningun lado cuando se corre via "streamlit run app.py", porque
 # el proceso nunca configuraba el logging.
 # =============================================================
-LOG_DIR = Path("/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/logs")
+LOG_DIR = Path(os.environ.get("SAAF_LOG_DIR", _BASE / "logs"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 if not logging.getLogger().handlers:

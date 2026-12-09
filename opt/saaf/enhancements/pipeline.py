@@ -19,7 +19,7 @@ from database import get_conn, get_site, get_spam_domains
 from url_utils import get_host
 
 from . import ai_context, alerts_sync, config as cfgmod, distribution, history, items as itm, language, links as lk
-from . import remediation, reporting, store
+from . import remediation, reporting, review_facts, review_report, store
 from . import taxonomy as tx
 from .log import get_logger
 from .wordpress import extract_post_id
@@ -96,17 +96,35 @@ def _apply_trusted_services(items: list, link_rows: list, trusted: list, spam_do
 
 
 def _previous_summary(site_id: int, audit_id: int):
-    """Total de alertas y categorias del reporte anterior de la campaña (para comparar), o None."""
+    """Total de alertas y categorias del reporte anterior de la campaña (para comparar), o None.
+
+    Un reporte diagnóstico (auditoría FAILED) no es una referencia: se toma el último reporte normal."""
     try:
         with get_conn() as conn:
-            row = conn.execute("SELECT report FROM enh_reports WHERE site_id=? AND audit_id<? ORDER BY audit_id DESC LIMIT 1",
-                               (site_id, audit_id)).fetchone()
-        if not row:
+            rows = conn.execute("SELECT report FROM enh_reports WHERE site_id=? AND audit_id<? ORDER BY audit_id DESC "
+                                "LIMIT ?", (site_id, audit_id, history.REGULAR_SCAN)).fetchall()
+        report = next((r for r in (store.jload(row["report"], {}) for row in rows) if not r.get("diagnostic")), None)
+        if not report:
             return None
-        f = store.jload(row["report"], {}).get("facts", {})
+        f = report.get("facts", {})
         return {"alerts": int(f.get("summary", {}).get("alerts", 0)), "groups": [g.get("key") for g in f.get("groups", [])]}
     except Exception:
         return None
+
+
+def _review_history_inputs(review: dict):
+    """(fetched_ok, gone, complete) para el historial con la revisión detallada.
+
+    Misma regla que sin ella: la auditoría verifica ausencias si cargó al menos la mitad de las URL elegibles.
+    Las rutas vigiladas puras y las URL diferidas por el límite no cuentan; las capturas parciales sí se analizaron.
+    """
+    rows = review.get("observations") or []
+    eligible = [r for r in rows if not review_facts.pure_watch(r) and r.get("outcome") != "deferred"]
+    fetched_ok = {itm.norm_page(r["url"]) for r in rows if r.get("outcome") in review_facts.LOADED}
+    gone = {itm.norm_page(r["url"]) for r in rows if r.get("outcome") == "missing"}
+    loaded = sum(r.get("outcome") in review_facts.LOADED for r in eligible)
+    complete = bool(eligible) and loaded / len(eligible) >= 0.5
+    return fetched_ok, gone, complete
 
 
 def _map_threat_ids(audit_id: int, items: list):
@@ -161,7 +179,7 @@ def _save_resources(site_id: int, audit_id: int, link_rows: list):
 
 # ------------------------------------------------------------------
 def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html_results: list,
-                    audit_status: str = None, send: bool = True):
+                    audit_status: str = None, send: bool = True, *, review=None, diagnostic=False):
     """Ejecuta todo el flujo. Devuelve el reporte (dict) o None si esta apagado. Puede lanzar: el llamador aisla."""
     if cfgmod.killed():
         return None
@@ -179,7 +197,7 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     threshold = cfgmod.effective_threshold(site_cfg, glob)
     spam_domains = get_spam_domains()
     old_domains = [d.strip() for d in (db_site.get("old_domains") or "").split(",") if d.strip()]
-    ai_on = bool(glob["ai_enabled"])
+    ai_on = bool(glob["ai_enabled"]) and not diagnostic
     log.info("[%s] Mejoras: auditoría %s (umbral %s%%, IA %s)", db_site["name"], audit_id, threshold, "sí" if ai_on else "no")
 
     # 1) Elementos
@@ -244,7 +262,10 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     fetched_ok = {itm.norm_page(r.get("url")) for r in html_results if r.get("html") and not r.get("error")}
     gone = {itm.norm_page(r.get("url")) for r in html_results if r.get("status_code") in (404, 410)}
     complete = bool(fetched_ok) and len(fetched_ok) / max(len(html_results), 1) >= 0.5
-    hist_result = history.apply_history(site_id, audit_id, items, fetched_ok, gone, complete)
+    if review is not None:
+        fetched_ok, gone, complete = _review_history_inputs(review)
+    hist_result = ({"resolved": []} if diagnostic else
+                   history.apply_history(site_id, audit_id, items, fetched_ok, gone, complete))
 
     # 7) Correcciones (solo si WordPress esta configurado)
     hint_ids = {}
@@ -254,19 +275,21 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
             if pid:
                 hint_ids[itm.norm_page(r["url"])] = pid
     resolved_fps = {r["fingerprint"] for r in hist_result["resolved"]}
-    try:
-        rem_counters = remediation.process_items(db_site, site_id, audit_id, items, site_cfg, glob, hint_ids, resolved_fps)
-    except Exception:
-        log.error("Fallo en el motor de correcciones:\n%s", traceback.format_exc())
-        rem_counters = {"auto_applied": 0, "dry_run": 0, "failed": 0, "pending": 0, "skipped": 0}
+    rem_counters = {"auto_applied": 0, "dry_run": 0, "failed": 0, "pending": 0, "skipped": 0}
+    if not diagnostic:
+        try:
+            rem_counters = remediation.process_items(db_site, site_id, audit_id, items, site_cfg, glob, hint_ids, resolved_fps)
+        except Exception:
+            log.error("Fallo en el motor de correcciones:\n%s", traceback.format_exc())
 
     # 8) Opcion: reflejar el criterio de la auditoria IA en la pantalla Alertas
     #    original (reversible y registrado; ver enhancements/alerts_sync.py).
     muted = {"muted": 0, "legit": 0, "false_positive": 0}
-    try:
-        muted = alerts_sync.apply_to_alerts(site_id, audit_id, legit_items + items, glob)
-    except Exception:
-        log.warning("No se pudo reflejar el criterio en las alertas originales", exc_info=True)
+    if not diagnostic:
+        try:
+            muted = alerts_sync.apply_to_alerts(site_id, audit_id, legit_items + items, glob)
+        except Exception:
+            log.warning("No se pudo reflejar el criterio en las alertas originales", exc_info=True)
 
     # 9) Guardado
     _save_findings(site_id, audit_id, items + legit_items)
@@ -304,17 +327,38 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     _ai_state = analysis.get("site_state")
     if _ai_state in _rank and _rank[_ai_state] > _rank.get(facts["site_state"], 1):
         facts["site_state"] = _ai_state
-    report = {"version": 1, "generated_at": store.now_iso(), "facts": facts, "analysis": analysis}
+    if review is not None:
+        facts["review"] = review_report.compact(review)
+        # Lectura de lo que registro el motor de correcciones (no cambia la remediacion ni el historial).
+        try:
+            facts["remediation"]["actions"] = remediation.audit_actions(site_id, audit_id)
+        except Exception:
+            log.warning("No se pudieron leer las acciones de WordPress de la auditoría", exc_info=True)
+            facts["remediation"]["actions"] = []
+            facts["remediation"]["actions_error"] = True
+        wp_cfg = site_cfg.get("wp") or {}
+        facts["remediation"]["wp"] = {"enabled": bool(wp_cfg.get("enabled")), "auto_fix": bool(wp_cfg.get("auto_fix")),
+                                      "dry_run": bool(wp_cfg.get("dry_run", True))}
+        # Todo lo que el informe presenta como distinto de «Sitio limpio» se envía también con only_if_important.
+        facts["important"] = bool(facts.get("important") or review_report.needs_attention(facts))
+        verdict = review_report.verdict(facts)
+        if (review["coverage"]["status"] != "complete" and facts["site_state"] == "limpio"
+                and verdict["level"] != "clean"):
+            analysis = {**analysis, "text": verdict["sentence"]}
+    report = {"version": 2 if review is not None else 1, "generated_at": store.now_iso(), "facts": facts, "analysis": analysis}
+    if diagnostic:
+        # Reporte de una auditoría FAILED: no sirve como «auditoría anterior» ni como último reporte programado.
+        report["diagnostic"] = True
 
     # 11) Guardar reporte y enviar
     dispatch_res = []
     with get_conn() as conn:
-        conn.execute(
+        inserted = conn.execute(
             """INSERT OR IGNORE INTO enh_reports (site_id, audit_id, created_at, ai_used, ai_error, report, dispatch)
                VALUES (?,?,?,?,?,?,?)""",
             (site_id, audit_id, report["generated_at"], 1 if (ai_info["classify_used"] or analysis.get("ai_used")) else 0,
-             analysis.get("error_human"), store.jdump(report), None))
-    if send and site_cfg["report"]["mode"] == "after_each_audit":
+             analysis.get("error_human"), store.jdump(report), None)).rowcount == 1
+    if inserted and send and not diagnostic and site_cfg["report"]["mode"] == "after_each_audit":
         try:
             dispatch_res = distribution.dispatch(site_id, report)
         except Exception:
@@ -332,7 +376,8 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
 # ------------------------------------------------------------------
 # Lectura (interfaz)
 # ------------------------------------------------------------------
-def get_report(report_id: int = None, site_id: int = None, audit_id: int = None):
+def get_report(report_id: int = None, site_id: int = None, audit_id: int = None, regular: bool = False):
+    """Último reporte que cumple los filtros. regular=True omite los reportes diagnósticos (auditorías FAILED)."""
     store.ensure_schema()
     q, params = "SELECT * FROM enh_reports WHERE 1=1", []
     if report_id:
@@ -341,13 +386,20 @@ def get_report(report_id: int = None, site_id: int = None, audit_id: int = None)
         q += " AND site_id=?"; params.append(site_id)
     if audit_id:
         q += " AND audit_id=?"; params.append(audit_id)
-    q += " ORDER BY id DESC LIMIT 1"
+    q += " ORDER BY id DESC LIMIT ?"
+    params.append(history.REGULAR_SCAN if regular else 1)
     with get_conn() as conn:
-        row = conn.execute(q, params).fetchone()
+        rows = conn.execute(q, params).fetchall()
+    row, report = None, None
+    for candidate in rows:
+        report = store.jload(candidate["report"], {})
+        if not (regular and report.get("diagnostic")):
+            row = candidate
+            break
     if not row:
         return None
     d = dict(row)
-    d["report"] = store.jload(row["report"], {})
+    d["report"] = report
     d["dispatch"] = store.jload(row["dispatch"], [])
     return d
 

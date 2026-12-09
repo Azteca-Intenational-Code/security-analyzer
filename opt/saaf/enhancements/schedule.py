@@ -194,7 +194,7 @@ def run_due_reports(now: datetime = None) -> list:
         if not is_due(rep["days"], rep["hour"], rep["minute"], now, store.kv_get(key)):
             continue
         store.kv_set(key, now.strftime("%Y-%m-%d"))
-        row = pipeline.get_report(site_id=s["id"])
+        row = pipeline.get_report(site_id=s["id"], regular=True)
         if not row:
             log.info("Reporte programado de «%s»: aún no hay auditorías analizadas", s["name"])
             continue

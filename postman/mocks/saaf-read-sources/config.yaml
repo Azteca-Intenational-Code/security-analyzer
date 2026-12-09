@@ -1,0 +1,4 @@
+version: 1
+name: saaf-read-sources
+interceptRequests: true
+mockSrc: ./default.js

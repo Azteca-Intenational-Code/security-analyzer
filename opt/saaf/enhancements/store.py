@@ -40,6 +40,13 @@ CREATE TABLE IF NOT EXISTS enh_reports (
     dispatch TEXT
 );
 
+CREATE TABLE IF NOT EXISTS enh_review_snapshots (
+    audit_id INTEGER PRIMARY KEY,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    captured_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
 -- Hallazgos de cada auditoria (una fila por alerta/elemento)
 CREATE TABLE IF NOT EXISTS enh_findings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +161,7 @@ CREATE TABLE IF NOT EXISTS enh_muted_alerts (
 INDEXES_SQL = """
 CREATE UNIQUE INDEX IF NOT EXISTS uq_enh_reports_audit ON enh_reports(audit_id);
 CREATE INDEX IF NOT EXISTS idx_enh_reports_site ON enh_reports(site_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_enh_review_site ON enh_review_snapshots(site_id, audit_id DESC);
 CREATE INDEX IF NOT EXISTS idx_enh_findings_audit ON enh_findings(site_id, audit_id);
 CREATE INDEX IF NOT EXISTS idx_enh_findings_fp ON enh_findings(site_id, fingerprint);
 CREATE INDEX IF NOT EXISTS idx_enh_state_status ON enh_finding_state(site_id, status);
@@ -228,3 +236,10 @@ def jload(raw, default=None):
         return json.loads(raw)
     except (ValueError, TypeError):
         return default
+
+
+def get_review_snapshot(audit_id):
+    ensure_schema()
+    with get_conn() as conn:
+        row = conn.execute("SELECT data FROM enh_review_snapshots WHERE audit_id=?", (audit_id,)).fetchone()
+    return jload(row["data"]) if row else None

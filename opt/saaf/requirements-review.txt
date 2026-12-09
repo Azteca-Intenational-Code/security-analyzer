@@ -1,0 +1,5 @@
+langgraph>=1.2,<2
+google-auth>=2.40,<3
+# Version verificada con Streamlit 1.28.1 y NumPy 1.x.
+pyarrow==20.0.0
+tzdata>=2025.1; sys_platform == "win32"

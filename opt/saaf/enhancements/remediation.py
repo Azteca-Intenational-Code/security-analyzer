@@ -26,7 +26,7 @@ from database import get_conn
 from . import config as cfgmod
 from . import history, store
 from . import taxonomy as tx
-from .items import norm_page, res_key
+from .items import norm_page, page_path, res_key
 from .log import get_logger
 from .wordpress import (
     WPClient, WPError, is_front_page, legit_preserved, kept_hrefs, strip_code, strip_links, MAX_CONTENT_BYTES,
@@ -368,6 +368,32 @@ def list_remediations(site_id: int = None, statuses=None, limit: int = 200) -> l
     q += " ORDER BY r.id DESC LIMIT ?"; params.append(limit)
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(q, params).fetchall()]
+
+
+def revertible(r) -> bool:
+    """Misma condicion que revert(): correccion aplicada por el sistema y con algo que restaurar."""
+    if not r or r["status"] != APPLIED:
+        return False
+    if r["action"] == "trash_post":
+        return (r["prev_status"] or "") != "trash"
+    return bool(r["backup"])
+
+
+def audit_actions(site_id: int, audit_id: int, limit: int = 50) -> list:
+    """Acciones registradas para una auditoria, para el informe. Solo lectura."""
+    store.ensure_schema()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT action, status, mode, target_url, resource_url, message, prev_status,
+                      CASE WHEN backup IS NULL OR backup='' THEN NULL ELSE 1 END AS backup
+                 FROM enh_remediations WHERE site_id=? AND audit_id=? ORDER BY id LIMIT ?""",
+            (site_id, audit_id, limit)).fetchall()
+    # noop: run_action devuelve APPLIED con prev_status 'trash' cuando el post ya estaba en la papelera
+    # y no escribió nada.
+    return [{"action": r["action"], "status": r["status"], "mode": r["mode"], "page": page_path(r["target_url"]),
+             "resource": r["resource_url"] or "", "message": (r["message"] or "")[:300], "revertible": revertible(r),
+             "noop": r["status"] == APPLIED and (r["prev_status"] or "") == "trash"}
+            for r in rows]
 
 
 def authorize(rem_id: int, user: str = "dashboard") -> dict:

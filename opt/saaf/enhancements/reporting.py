@@ -18,6 +18,7 @@ from database import to_local_str
 
 from . import history as hist
 from . import links as lk
+from . import review_report
 from . import taxonomy as tx
 from .items import page_path, res_key
 
@@ -29,14 +30,17 @@ MAX_EXAMPLES = 5
 
 
 def defang(url) -> str:
-    """https://evil.com/x -> hxxps://evil[.]com/x  (texto, no enlace)."""
+    """https://evil.com/x -> hxxps://evil[.]com/x  (texto, no enlace).
+
+    Vale para cualquier esquema (ftp://, hxxps://) y para //host/ruta. Los caracteres de control se
+    sustituyen por espacios: un salto de línea no puede partir la URL ni la línea de Teams."""
     if not url:
         return ""
-    u = str(url).strip()
-    m = re.match(r"^(https?)://([^/\s]+)(.*)$", u, re.I)
+    u = re.sub(r"[\x00-\x1f\x7f]+", " ", str(url)).strip()
+    m = re.match(r"^([a-z][a-z0-9+.-]*:)?//([^/\s]+)(.*)$", u, re.I | re.S)
     if m:
-        scheme = m.group(1).lower().replace("http", "hxxp")
-        return f"{scheme}://{m.group(2).replace('.', '[.]')}{m.group(3)}"
+        scheme = (m.group(1) or "").lower().replace("http", "hxxp")
+        return f"{scheme}//{m.group(2).replace('.', '[.]')}{m.group(3)}"
     if re.match(r"^[\w\-]+(\.[\w\-]+)+(/.*)?$", u):
         host, _, rest = u.partition("/")
         return host.replace(".", "[.]") + (("/" + rest) if rest else "")
@@ -259,13 +263,43 @@ def _ext_sentence(facts):
 
 def render_text(report: dict) -> str:
     f, an = report["facts"], report["analysis"]
-    s = f["summary"]
+    if f.get("review"):
+        return _review_text(report)
     L = [
         f"SAAF Pro — Reporte de auditoría",
         f"Campaña: {f['site']['name']} ({f['site']['url']})",
-        f"Auditoría #{f['audit']['id']} — {_when(f)}   Estado: {STATE_ICON[f['site_state']]} {STATE_LABEL[f['site_state']]}",
-        "", "RESUMEN", "-" * 40,
+        f"Auditoría #{f['audit']['id']} — {_when(f)}   Estado: {status_heading(f)}",
     ]
+    return "\n".join(L + _technical_text(f, an))
+
+
+def _when_label(f):
+    """Fecha de la cabecera v2: hora de Colombia, explícita porque el veredicto usa la zona del informe."""
+    when = _when(f)
+    return f"{when} (hora de Colombia)" if when else ""
+
+
+def _review_text(report: dict) -> str:
+    """Informe v2: veredicto, secciones narrativas y, al final, el detalle técnico tradicional."""
+    f, an = report["facts"], report["analysis"]
+    L = [
+        "SAAF Pro — Informe de revisión",
+        f"Campaña: {f['site']['name']} ({f['site']['url']})",
+        f"Auditoría #{f['audit']['id']} — {_when_label(f)}",
+        "", review_report.verdict(f)["sentence"],
+    ]
+    for title, lines in review_report.sections(f, defang):
+        if lines:
+            L += ["", title.upper(), "-" * 40,
+                  *(("  ◦ " if review_report.nested(line) else "- ") + line for line in lines)]
+    L += ["", "", "DETALLE TÉCNICO", "=" * 40]
+    return "\n".join(L + _technical_text(f, an))
+
+
+def _technical_text(f: dict, an: dict) -> list:
+    """Contenido tradicional: resumen, análisis general, grupos, enlaces externos y pendientes."""
+    s = f["summary"]
+    L = ["", "RESUMEN", "-" * 40]
     for k, lab in SUMMARY_LINES:
         L.append(f"  {lab}: {s[k]}")
     for k, lab in EXTRA_LINES:
@@ -306,7 +340,7 @@ def render_text(report: dict) -> str:
         L.append("   Autoriza o rechaza desde el dashboard (🧠 Auditoría IA)" + (f": {dash}" if dash else "."))
     if an.get("error_human"):
         L += ["", f"Nota: {an['error_human']}"]
-    return "\n".join(L)
+    return L
 
 
 # ------------------------------------------------------------------
@@ -316,10 +350,76 @@ def _e(x):
     return _html.escape(str(x if x is not None else ""), quote=True)
 
 
+LEVEL_COLOR = {"clean": "#16A34A", "attention": "#EA580C", "compromised": "#DC2626", "incomplete": "#CA8A04"}
+
+
+def status_heading(facts):
+    if facts.get("review"):
+        v = review_report.verdict(facts)
+        return f'{v["icon"]} {v["title"]}'
+    state = facts["site_state"]
+    return f"{STATE_ICON[state]} {STATE_LABEL[state]}"
+
+
 def render_html(report: dict) -> str:
     f, an = report["facts"], report["analysis"]
-    s = f["summary"]
+    if f.get("review"):
+        return _review_html(report)
     color = {"limpio": "#16A34A", "atencion": "#EA580C", "comprometido": "#DC2626"}[f["site_state"]]
+    return f"""<!doctype html><html><body style="font-family:Segoe UI,Arial,sans-serif;color:#0F172A;max-width:760px;margin:auto">
+<div style="border-left:6px solid {color};padding:6px 14px;margin-bottom:14px">
+<div style="font-size:12px;color:#64748B">SAAF Pro — Reporte de auditoría</div>
+<div style="font-size:20px;font-weight:700">{_e(f['site']['name'])}</div>
+<div style="font-size:13px;color:#475569">{_e(f['site']['url'])} · Auditoría #{_e(f['audit']['id'])} · {_e(_when(f))}</div>
+<div style="margin-top:4px;color:{color};font-weight:600">{_e(status_heading(f))}</div></div>
+{_technical_html(f, an)}
+<hr style="border:none;border-top:1px solid #E2E8F0;margin-top:24px"><p style="font-size:11px;color:#94A3B8">Las direcciones de recursos externos se muestran desarmadas (hxxp / [.]) para evitar clics accidentales.</p>
+</body></html>"""
+
+
+def _html_items(lines) -> str:
+    """Elementos de lista; las líneas anidadas (detalles de una página) van en una lista dentro de la anterior."""
+    items = []
+    for line in lines:
+        if review_report.nested(line) and items:
+            items[-1][1].append(line)
+        else:
+            items.append((line, []))
+    return "".join(
+        f'<li style="margin:3px 0">{_e(line)}'
+        + ('<ul style="margin:2px 0;padding-left:18px;list-style-type:circle">'
+           + "".join(f'<li style="margin:2px 0">{_e(sub)}</li>' for sub in subs) + "</ul>" if subs else "")
+        + "</li>"
+        for line, subs in items
+    )
+
+
+def _review_html(report: dict) -> str:
+    """Informe v2 para correo: veredicto destacado, secciones narrativas y el detalle técnico al final."""
+    f, an = report["facts"], report["analysis"]
+    v = review_report.verdict(f)
+    color = LEVEL_COLOR[v["level"]]
+    narrative = "".join(
+        f'<h3 style="margin:22px 0 6px">{_e(title)}</h3><ul style="margin:0;padding-left:18px;line-height:1.5">'
+        + _html_items(lines) + "</ul>"
+        for title, lines in review_report.sections(f, defang) if lines
+    )
+    return f"""<!doctype html><html><body style="font-family:Segoe UI,Arial,sans-serif;color:#0F172A;max-width:760px;margin:auto">
+<div style="border-left:6px solid {color};padding:6px 14px;margin-bottom:14px">
+<div style="font-size:12px;color:#64748B">SAAF Pro — Informe de revisión</div>
+<div style="font-size:20px;font-weight:700">{_e(f['site']['name'])}</div>
+<div style="font-size:13px;color:#475569">{_e(f['site']['url'])} · Auditoría #{_e(f['audit']['id'])} · {_e(_when_label(f))}</div></div>
+<div style="margin:0 0 14px;padding:10px 14px;border-left:6px solid {color};background:#F8FAFC;font-size:15px;font-weight:600;line-height:1.5;color:{color}">{_e(v['sentence'])}</div>
+{narrative}
+<h3 style="margin:28px 0 6px;padding-top:12px;border-top:1px solid #E2E8F0">Detalle técnico</h3>
+{_technical_html(f, an)}
+<hr style="border:none;border-top:1px solid #E2E8F0;margin-top:24px"><p style="font-size:11px;color:#94A3B8">Las direcciones de recursos externos se muestran desarmadas (hxxp / [.]) para evitar clics accidentales.</p>
+</body></html>"""
+
+
+def _technical_html(f: dict, an: dict) -> str:
+    """Contenido tradicional del correo: indicadores, análisis general, grupos, enlaces y pendientes."""
+    s = f["summary"]
     tiles = "".join(
         f'<td style="padding:10px 14px;border:1px solid #E2E8F0;text-align:center;border-radius:6px">'
         f'<div style="font-size:22px;font-weight:700;color:#0F172A">{_e(s[k])}</div>'
@@ -373,18 +473,10 @@ def render_html(report: dict) -> str:
                      + (f': {_e(dash)}' if dash else '.') + '</p>')
     rel = "".join(f"<li>{_e(r)}</li>" for r in an.get("relationships", []))
     note = f'<p style="font-size:12px;color:#94A3B8">Nota: {_e(an["error_human"])}</p>' if an.get("error_human") else ""
-    return f"""<!doctype html><html><body style="font-family:Segoe UI,Arial,sans-serif;color:#0F172A;max-width:760px;margin:auto">
-<div style="border-left:6px solid {color};padding:6px 14px;margin-bottom:14px">
-<div style="font-size:12px;color:#64748B">SAAF Pro — Reporte de auditoría</div>
-<div style="font-size:20px;font-weight:700">{_e(f['site']['name'])}</div>
-<div style="font-size:13px;color:#475569">{_e(f['site']['url'])} · Auditoría #{_e(f['audit']['id'])} · {_e(_when(f))}</div>
-<div style="margin-top:4px;color:{color};font-weight:600">{STATE_ICON[f['site_state']]} {_e(STATE_LABEL[f['site_state']])}</div></div>
-<table style="border-collapse:separate;border-spacing:6px"><tr>{tiles}</tr></table>
+    return f"""<table style="border-collapse:separate;border-spacing:6px"><tr>{tiles}</tr></table>
 <h3 style="margin:22px 0 6px">Análisis general {'(IA)' if an.get('ai_used') else '(automático)'}</h3>
 <p style="line-height:1.5">{_e(an['text'])}</p>{('<ul>' + rel + '</ul>') if rel else ''}
-{groups_html}{ext_html}{pend_html}{note}
-<hr style="border:none;border-top:1px solid #E2E8F0;margin-top:24px"><p style="font-size:11px;color:#94A3B8">Las direcciones de recursos externos se muestran desarmadas (hxxp / [.]) para evitar clics accidentales.</p>
-</body></html>"""
+{groups_html}{ext_html}{pend_html}{note}"""
 
 
 # ------------------------------------------------------------------
@@ -393,6 +485,8 @@ def render_html(report: dict) -> str:
 def teams_lines(report: dict) -> list:
     """Lineas del mensaje que se escribe en el chat de Teams (se envia con teams_browser)."""
     f, an = report["facts"], report["analysis"]
+    if f.get("review"):
+        return _review_teams_lines(report)
     s = f["summary"]
     L = [f"{STATE_ICON[f['site_state']]} SAAF Pro — {f['site']['name']}",
          f"{STATE_LABEL[f['site_state']]} · Auditoría #{f['audit']['id']} · {_when(f)}", ""]
@@ -415,8 +509,60 @@ def teams_lines(report: dict) -> list:
     return L
 
 
+# Margen bajo teams_browser.MAX_CHARS (6000): el veredicto y las acciones nunca quedan recortados.
+TEAMS_BUDGET = 4500
+# Tope de la línea de acciones y de cada recurso en Teams: la cabecera y el final caben siempre en el mensaje.
+TEAMS_ACTION_CHARS = 1500
+TEAMS_RESOURCE_CHARS = 120
+
+
+def _teams_resource(url) -> str:
+    text = defang(url)
+    return text if len(text) <= TEAMS_RESOURCE_CHARS else text[:TEAMS_RESOURCE_CHARS - 1] + "…"
+
+
+def _review_teams_lines(report: dict) -> list:
+    """Resumen v2 para Teams: veredicto, señales, qué se revisó, cambios, detalles, acciones y dashboard."""
+    f = report["facts"]
+    review = f["review"]
+    parts = review_report.sections(f, _teams_resource)
+    checked, (changes_title, changes), details = parts[0][1], parts[1], parts[2][1]
+    head = [f"SAAF Pro — {f['site']['name']}", f"Auditoría #{f['audit']['id']} · {_when_label(f)}", "",
+            review_report.verdict(f)["sentence"]]
+    dash = os.environ.get("SAAF_DASHBOARD_URL", "")
+    actions = review_report.action_lines(f, _teams_resource, max_chars=TEAMS_ACTION_CHARS)
+    tail = ["", "Acciones en WordPress: " + " ".join(actions), "",
+            "El informe completo está en el dashboard (Auditoría IA → Reportes)"
+            + (": " + defang(dash) if dash.startswith(("http://", "https://")) else ".")]
+    optional = []
+    signals = review_report.signal_lines(f, _teams_resource, 3)
+    if signals:
+        # Lo primero tras el veredicto: qué se encontró.
+        optional.append(["", *("• " + line for line in signals)])
+    optional.append(["", "Qué revisé", *("• " + line for line in checked[:4])])
+    if changes:
+        optional.append(["", changes_title, *("• " + line for line in changes[:3])])
+    if details:
+        count = review.get("editorial_count") or 0
+        noun = "observación editorial" if count == 1 else "observaciones editoriales"
+        optional.append(["", f"Detalles menores (no son malware): {count} {noun} en el informe completo."])
+    used = sum(len(line) + 1 for line in head + tail)
+    body = []
+    for line in (line for block in optional for line in block):
+        if used + len(line) + 1 > TEAMS_BUDGET:
+            body += ["", "… (resumen recortado; el detalle completo está en el dashboard)"]
+            break
+        body.append(line)
+        used += len(line) + 1
+    return head + body + tail
+
+
 def subject(report: dict) -> str:
     f = report["facts"]
     s = f["summary"]
+    if f.get("review"):
+        v = review_report.verdict(f)
+        when = f" · revisión del {v['date_words']}" if v["date_words"] else ""
+        return f'{v["icon"]} {f["site"].get("host") or f["site"]["name"]}: {v["title"]}{when}'
     return (f"{STATE_ICON[f['site_state']]} SAAF Pro — {f['site']['name']}: {s['alerts']} alerta(s) en "
             f"{s['groups']} problema(s)" + (f", {s['pending']} pendiente(s)" if s["pending"] else ""))

@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from database import get_setting, set_setting, get_conn
 from . import store
@@ -66,6 +67,23 @@ GLOBAL_DEFAULTS = {
 }
 
 SITE_DEFAULTS = {
+    "review": {
+        "enabled": False,
+        "wordpress": False,
+        "recent_posts_only": False,
+        "lookback_days": 30,
+        "blog_path": "",
+        "blog_limit": 10,
+        "priority_paths": [],
+        "watch_paths": [],
+        "author_sitemaps": [],
+        "max_urls": 500,
+        "attempts": 3,
+        "watch_attempts": 3,
+        "timezone": "America/Bogota",
+        "search_property": "",
+        "google_terms": [],
+    },
     "schedule": {
         "mode": "global",         # global = ciclo general ; custom = programacion propia
         "auto_enabled": True,     # False = no se audita automaticamente
@@ -213,6 +231,47 @@ def _norm_days(days, default):
     return out or list(default)
 
 
+def _lines(value, limit):
+    if isinstance(value, str):
+        value = value.splitlines()
+    return list(dict.fromkeys(
+        v.strip() for v in (value if isinstance(value, list) else [])
+        if isinstance(v, str) and v.strip() and len(v.strip()) <= 500
+    ))[:limit]
+
+
+def _review_paths(value, limit):
+    return [p for p in _lines(value, limit) if p.startswith("/") and not p.startswith("//")
+            and "\\" not in p and not any(ord(ch) < 32 for ch in p)]
+
+
+def normalize_review(value):
+    defaults = SITE_DEFAULTS["review"]
+    review = value if isinstance(value, dict) else {}
+    zone = str(review.get("timezone") or defaults["timezone"]).strip()
+    try:
+        ZoneInfo(zone)
+    except (ZoneInfoNotFoundError, ValueError, OSError):  # "America" es un directorio: OSError
+        zone = defaults["timezone"]
+    return {
+        "enabled": bool(review.get("enabled")),
+        "wordpress": bool(review.get("wordpress")),
+        "recent_posts_only": bool(review.get("recent_posts_only")),
+        "lookback_days": _clamp_int(review.get("lookback_days"), 1, 90, defaults["lookback_days"]),
+        "blog_path": next(iter(_review_paths(review.get("blog_path"), 1)), ""),
+        "blog_limit": _clamp_int(review.get("blog_limit"), 1, 30, defaults["blog_limit"]),
+        "priority_paths": _review_paths(review.get("priority_paths"), 20),
+        "watch_paths": _review_paths(review.get("watch_paths"), 20),
+        "author_sitemaps": _review_paths(review.get("author_sitemaps"), 5),
+        "max_urls": _clamp_int(review.get("max_urls"), 1, 1000, defaults["max_urls"]),
+        "attempts": _clamp_int(review.get("attempts"), 2, 5, defaults["attempts"]),
+        "watch_attempts": _clamp_int(review.get("watch_attempts"), 1, 5, defaults["watch_attempts"]),
+        "timezone": zone,
+        "search_property": str(review.get("search_property") or "").strip()[:400],
+        "google_terms": _lines(review.get("google_terms"), 12),
+    }
+
+
 def normalize_site_config(cfg: dict) -> dict:
     s, r, a, w = cfg["schedule"], cfg["report"], cfg["ai"], cfg["wp"]
 
@@ -250,6 +309,7 @@ def normalize_site_config(cfg: dict) -> dict:
     w["auto_fix"] = bool(w.get("auto_fix"))
     w["dry_run"] = bool(w.get("dry_run", True))
     w["allowed_actions"] = [x for x in (w.get("allowed_actions") or []) if x in ACTIONS]
+    cfg["review"] = normalize_review(cfg.get("review"))
     return cfg
 
 

@@ -1,0 +1,342 @@
+# SAAF Pro — guía para agentes
+
+Este archivo es la referencia compartida para trabajar con Codex, Claude y otros agentes en todo el repositorio. Leerlo antes de modificar código. `CLAUDE.md` contiene la entrada específica para Claude y remite a esta guía. Mantener la arquitectura, los contratos y los hallazgos aquí para evitar versiones contradictorias.
+
+## Informe detallado con LangGraph
+
+La rama `feature/informe-langgraph` incorpora este flujo al lanzar una auditoría normal desde el tablero o el scheduler. Las secciones históricas de esta guía describen el commit base de la revisión original.
+
+1. Instalar las dependencias del dashboard y del informe desde el venv del checkout. En este worktree se probó Python 3.11 y el manifiesto Node versionado.
+2. Abrir **Auditoría IA → Campañas → Informe detallado**, elegir la campaña y activar **Generar informe detallado**.
+3. Configurar el alcance. Para un caso como el ejemplo, usar una ventana de 30 días, lectura pública de WordPress, posts recientes, ruta `/blog/`, hasta 10 entradas visibles, páginas prioritarias con doble captura y rutas que deban vigilarse. Los límites de intentos de páginas y rutas vigiladas son independientes. La zona IANA, por ejemplo `America/Chicago`, se aplica a las fechas de evidencia.
+4. Ejecutar **Auditar ahora**. En **Auditoría IA → Reportes** aparecen la cobertura por tipo, las rutas y reintentos, las diferencias, las consultas a Google y la evidencia descargable. El correo muestra el informe completo y Teams muestra un resumen con la referencia al dashboard si esos canales están configurados.
+
+Comandos de desarrollo en Windows desde la raíz del worktree, con las dependencias base de SAAF instaladas.
+
+~~~powershell
+uv pip install --python .venv/Scripts/python.exe -r opt/saaf/requirements-review.txt
+$env:PUPPETEER_EXECUTABLE_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+.\.venv\Scripts\python.exe -m streamlit run opt/saaf/app.py --server.address 127.0.0.1
+~~~
+
+La ruta de Chrome es un ejemplo ajustable. Con Chromium gestionado por Puppeteer puede omitirse la variable. Desde `opt/saaf/scripts/node` se instala el lockfile con `npm ci`. La aplicación toma la BD y los logs del checkout por defecto. `SAAF_DB_PATH` y `SAAF_LOG_DIR` permiten elegir otras rutas.
+
+La inspección de URLs con Search Console requiere acceso a la propiedad y credenciales de aplicación de Google con permiso de lectura de Webmasters. Una cuenta de servicio puede usar `GOOGLE_APPLICATION_CREDENTIALS` con una ruta de credenciales fuera de Git. La búsqueda por términos usa la primera página orgánica de SerpApi si hay términos en la campaña y `SAAF_SERPAPI_KEY` en el entorno. Ambas fuentes son opcionales y muestran el resultado disponible o el motivo de la limitación. WordPress se consulta por REST público para obtener fechas. Las credenciales de remediación pertenecen a su integración independiente.
+
+El grafo de `enhancements/review_graph.py` lleva el inventario, metadatos, alcance, capturas, señales, comparación, Google opcional, revisión editorial y persistencia. El HTML vive en memoria. La tabla `enh_review_snapshots` conserva la evidencia por `audit_id`, y `enhancements/review_report.py` provee los hechos para el reporte versión 2. El reporte tradicional está disponible para las campañas con el informe detallado desactivado. El flujo guarda la evidencia al completar el grafo. Los campos nuevos en la salida de Chromium se solicitan mediante `--review-evidence`. Sin esa opción, la salida del scraper mantiene el contrato tradicional. Con ella añade `review`, que incluye zonas, enlaces con región, visibilidad y sección, última llamada a la acción, extractos, huellas por zona y `css_gaps`.
+
+Si el grafo falla con una excepción ajena a la cancelación, la auditoría sigue por el camino tradicional con `COMPLETED_WITH_WARNINGS` y sin snapshot. Un fallo al leer la configuración del informe solo queda en el log. Una auditoría `FAILED` con evidencia genera un reporte marcado `diagnostic`, que no se usa como revisión anterior ni como último reporte programado.
+
+### Informe narrativo (versión 2)
+
+`review_report.py` convierte los hechos en el informe del ejemplo de referencia. El correo, el dashboard y Teams comparten veredicto y secciones, en este orden: veredicto, **Qué revisé**, **Cambios respecto a la revisión anterior**, **Detalles menores (no son malware)**, **Acciones en WordPress** y **Fuentes**. Debajo queda el detalle técnico tradicional. Teams resume el veredicto, hasta tres señales y las acciones, y remite al dashboard. Los reportes versión 1 conservan sus textos.
+
+- **Veredicto** (`verdict()`): ✅ limpio, 🟠 requiere revisión, ⚠️ revisión incompleta, 🔴 comprometido. ✅ exige todas estas condiciones:
+  - Ninguna señal de seguridad.
+  - Ninguna alerta del análisis base, tampoco una que ya se haya corregido en la misma auditoría.
+  - Al menos el 95 % de cada grupo (páginas, posts, autores y otras URL de sitemap) cargado y con el DOM inspeccionado.
+  - Sitemaps de páginas y posts legibles.
+  - Ninguna URL del sitio para la búsqueda de spam en Google.
+
+  Una ruta vigilada que no carga no impide ✅. Si la ruta carga, o redirige dentro de sí misma, cuenta como señal.
+- **Cambios**: sitemaps y autores respecto a la revisión anterior. También lotes de modificaciones agrupados por proximidad: masivos en el mismo segundo, manuales o sueltos. Cada lote indica la hora local y la UTC, si fue de madrugada y cuántas URL del lote se revisaron. Las fechas sin hora no producen afirmaciones horarias.
+- **Detalles menores**: enlaces de relleno (`example.*`) o vacíos, anclas que no coinciden con su destino y texto que no corresponde al título. No cambian el veredicto.
+- **Acciones**: se leen de `enh_remediations` con `remediation.audit_actions()`. Las aplicadas, simuladas, pendientes y fallidas se presentan por separado. Las acciones sin efecto (`noop`), como una entrada que ya estaba en la papelera, no cuentan como correcciones. Una acción fallida que pudo escribir no se presenta como «No modifiqué nada». Las señales de la revisión no crean remediaciones: la sección refleja lo que registró el motor existente.
+- El texto del sitio es dato no confiable. Sus URL salen desarmadas (`hxxps://`) en el texto, el HTML, el dashboard y Teams, salvo `example.*`.
+
+Pruebas reproducibles con un venv que incluya pytest.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest opt/saaf/tests/test_review_langgraph.py -q
+node --test opt/saaf/scripts/node/review_evidence.test.js
+~~~
+
+La prueba de Python usa SQLite temporal, dos auditorías simuladas y el recorrido normal del orquestador. La prueba de Node usa Chromium sobre HTML local. El informe identifica fuentes indisponibles. El motor de remediación conserva su configuración y la sección de acciones refleja lo que registró.
+
+Para repetir las pruebas HTTP con la simulación local, iniciar `postman simulation run postman/simulations/saaf-review/saaf-review.sim.yaml --port 43182 --no-history` en otra terminal. Fijar `$env:SAAF_POSTMAN_PORT = '43182'` y ejecutar la misma suite Python. El contexto de la simulación documenta las respuestas observadas.
+
+Resultado al 2026-12-09 (Windows, Python 3.11.13, Node 18.20.4, sin cambios confirmados en Git):
+
+- Python: 35 OK y 1 omitida sin la simulación; 36 OK con la simulación de Postman.
+- Node: 5/5.
+
+El scraper y la prueba de Node respetan `PUPPETEER_EXECUTABLE_PATH`. Si Puppeteer informa `Could not find Chrome (ver. …)` porque su caché tiene otra versión, apuntar la variable a un Chrome instalado en lugar de descargar otro navegador.
+
+Límites conocidos del informe:
+
+- Teams muestra «14: 40» en lugar de «14:40». `teams_browser.sanitize_line` inserta un espacio después de los dos puntos.
+- Las heurísticas no se han contrastado con un sitio real:
+  - región del cuerpo en temas sin `<main>`;
+  - extracto sin título ni metadatos;
+  - ancla frente a destino por slug;
+  - tema frente a título.
+- Los cambios de `scraper.js` para `css_gaps` y para el campo `url` no tienen prueba automática. Requieren el scraper real.
+- Al reenviar un reporte guardado en `enh_reports` no se recalcula el estado de sus acciones. El informe versión 2 no tiene PDF.
+
+## 1. Contexto y estado de referencia
+
+- Proyecto: **SAAF Pro — Security Audit & Alert Framework**, monitoreo y auditoría de sitios web organizados como campañas.
+- Origen: <https://github.com/EngDanielFer/saaf.git>.
+- Análisis inicial: **7 de diciembre de 2026**.
+- Base analizada: rama `main`, commit `8478efd11d30d9bed67b3135291408af565a6ad9`, del 16 de noviembre de 2026: `Agregando correcciones Teams y WP`.
+- Historial descargado: seis commits. Los nombres de fases en comentarios y pruebas son históricos; no describen por sí solos el avance actual.
+- Situación: aplicación con bastante funcionalidad implementada, pero con instalación y pruebas acopladas a un servidor Ubuntu concreto. No se verificó un despliegue completo ni el funcionamiento de integraciones reales.
+- El repositorio original no incluye README, manifiesto Python versionado (`requirements.txt` o `pyproject.toml`), configuración de CI ni archivos de ejemplo para las variables de entorno. La lista Python se genera desde `install.sh`.
+
+Esta fotografía no sustituye revisar el código actual. Al actualizarla, indicar fecha, commit y evidencias; distinguir implementación, prueba local e integración real.
+
+## 2. Estructura y puntos de entrada
+
+```text
+/
+├── AGENTS.md                         # Contexto y reglas compartidas
+├── CLAUDE.md                         # Entrada para Claude
+├── api.py                            # FastAPI: GET /health y POST /scrape
+├── run_all_tests.sh                   # Validador heredado de instalación/scraper
+├── test_*.sh, test_*.py, test_*.js    # Pruebas heredadas de raíz
+└── opt/saaf/                         # Código principal; no es un paquete instalable
+    ├── app.py                        # Login, navegación y sesión de Streamlit
+    ├── views/                        # Dashboard, alertas, historial, detalle y ajustes
+    ├── audit_runner.py               # Lanzamiento de auditorías desde UI en hilos
+    ├── orchestrator.py               # audit_site(), run_cycle(), invocación de Node
+    ├── scheduler.py                  # APScheduler, programación y watchdog
+    ├── config_loader.py              # Lectura, validación y sincronización del CSV
+    ├── config/sites.csv              # Configuración inicial de sitios
+    ├── crawler.py                    # Sitemap y fallback a rastreo de enlaces
+    ├── analyzer.py                   # Patrones HTML y modelo Threat
+    ├── claude_analyzer.py            # Segunda capa de análisis con Anthropic
+    ├── severity.py, risk_signals.py  # Severidad por señales y contexto del sitio
+    ├── allowlist.py, url_utils.py    # Exclusiones y comparación segura de URLs
+    ├── audit_state.py               # Estados, errores y clasificación de resultados
+    ├── database.py                  # SQLite, CRUD, migración v2 y estado de ejecución
+    ├── pdf_report.py                # Reportes PDF con ReportLab
+    ├── enhancements/                # IA contextual, historial y automatizaciones
+    ├── scripts/
+    │   ├── node/                    # scraper.js, package.json y package-lock.json
+    │   └── python/                  # alerts.py, extract_json.py, teams_login.py,
+    │                                # wp_selftest.py
+    ├── tests/                       # Fases 1, 2, 4, 5, UI y fixture legacy_v1.sql
+    ├── install.sh, install_service.sh
+    ├── saaf_start.sh, saaf-dashboard-start.sh
+    ├── saaf.service, saaf-dashboard.service
+    └── etc/systemd/system/          # Unidades alternativas/heredadas
+```
+
+### Responsabilidades de `enhancements/`
+
+| Archivos | Responsabilidad |
+| --- | --- |
+| `pipeline.py`, `__init__.py` | Postproceso de la auditoría y enganches opcionales al núcleo |
+| `items.py`, `taxonomy.py`, `language.py`, `links.py` | Normalización de hallazgos, categorías, idioma y terceros |
+| `ai_context.py` | Clasificación por grupos, análisis global con IA y fallback determinista |
+| `history.py`, `alerts_sync.py` | Persistencia/reaparición de hallazgos y ocultación reversible de alertas |
+| `store.py`, `config.py`, `secrets_store.py`, `log.py` | Tablas `enh_*`, configuración, secretos y registro |
+| `wordpress.py`, `remediation.py` | Cliente WordPress, decisiones, autorización, aplicación y reversión |
+| `reporting.py`, `distribution.py`, `teams_browser.py` | Reportes, SMTP y publicación/verificación en Teams con Playwright |
+| `schedule.py` | Calendarios de auditorías y reportes por campaña |
+| `review_graph.py`, `review_sources.py` | Grafo LangGraph del informe detallado; sitemaps, WordPress REST, Google y capturas (rama `feature/informe-langgraph`) |
+| `review_facts.py`, `review_report.py` | Señales, cobertura y comparación; veredicto y secciones del informe narrativo versión 2 |
+
+`views/enhancements.py` expone Reportes, Autorizaciones, Campañas, Alertas omitidas y General. Los imports principales son módulos sueltos (`from database import ...`), con ajustes manuales de `sys.path`; no convertirlos en paquete durante una tarea ajena a esa refactorización.
+
+## 3. Flujo de ejecución
+
+1. `config_loader.py` carga `sites.csv`; `orchestrator.load_and_sync_sites()` sincroniza los sitios con SQLite. Columnas requeridas: `name,url`; opcionales: `sitemap_url,niche,priority,active`.
+2. La UI usa `audit_runner.py` para lanzar hilos. El scheduler ejecuta ciclos globales y arranca el ticker de calendarios por campaña.
+3. Se crea una auditoría en la BD, con estado, PID/host, etapa, progreso y latido. `crawler.py` obtiene URLs y el orquestador invoca `scripts/node/scraper.js` mediante `subprocess`.
+4. Puppeteer obtiene HTML. `analyzer.py` produce amenazas; `claude_analyzer.py` añade análisis cuando corresponde; allowlist y señales determinan qué registrar y con qué severidad.
+5. Se guardan amenazas, disponibilidad y resultado. Las alertas base usan `scripts/python/alerts.py`. El postproceso opcional agrupa hallazgos, mantiene historial, prepara remediaciones y genera/distribuye reportes.
+6. Streamlit presenta los datos persistidos. El estado real de una ejecución se consulta en la BD, no en variables de sesión de un hilo.
+
+`api.py` es un envoltorio adicional del scraper, no la capa de datos del dashboard. Su `/health` solo devuelve un estado fijo: no comprueba BD, Chromium ni servicios externos. No contiene autenticación propia en el código analizado.
+
+## 4. Contratos que deben conservarse
+
+- **Salida Node:** `stdout` contiene un solo objeto JSON; los logs van a `stderr`. Campos actuales: `html`, `url`, `status_code`, `error`, `redirect_url`, `response_time_ms`. Mantener consumidores de `api.py`, `orchestrator.py` y pruebas alineados.
+- **Amenazas:** `Threat` se define en `analyzer.py`. `url_found` identifica la página auditada; `resource_url` identifica el recurso sospechoso. La allowlist se compara contra el recurso y respeta ámbito global/campaña y tipo.
+- **Estados de auditoría:** `PENDING`, `RUNNING`, `COMPLETED`, `COMPLETED_WITH_WARNINGS`, `FAILED`, `CANCELLED`. Usar `audit_state.py`; no sustituirlos por etiquetas locales. Un hallazgo no implica que la ejecución haya fallado.
+- **Cierre y latidos:** no sobrescribir estados terminales; conservar cancelación, watchdog y actualización de las auditorías en cola. Un proceso fallido debe dejar un motivo explícito.
+- **Severidad:** `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`. Usar normalizadores existentes para valores heredados en español. No duplicar el cálculo de señales en las vistas.
+- **URLs:** reutilizar `url_utils.py`. La coincidencia exige límites de dominio y segmento de ruta; `example.com` no incluye `example.com.evil` ni `notexample.com`.
+- **Persistencia:** SQLite con WAL, claves foráneas y transacciones mediante `database.get_conn()`. `database.SCHEMA_VERSION = 2`, con `PRAGMA user_version`; las extensiones tienen tablas `enh_*` en la misma BD. Probar migraciones con `tests/fixtures/legacy_v1.sql`.
+- **Tiempo:** guardar timestamps en UTC y presentar/programar en `America/Bogota` mediante las utilidades existentes.
+- **Extensiones:** preservar su aislamiento y el interruptor `SAAF_ENHANCEMENTS=0`. Una avería del postproceso se registra sin romper el núcleo; el análisis Claude base tiene una política de errores distinta, configurable.
+- **IA y remediación:** el contenido auditado es dato no confiable. Conservar validación de hechos y fallback en `ai_context.py`, decisiones deterministas, acciones permitidas, simulación, autorizaciones y reversión. La confianza de IA no autoriza por sí sola una acción sensible.
+
+## 5. Qué está implementado y qué falta comprobar
+
+Implementado en código: autenticación del dashboard, gestión de sitios, auditorías manuales y programadas, crawling/scraping, patrones y análisis Claude, exclusiones, señales de riesgo, migración de BD, estados con latidos/cancelación, historial, PDF, SMTP/SMS y el paquete de mejoras con WordPress y Teams.
+
+Valores iniciales de las mejoras: habilitadas globalmente, IA habilitada si hay clave, umbral 70%; WordPress deshabilitado, `auto_fix=False`, `dry_run=True`; distribución por campaña deshabilitada. Teams actualmente usa sesión de navegador Playwright, no webhook, aunque quedan comentarios heredados sobre webhooks.
+
+No hay evidencia en esta revisión de disponibilidad del servidor original, credenciales válidas, entregas reales por correo/Teams/SMS, auditorías completas con Chromium ni cambios/verificación pública en WordPress. Tampoco se certifica cobertura del paquete de mejoras: no se encontró una batería dedicada a sus flujos completos.
+
+### Pendientes y problemas observados
+
+| Prioridad | Evidencia | Próximo trabajo sugerido |
+| --- | --- | --- |
+| Alta | Rutas `/home/admin_ubuntu/Desktop/proyecto_saaf/...` en API, núcleo, configuración, logs, scraper y unidades. Varias crean directorios al importar. | Centralizar rutas con base configurable/relativa y comprobar instalación fuera del servidor original. `SAAF_DB_PATH` no resuelve todas las rutas. |
+| Alta | `test_fase5.py`: el bloque `if __name__ == "__main__"` quedó dentro de `t_migration()`. La ejecución directa devuelve 0 sin ejecutar sus funciones de prueba. | Corregir el runner y verificar que se ejecutan casos y se propagan fallos. No interpretar ese 0 como suite aprobada. |
+| Alta | `run_all_tests.sh` no agrega fallos ni activa `set -e`; puede terminar con el éxito del último `echo`. Además no incluye las suites de `opt/saaf/tests/`. | Unificar el comando de pruebas y hacer fiable su código de salida. |
+| Alta | No hay manifiesto Python versionado; `install.sh` lo genera y también reescribe `package.json` y el lock. | Separar definición de dependencias e instalación; acordar versiones Python/Node y comprobarlas. |
+| Alta | Node versionado usa Puppeteer `^24.43.0` (lock: `24.43.0`); instalador escribe `21.6.1` y añade paquetes diferentes. `npm test` es un placeholder que falla. | Elegir una fuente de verdad y alinear scraper, manifiesto, lock e instalación. |
+| Media | La selección manual de cinco funciones de fase 5 da 83 OK / 1 FAIL: se espera `Créditos insuficientes en el proveedor de IA.`, pero `classify_exception()` devuelve `Créditos insuficientes en Claude.` por defecto. | Acordar el texto contractual y actualizar implementación/pruebas juntas. |
+| Media | Pruebas raíz buscan `/opt/saaf/...` y `scraper.mjs`, pero el archivo versionado es `opt/saaf/scripts/node/scraper.js`. El test JSON raíz define su propio extractor. | Usar rutas del checkout y probar el extractor de producción, sin duplicarlo. |
+| Media | `install.sh` crea usuario `saaf`; servicios ejecutan `admin_ubuntu`. Hay venvs referenciados en ubicaciones diferentes y dos `saaf.service`. | Unificar usuario, permisos, venv y unidades; tomar como referencia la unidad raíz usada por `install_service.sh`. |
+| Media | Unidad alternativa `ExecStart=saaf-start.sh`; timer heredado apunta a un `schedule.py` de raíz inexistente. `install_service.sh` desactiva ese timer. | Retirar o actualizar las alternativas y evitar dos schedulers para los mismos sitios. |
+| Media | Código orientado a Linux: `systemd`, `apt`, `which`, `/proc`, `os.kill(pid, 0)` y `fcntl` en perfiles Teams. | Validar integración en Linux/WSL; revisar por separado la portabilidad nativa a Windows, incluyendo detección de procesos. |
+| Media | Login tiene valores predeterminados y sal de respaldo; secretos de mejoras se guardan en claro si falta clave/cifrado. | Configurar credenciales y `SAAF_SECRET_KEY` en cada entorno; conservar el enmascaramiento y la exclusión de secretos de Git. |
+
+Estas son tareas propuestas, no arreglos ya aplicados. Priorizar entorno reproducible y runner fiable antes de ampliar automatizaciones externas.
+
+## 6. Entorno y comandos de trabajo
+
+### Dependencias y arranque
+
+- El destino actual de despliegue es Linux/Ubuntu con Python, Node, Chromium y systemd. No se ha declarado una versión mínima coherente de los runtimes.
+- `install.sh` enumera FastAPI `0.110.3`, Uvicorn `0.29.0`, Streamlit `1.28.1`, pandas `2.1.4`, requests `2.31.0`, BeautifulSoup `4.12.2`, tldextract `5.1.0`, python-whois `0.8.0`, Twilio `8.10.0`, APScheduler `3.10.4`, además de ReportLab, Anthropic y Playwright `>=1.45`. No todos están fijados.
+- Mantener paquetes Python en un venv por checkout. No instalar globalmente para resolver una prueba. `cryptography` es opcional para el cifrado; `zoneinfo` necesita disponer de datos de zona horaria.
+- Para Node, ejecutar desde `opt/saaf/scripts/node/` y usar `npm ci` una vez acordado el manifiesto; evitar regenerar el lock por una tarea no relacionada.
+- Puppeteer (Node, auditoría) y Playwright (Python, Teams) son integraciones de navegador distintas. `SAAF_CHROMIUM_PATH` corresponde al módulo Teams; el scraper Node tiene su propia detección Linux y `config/chromium.path`.
+- No ejecutar el instalador completo como forma de hacer análisis: usa `apt`, cambia usuarios/permisos y reescribe dependencias. `install_service.sh` además modifica servicios del sistema.
+
+Puntos de entrada, **después de resolver rutas y dependencias**:
+
+```bash
+# Desde la raíz, con el venv activo y el entorno de pruebas configurado:
+python -m streamlit run opt/saaf/app.py --server.port 8501
+python -m uvicorn api:app --host 127.0.0.1 --port 8000
+python opt/saaf/orchestrator.py --dry-run --csv opt/saaf/config/sites.csv
+```
+
+`--dry-run` del orquestador carga/sincroniza datos; no es de solo lectura. `scheduler.py --once` ejecuta una auditoría real completa; `--run-now` ejecuta y deja el scheduler funcionando. No usarlos como comprobación de sintaxis.
+
+### Configuración relevante
+
+| Variable / almacenamiento | Uso |
+| --- | --- |
+| `SAAF_DB_PATH` | Ruta SQLite; definir antes de importar `database` |
+| `SAAF_USER`, `SAAF_PASSWORD`, `SAAF_AUTH_SALT` | Login del dashboard |
+| `ANTHROPIC_API_KEY` | Análisis Claude; también se intenta leer el `config/saaf.env` de la ruta original |
+| `SAAF_CLAUDE_TIMEOUT`, `SAAF_CLAUDE_MAX_RETRIES` | Límites del cliente Anthropic |
+| `SAAF_AI_ERROR_FAILS_AUDIT` | Por defecto `1`; con `0` el fallo de IA base permite terminar con advertencias |
+| `SAAF_ENHANCEMENTS` | `0` desactiva las mejoras opcionales |
+| `SAAF_SECRETS_PATH`, `SAAF_SECRET_KEY` | Archivo y clave de cifrado de secretos de mejoras |
+| `SAAF_EMAIL_ENABLED`, `SAAF_SMTP_*`, `SAAF_SMS_ENABLED` | Canales base; revisar nombres exactos en `alerts.get_config()` |
+| `SAAF_NETWORK_TIMEOUT` | Timeout para comunicaciones externas |
+| `SAAF_MAX_CRAWL_PAGES`, `SAAF_MAX_SITEMAP_URLS`, `SAAF_REQUEST_TIMEOUT`, `SAAF_CRAWL_DELAY` | Límites de crawling |
+| `SAAF_AUDIT_MAX_MINUTES`, `SAAF_AUDIT_STALE_MINUTES`, `SAAF_AUDIT_DEAD_GRACE_SECONDS` | Duración máxima y detección de ejecuciones abandonadas |
+| `app_settings`, `enh_site_config`, `enh_kv` | Horarios, configuración global y por campaña; no todo viene del entorno |
+
+El calendario global se guarda en BD desde el dashboard; el watcher del scheduler revisa cambios cada cinco minutos. Las variables `SAAF_SCHEDULE_HOUR/MINUTE` son compatibilidad heredada; no asumir que son la fuente principal del horario.
+
+## 7. Pruebas y línea base conocida
+
+Revisión local en Windows, Python **3.13.5** y Node **18.20.4**, sin instalar dependencias adicionales ni ejecutar servicios externos:
+
+| Comprobación | Resultado al 2026-12-07 |
+| --- | --- |
+| Parseo AST de todos los Python versionados | 53 archivos válidos; no demuestra que sus imports/dependencias funcionen |
+| `node --check opt/saaf/scripts/node/scraper.js` y `node --check test_real_scraper.js` | Ambos correctos; sin lanzar Chromium |
+| `python test_json_extractor.py` | Pasa con salida simulada; no es un scraper real ni importa el extractor de producción |
+| `python opt/saaf/tests/test_fase1.py` | 33 OK / 3 FAIL: faltan directorios absolutos de la instalación original |
+| `python opt/saaf/tests/test_fase2.py` | Bloqueada al importar: falta `bs4`; no se ejecutan los casos posteriores |
+| `python opt/saaf/tests/test_fase5.py` | Sale con 0 sin ejecutar la batería, por el runner anidado |
+| Selección explícita de cinco funciones de fase 5 | 83 OK / 1 FAIL por texto de créditos; migración legacy v2 e integridad SQLite pasan |
+| Fase 4, UI, Chromium/SSRF e integraciones reales | Sin ejecutar; faltan preparación del entorno y dependencias |
+
+Actualización del 2026-12-09 en `feature/informe-langgraph`, con el venv del worktree (Python 3.11.13):
+
+- `test_fase1.py`: 33 OK / 3 FAIL.
+- Selección de cinco funciones de fase 5: 83 OK / 1 FAIL.
+
+Ambos son los mismos fallos previos. Los escenarios `t_orch_*` de fase 5, ejecutados con `runpy` igual que la selección anterior, dan 43 OK / 0 FAIL tanto con `SAAF_ENHANCEMENTS=0` como con `=1`. `test_fase5_ui.py` da 2 OK / 6 FAIL. Esos fallos son previos y están en alertas, gestión de sitios, panel y lanzador desde el detalle; ninguno afecta a la pestaña Reportes.
+
+Las funciones seleccionadas fueron `t_url_utils`, `t_allowlist_module`, `t_risk_and_severity`, `t_audit_state_module` y `t_migration`. Para reproducir esa selección desde PowerShell, sin corregir aún el runner:
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+$env:SAAF_ENHANCEMENTS = '0'
+@'
+import runpy
+ns = runpy.run_path('opt/saaf/tests/test_fase5.py')
+names = ['t_url_utils', 't_allowlist_module', 't_risk_and_severity',
+         't_audit_state_module', 't_migration']
+for name in names:
+    ns['run'](name, ns[name])
+g = ns['check'].__globals__
+print(f"SUBSET_RESULT: {g['_ok']} OK | {g['_fail']} FAIL")
+raise SystemExit(bool(g['_fail']))
+'@ | python -
+```
+
+Los scripts por fases crean su propia BD temporal y ejecutan aserciones con contadores; no asumir que `pytest` los descubre y ejecuta correctamente. Tras arreglar el runner, ejecutar cada suite relevante en un proceso separado, porque cambian variables de entorno y módulos globales.
+
+- BD/CSV: fase 1; migraciones y exclusiones/severidad/estado: fase 5.
+- Crawler/contrato Node: fase 2 y pruebas de contrato/SSRF con rutas actualizadas.
+- Alertas/scheduler/orquestador: fase 4 y casos de integración simulada de fase 5.
+- Vistas y lanzamiento desde UI: `test_fase5_ui.py` con Streamlit AppTest.
+- Mejoras: añadir pruebas del comportamiento modificado con BD temporal y clientes simulados; sus flujos no quedan cubiertos por la sola existencia de fase 5.
+
+Para pruebas propias, fijar BD, secretos, logs y perfiles a ubicaciones de prueba antes de importar. Usar clientes simulados para Anthropic, SMTP/Twilio, Teams y WordPress. Las pruebas reales se ejecutan cuando la tarea incluye ese alcance y un destino de pruebas definido. `wp_selftest.py --apply --yes` crea y modifica contenido; `--purge` borra definitivamente. `test_ssrf.sh` puede modificar `/etc/hosts` para una prueba: revisarlo antes de ejecutarlo.
+
+## 8. Coordinación entre agentes
+
+### Inicio de una tarea
+
+1. Leer esta guía y las instrucciones específicas del directorio, si aparecen después. Consultar `git status --short --branch`, la rama y el commit base.
+2. Delimitar resultado esperado, archivos propios, dependencias con otras tareas y prueba que demostrará el cambio. Revisar cambios existentes sin apropiárselos ni revertirlos.
+3. Si se ha solicitado trabajo paralelo, usar la matriz siguiente para dividir áreas. Una tarea que cruza contratos compartidos necesita un responsable de integración.
+4. No paralelizar escrituras del mismo archivo. Reasignar el archivo o acordar una entrega secuencial antes de editarlo.
+
+### Reparto sugerido
+
+| Área / agente | Archivos principales | Dependencias que debe coordinar |
+| --- | --- | --- |
+| Coordinación e integración | Plan, revisión, `AGENTS.md`, `CLAUDE.md`, integración de ramas | Contratos comunes, orden de integración y resultados |
+| UI | `app.py`, `views/*`, `pdf_report.py` | Interfaces de BD, estados, configuración y reportes |
+| Núcleo de auditoría | `orchestrator.py`, `audit_runner.py`, `crawler.py`, `analyzer.py`, `claude_analyzer.py` | Contrato scraper, modelos de amenazas y estados |
+| Scraper | `scripts/node/scraper.js` y manifiestos Node | JSON, redirecciones, anti-SSRF y timeouts con núcleo/API |
+| Persistencia y reglas | `database.py`, `audit_state.py`, `severity.py`, `risk_signals.py`, `allowlist.py`, `url_utils.py`, `config_loader.py` | Migraciones y compatibilidad de todos los consumidores |
+| Mejoras | `enhancements/*`, `scripts/python/teams_login.py`, `wp_selftest.py` | BD, núcleo, UI y canales de distribución |
+| Operación y calidad | Instaladores, servicios, `scheduler.py`, `scripts/python/alerts.py`, pruebas | Rutas, entorno, efectos externos y pruebas por área |
+
+Es una división de responsabilidades, no una obligación de crear siete agentes. Ajustar el número a la tarea y a las herramientas disponibles.
+
+### Archivos y contratos de coordinación obligatoria
+
+Asignar un único editor activo a `database.py`, `orchestrator.py`, `scheduler.py`, `app.py`, `views/enhancements.py`, `enhancements/config.py`, `enhancements/store.py`, manifiestos/lockfiles y estas dos guías. Si dos tareas necesitan el mismo archivo, el responsable integra ambos cambios.
+
+Antes de cambiar esquema, estados, severidades, JSON del scraper, configuración o estructura de reporte, describir el contrato nuevo y sus consumidores. Integrar primero la compatibilidad compartida y después los cambios consumidores. No usar un cambio masivo de formato como parte de otra tarea.
+
+### Aislamiento de ramas y ejecución
+
+- Preferir una rama y un `git worktree` por agente que modifique código. Ejemplo desde la raíz: `git worktree add -b agent/ui-alerts ../saaf-ui-alerts`.
+- Cada worktree usa su propio venv, dependencias y datos de pruebas. Un worktree separado **no aísla** las rutas absolutas actuales: no ejecutar varios schedulers ni compartir BD, archivo de secretos o perfil Teams del servidor original.
+- Conservar lock de perfil Teams, guardas de auditorías y protección de estados. No presentar un `threading.Lock` local como exclusión entre procesos; revisar concurrencia real al modificar lanzadores.
+- No usar `git reset --hard`, `git clean`, stash general ni descartes amplios para resolver colisiones. Integrar cambios concretos sin sobrescribir trabajo ajeno.
+- Antes de integrar, revisar diff y ejecutar las pruebas afectadas. El integrador verifica también los consumidores de los contratos modificados y vuelve a probar cuando la integración cambia el comportamiento.
+- Mantener commits por responsabilidad; no publicar ramas, desplegar ni activar envíos por el mero hecho de haber terminado una implementación local.
+
+### Formato de tarea y entrega
+
+```text
+Objetivo y criterio de aceptación:
+Base (rama / commit):
+Archivos propios:
+Contratos y archivos compartidos necesarios:
+Dependencias con otras tareas / orden de integración:
+Cambios realizados:
+Pruebas (comando, resultado, entorno y simulaciones):
+Fallos previos frente a fallos introducidos:
+Pendientes o riesgos concretos:
+```
+
+## 9. Convenciones y criterio de finalización
+
+- Comunicar en español y mantener el estilo de cada archivo. Conservar identificadores y valores canónicos existentes.
+- Priorizar cambios pequeños y verificables. Reutilizar utilidades de BD, URLs, estados y severidad; no duplicar lógica entre vistas y backend.
+- No versionar `.env`, `saaf.env`, secretos, claves, BD, cookies/perfiles Teams, logs ni reportes. Revisar `.gitignore` cuando se añada un nuevo artefacto generado. No mostrar valores de credenciales en logs o entregas.
+- Un fallo previo se documenta con evidencia; no ocultarlo ni cambiar expectativas solo para obtener una salida verde. Un `SKIP` o ausencia de casos no equivale a validación.
+- Una tarea termina con comportamiento solicitado implementado, diff revisado, pruebas pertinentes ejecutadas y limitaciones explícitas. Para contratos o migraciones, incluir compatibilidad y consumidores en la validación.
+- Actualizar esta guía cuando cambien estructura, comandos, contratos o bloqueos. Mantener `CLAUDE.md` breve y coherente con la referencia compartida.

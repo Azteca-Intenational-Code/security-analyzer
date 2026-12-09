@@ -14,7 +14,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_ENV_PATH = Path("/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/config/saaf.env")
+_ENV_PATH = Path(__file__).resolve().parent / "config" / "saaf.env"
 
 def _load_api_key() -> str:
     """
