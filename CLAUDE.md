@@ -2,7 +2,7 @@
 
 @AGENTS.md
 
-En la rama `feature/informe-langgraph`, consultar primero **Informe detallado con LangGraph** en la guía compartida. El grafo organiza la recolección por campaña, la comparación y la evidencia persistida para el reporte versión 2. `enhancements/review_report.py` redacta el informe narrativo: veredicto, Qué revisé, Cambios, Detalles menores, Acciones en WordPress y Fuentes. Su política de veredicto, resultados de pruebas y límites conocidos están en esa sección. Las secciones siguientes describen la revisión del commit base.
+En la rama `feature/informe-langgraph`, consultar primero **Informe detallado con LangGraph** en la guía compartida. El grafo organiza la recolección por campaña, la comparación y la evidencia persistida para el reporte versión 2. `enhancements/review_report.py` redacta el informe narrativo: veredicto, Qué revisé, Cambios, Detalles menores, Acciones en WordPress y Fuentes. Su política de veredicto, resultados de pruebas y límites conocidos están en esa sección. **Cambios incorporados del servidor de producción** resume lo que se había editado a mano en el servidor, que ya está en la rama, y qué no debe sobrescribirse al desplegar. Las secciones siguientes describen la revisión del commit base.
 
 Leer y aplicar `AGENTS.md` antes de editar. Contiene la arquitectura, contratos, configuración, resultados de pruebas, pendientes y protocolo de coordinación compartido con los demás agentes. Esta entrada resume lo necesario para orientarse; los detalles se mantienen en aquella guía.
 

@@ -15,6 +15,7 @@ import sys
 import os
 import time
 import threading
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urlunparse
@@ -30,7 +31,9 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
     handlers=[
-        logging.FileHandler(LOG_DIR / "saaf.log", encoding="utf-8"),
+        RotatingFileHandler(
+            LOG_DIR / "saaf.log", maxBytes=10_000_000, backupCount=5, encoding="utf-8"
+        ),
         logging.StreamHandler(sys.stdout),
     ],
 )
@@ -40,7 +43,9 @@ logger = logging.getLogger("orchestrator")
 # Imports internos (rutas relativas al mismo directorio)
 # ------------------------------------------------------------------
 import json
+import shutil
 import subprocess
+import tempfile
 
 sys.path.insert(0, str(_BASE))
 sys.path.insert(0, str(_BASE / "scripts" / "python"))
@@ -127,6 +132,17 @@ except ImportError as e:
 
 
 SCRAPER_PATH = _BASE / "scripts" / "node" / "scraper.js"
+# Perfiles temporales de Chromium (uno por pagina, se borran al terminar).
+# Dentro del checkout y no en /tmp: el /tmp del Chromium de snap es privado
+# (/tmp/snap-private-tmp/...) y Puppeteer no lograba limpiarlo. Con el Chromium de
+# snap, el checkout debe estar en una ruta no oculta bajo $HOME: snap no puede
+# escribir en /opt, /srv ni en ~/.*.
+CHROME_TMP_ROOT = _BASE / "data" / "chrome_tmp"
+# Limite duro por pagina. scraper.js tiene su propio limite (unos segundos
+# menos) para cerrar Chromium de forma limpia antes de que llegue este.
+SCRAPER_TIMEOUT_S = int(os.environ.get("SAAF_SCRAPER_TIMEOUT", "50"))
+# Barrido de procesos por /proc: solo Linux. En Windows se omite.
+_PROC_SCAN = hasattr(os, "getuid") and os.path.isdir("/proc")
 
 # =============================================================
 # Utilidades
@@ -299,16 +315,31 @@ def _run_scraper(url: str, *, detailed=False) -> dict:
         "redirect_url": None,
         "response_time_ms": None,
     }
+    # Cada ejecucion usa un perfil de Chromium propio dentro de data/chrome_tmp.
+    # Antes Puppeteer creaba /tmp/puppeteer_dev_chrome_profile-XXXX y solo lo
+    # borraba si el navegador cerraba bien: cuando subprocess mataba a node por
+    # timeout, Chromium quedaba huerfano y el perfil se quedaba en disco. Con
+    # una auditoria por pagina (hasta 200 por sitio) eso llenaba el disco.
+    proc = None
+    profile_dir = None
     try:
+        CHROME_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        profile_dir = tempfile.mkdtemp(prefix="profile-", dir=str(CHROME_TMP_ROOT))
+        env = {**os.environ, "SAAF_CHROME_PROFILE": profile_dir}
         args = ["node", str(SCRAPER_PATH), url]
         if detailed:
             args.append("--review-evidence")
-        proc = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=35)
-        return _extract_json_from_output(proc.stdout)
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+            env=env, start_new_session=True,
+        )
+        stdout, _ = proc.communicate(timeout=SCRAPER_TIMEOUT_S)
+        return _extract_json_from_output(stdout)
 
     except subprocess.TimeoutExpired:
         logger.warning("Timeout en scraper para %s", url)
-        return {**error_template, "error": "Timeout en scraper (35s)"}
+        return {**error_template, "error": f"Timeout en scraper ({SCRAPER_TIMEOUT_S}s)"}
 
     except ValueError as e:
         # _extract_json_from_output no encontro JSON valido
@@ -318,6 +349,111 @@ def _run_scraper(url: str, *, detailed=False) -> dict:
     except Exception as e:
         logger.error("Error inesperado en scraper para %s: %s", url, e)
         return {**error_template, "error": str(e)}
+
+    finally:
+        # Se ejecuta SIEMPRE (exito, timeout o error): no dejar procesos ni archivos.
+        if proc is not None and proc.poll() is None:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)  # node y lo que comparta su sesion
+                else:  # Windows: arbol de node (Chromium incluido)
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=10)
+            except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
+                pass
+        if profile_dir:
+            # Chromium arranca "detached" (sesion propia): hay que buscarlo por su perfil.
+            _kill_chrome_using(profile_dir)
+        if proc is not None:
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+        if profile_dir:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+
+
+def _chrome_pids_matching(predicate) -> list:
+    """PIDs (del usuario actual) cuyo --user-data-dir cumple predicate(ruta)."""
+    pids = []
+    if not _PROC_SCAN:
+        return pids
+    me = os.getuid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != me:
+                continue
+            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                args = fh.read().split(b"\0")
+        except OSError:
+            continue
+        for a in args:
+            if a.startswith(b"--user-data-dir="):
+                if predicate(a.split(b"=", 1)[1].decode("utf-8", "replace")):
+                    pids.append(int(entry))
+                break
+    return pids
+
+
+def _kill_pids(pids):
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _kill_chrome_using(profile_dir: str):
+    _kill_pids(_chrome_pids_matching(lambda p: p.rstrip("/") == profile_dir.rstrip("/")))
+
+
+def cleanup_stale_chrome(max_age_s: int = 900):
+    """
+    Barrido de restos de ejecuciones anteriores (crashes, timeouts, versiones
+    viejas del scraper): mata Chromium huerfanos con mas de max_age_s y borra
+    sus perfiles. Solo toca cosas con mas antiguedad que cualquier ejecucion
+    legitima (una pagina tarda < SCRAPER_TIMEOUT_S), asi que es seguro aunque
+    haya otra auditoria corriendo desde el Dashboard.
+    Los procesos se buscan en /proc, solo en Linux. Los perfiles viejos de
+    CHROME_TMP_ROOT se borran en cualquier sistema.
+    """
+    now = time.time()
+    old = []
+    if _PROC_SCAN:
+        roots = [str(CHROME_TMP_ROOT) + os.sep, "/tmp/puppeteer_dev_chrome_profile-"]
+
+        def _ours(path):
+            return any(path.startswith(r) for r in roots)
+
+        for pid in _chrome_pids_matching(_ours):
+            try:
+                if now - os.stat(f"/proc/{pid}").st_ctime > max_age_s:
+                    old.append(pid)
+            except OSError:
+                pass
+        _kill_pids(old)
+
+    removed = 0
+    candidates = list(CHROME_TMP_ROOT.glob("profile-*")) if CHROME_TMP_ROOT.exists() else []
+    if os.name == "posix":
+        candidates += list(Path("/tmp").glob("puppeteer_dev_chrome_profile-*"))
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for d in candidates:
+        try:
+            st = d.stat()
+            if d.is_dir() and (uid is None or st.st_uid == uid) and now - st.st_mtime > max_age_s:
+                shutil.rmtree(d, ignore_errors=True)
+                if not d.exists():
+                    removed += 1
+        except OSError:
+            continue
+    if old or removed:
+        logger.warning(
+            "Limpieza Chromium: %d procesos huerfanos terminados, %d perfiles borrados",
+            len(old), removed,
+        )
 
 
 # =============================================================
@@ -491,6 +627,10 @@ def audit_site(
                   None se crea una nueva ya en RUNNING.
     """
     logger.info("  → Auditando: %s (%s)", site["name"], site["url"])
+    try:
+        cleanup_stale_chrome()
+    except Exception as e:  # la limpieza nunca debe tumbar una auditoria
+        logger.warning("No se pudo limpiar restos de Chromium: %s", e)
 
     result = {
         "site": site,

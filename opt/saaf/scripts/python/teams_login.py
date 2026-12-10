@@ -10,7 +10,7 @@
 #                                     (y de nuevo solo si Microsoft cierra la sesion).
 #   teams_login.py --check            Comprueba (sin escribir nada) que la sesion sigue activa.
 #   teams_login.py --send-test --chat-url URL [--chat-name NOMBRE]
-#                                     Envia un mensaje REAL al chat y verifica que aparece. Guarda captura.
+#                                     Envia un mensaje REAL al chat y verifica la entrega. Guarda captura.
 #   Cuentas distintas (personal / trabajo): añade  --profile personal  (o trabajo) a CUALQUIERA de los comandos
 #   y escribe el mismo nombre en el dashboard (Campañas → Reportes → Cuenta de Teams).
 #   teams_login.py --diagnose [--chat-url URL]

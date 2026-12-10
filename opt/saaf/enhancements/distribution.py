@@ -5,7 +5,8 @@
 # * Teams: SIN webhook ni Power Automate. Una cuenta de usuario normal inicia
 #   sesion una vez en un perfil de Chromium propio y el servicio publica el
 #   reporte en el chat/canal con Playwright (enhancements/teams_browser.py).
-#   Cada envio se VERIFICA leyendo el mensaje en el propio chat.
+#   Cada envio se VERIFICA: por la respuesta de Teams que contiene la referencia
+#   del mensaje o, si no se puede leer, viendo el mensaje en el propio chat.
 # * Correo: usa el MISMO SMTP configurado en saaf.env (SAAF_SMTP_*) que ya
 #   usan las alertas, pero con destinatarios propios de cada campania y
 #   formato HTML (con alternativa en texto plano). No modifica alerts.py.
@@ -116,7 +117,7 @@ def _teams_result(res: dict, rc: dict) -> dict:
 
 
 def test_teams(site_id: int, progress=None) -> dict:
-    """Envia un mensaje de prueba REAL al chat y verifica que aparece. Devuelve el resultado completo."""
+    """Envia un mensaje de prueba REAL al chat y verifica la entrega. Devuelve el resultado completo."""
     rc = cfgmod.effective_teams(site_id)
     marker = teams_browser.new_marker("SAAF-PRUEBA")
     res = teams_browser.send_message(

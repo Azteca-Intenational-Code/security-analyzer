@@ -87,12 +87,18 @@ La prueba de Python usa SQLite temporal, dos auditorías simuladas y el recorrid
 
 Para repetir las pruebas HTTP con la simulación local, iniciar `postman simulation run postman/simulations/saaf-review/saaf-review.sim.yaml --port 43182 --no-history` en otra terminal. Fijar `$env:SAAF_POSTMAN_PORT = '43182'` y ejecutar la misma suite Python. El contexto de la simulación documenta las respuestas observadas.
 
-Resultado al 2026-12-09, después del commit `f811e84` y con las correcciones de la prueba real sin confirmar (Windows, Python 3.11.13, Node 18.20.4):
+Resultado al 2026-12-10, con los cambios del servidor integrados (Windows, Python 3.11.13, Node 18.20.4):
 
 - `test_review_langgraph.py`: 75 OK y 1 omitida sin la simulación; 76 OK con la simulación de Postman.
 - `test_trusted_players.py` y `test_cdn_scripts.py`: 8 OK.
 - Node: 5/5.
 - Líneas base sin cambios: fase 1 da 33 OK / 3 FAIL y la selección de fase 5, 83 OK / 1 FAIL. `t_orch_*` da 43 OK / 0 FAIL con `SAAF_ENHANCEMENTS=0` y `=1`, y la UI, 2 OK / 6 FAIL.
+- Comprobación manual de `orchestrator._run_scraper` con un scraper simulado en Windows:
+  - el UTF-8 llega intacto;
+  - `--review-evidence` solo se pasa en modo detallado;
+  - el perfil se crea y se borra;
+  - un timeout de 3 s corta a los 3,2 s sin dejar procesos;
+  - `cleanup_stale_chrome()` borra los perfiles de más de 15 min.
 
 **Prueba con un sitio real** (chicagotopmaids.com, WordPress con Elementor, 2026-12-09). Fue de solo lectura, con GET públicos y sin login. Usó una BD temporal en `opt/saaf/logs/prueba-real/`, ignorada por Git, sin IA y sin envíos.
 
@@ -124,6 +130,69 @@ Límites conocidos del informe:
 - La comprobación de destinos internos aplica su plazo de 45 s entre saltos. Dentro de cada petición solo rige `REQUEST_TIMEOUT` por lectura.
 - Los cambios de `scraper.js` para `css_gaps` y para el campo `url` no tienen prueba automática. Requieren el scraper real.
 - Al reenviar un reporte guardado en `enh_reports` no se recalcula el estado de sus acciones. El informe versión 2 no tiene PDF.
+
+### Cambios incorporados del servidor de producción
+
+El proyecto del servidor Ubuntu (`/home/admin_ubuntu/Desktop/proyecto_saaf`) no es un repositorio Git. Después de `8478efd` se editaron allí a mano 10 archivos de código, el 29-nov, el 8-dic y el 9-dic. Además, `config/sites.csv` tiene dos campañas reales añadidas con el formato del dashboard, y su `.gitignore` es una versión anterior a `8478efd`. El 2026-12-10 se descargó una copia de solo lectura, sin secretos, BD, logs, perfiles ni venv, y se comparó con el original y con esta rama. La rama incorpora estos cambios:
+
+- **29-nov, disco lleno por Chromium.**
+  - `orchestrator._run_scraper` crea un perfil por página en `opt/saaf/data/chrome_tmp` y lo pasa a Node en `SAAF_CHROME_PROFILE`.
+  - Lanza Node en sesión propia y al terminar mata siempre el proceso, su Chromium y el perfil.
+  - Al inicio de cada auditoría, `cleanup_stale_chrome()` borra los perfiles de `data/chrome_tmp` con más de 15 min. En Linux también termina los Chromium huérfanos y borra `/tmp/puppeteer_dev_chrome_profile-*`.
+  - Límites: `SAAF_SCRAPER_TIMEOUT` (50 s) en Python y `SAAF_SCRAPER_INNER_TIMEOUT_MS` (45 s) en Node.
+  - Rotación de `saaf.log`, `app.log` y `scheduler.log` (10 MB × 5) y `PRAGMA temp_store=MEMORY` en `database.get_conn()`.
+- **8-dic, Teams** (`teams_browser.py`, `TB_VERSION = "2026-12-08b"`). Ver la sección 5.
+- **9-dic, WordPress.** Clave de agente opcional en la cabecera `X-SEO-Agent-Key`, como alternativa a usuario y contraseña de aplicación. Se guarda como secreto `wp_agent_key:{site_id}` y se configura en **Campañas → WordPress**. Los 401/403 y los errores de permisos se presentan como credenciales rechazadas, no como contenido no encontrado.
+
+Ajustes al integrar:
+
+- `CHROME_TMP_ROOT` relativo al checkout (`opt/saaf/data/chrome_tmp`). Con el Chromium de snap, el checkout debe estar en una ruta no oculta bajo `$HOME`, porque snap no puede escribir en `/opt`, `/srv` ni `~/.*`. El servidor actual cumple esa condición.
+- Lectura de `stdout` en UTF-8.
+- `--review-evidence` conservado.
+- En Windows, `taskkill /T` en lugar de `os.killpg`. La búsqueda de Chromium huérfanos en `/proc` solo se hace en Linux; el borrado de perfiles viejos, en ambos.
+
+No se incorporaron:
+
+- el `.gitignore` del servidor, que es anterior a `8478efd` y no protege `teams_profile_*`;
+- `config/sites.csv`, con campañas reales de clientes;
+- `requirements.txt` y `config/chromium.path`, que genera `install.sh`.
+
+Al desplegar no se sobrescriben ni se borran estos archivos del servidor:
+
+- `config/saaf.env`;
+- `config/enh_secrets.json`, o la ruta de `SAAF_SECRETS_PATH`, con las contraseñas de WordPress y Teams y las claves `wp_agent_key:*`;
+- `config/sites.csv`, `config/chromium.path` y `requirements.txt`;
+- `data/` (BD y perfiles de Teams) y `logs/` (incluidas las evidencias `teams_proof`).
+
+`config/sites.csv` está versionado y el dashboard le añade filas. En un servidor que se actualiza con Git aparecerá modificado. Para conservarlo, usar `git update-index --skip-worktree opt/saaf/config/sites.csv` o copiarlo antes de cada `pull` o `checkout`. Las campañas siguen en la BD aunque el CSV vuelva a la versión del repositorio. `requirements.txt` lo genera `install.sh` y aparecerá sin seguimiento: no versionarlo.
+
+Antes de instalar `requirements-review.txt`, obtener `python -V` y `pip freeze` del servidor y usar ese `freeze` como restricción. No usar `install.sh`. A partir de esta integración, el servidor se actualiza desde Git y no editando sus archivos.
+
+Decisión pendiente, sobre qué URL informa el scraper:
+
+- El servidor informaba desde el 29-nov `page.url()` en la auditoría tradicional, es decir, la URL después de una navegación por JS o un meta refresh.
+- En la auditoría tradicional, la rama informa la URL prevalidada si `page.url()` es https. Si es http, informa `page.url()`, como `8478efd`.
+- El informe detallado usa siempre `page.url()`.
+
+Defectos que venían del servidor y siguen abiertos:
+
+- **Teams:**
+  - un POST cuyo cuerpo no se puede leer como UTF-8 cuenta como control, lo que puede dar un `NOT_DELIVERED` falso sin mirar el chat;
+  - la clave `how` no llega a `distribution` ni a la vista;
+  - un envío correcto no localizado en pantalla guarda el HTML completo del chat como evidencia.
+- **WordPress:**
+  - cualquier `400 rest_invalid_param` se presenta como credenciales rechazadas;
+  - `resolve()` hace un GET público adicional, que sigue redirecciones, también en simulación;
+  - con solo la clave de agente, los textos de error piden la contraseña de aplicación;
+  - `wp_selftest.py` termina con traceback si la contraseña está vacía.
+- **Scraper:**
+  - el vigilante y el flujo principal pueden escribir los dos en `stdout`;
+  - el vigilante empieza después de la prevalidación de redirecciones;
+  - 45 s más 5 s de cierre llegan al límite de 50 s de Python;
+  - `cleanup_stale_chrome()` también termina Chromium de Puppeteer ajenos con más de 15 min del mismo usuario;
+  - `api.py` no usa perfil propio.
+
+La limpieza en Linux (`os.killpg`, `/proc`, Chromium de snap) no tiene prueba automática: las suites sustituyen `_run_scraper`.
 
 ## 1. Contexto y estado de referencia
 
@@ -183,7 +252,7 @@ Esta fotografía no sustituye revisar el código actual. Al actualizarla, indica
 | `ai_context.py` | Clasificación por grupos, análisis global con IA y fallback determinista |
 | `history.py`, `alerts_sync.py` | Persistencia/reaparición de hallazgos y ocultación reversible de alertas |
 | `store.py`, `config.py`, `secrets_store.py`, `log.py` | Tablas `enh_*`, configuración, secretos y registro |
-| `wordpress.py`, `remediation.py` | Cliente WordPress, decisiones, autorización, aplicación y reversión |
+| `wordpress.py`, `remediation.py` | Cliente WordPress (contraseña de aplicación o clave de agente `X-SEO-Agent-Key`), decisiones, autorización, aplicación y reversión |
 | `reporting.py`, `distribution.py`, `teams_browser.py` | Reportes, SMTP y publicación/verificación en Teams con Playwright |
 | `schedule.py` | Calendarios de auditorías y reportes por campaña |
 | `review_graph.py`, `review_sources.py` | Grafo LangGraph del informe detallado; sitemaps, WordPress REST, Google, capturas y destinos internos (rama `feature/informe-langgraph`) |
@@ -205,6 +274,8 @@ Esta fotografía no sustituye revisar el código actual. Al actualizarla, indica
 ## 4. Contratos que deben conservarse
 
 - **Salida Node:** `stdout` contiene un solo objeto JSON; los logs van a `stderr`. Campos actuales: `html`, `url`, `status_code`, `error`, `redirect_url`, `response_time_ms`. Mantener consumidores de `api.py`, `orchestrator.py` y pruebas alineados.
+  - El orquestador pasa el perfil de Chromium en `SAAF_CHROME_PROFILE`. Sin esa variable, el scraper crea uno en el directorio temporal.
+  - Si se cumple `SAAF_SCRAPER_INNER_TIMEOUT_MS`, el scraper cierra Chromium y escribe un JSON con `error`. Ese límite debe quedar por debajo de `SAAF_SCRAPER_TIMEOUT`.
 - **Amenazas:** `Threat` se define en `analyzer.py`. `url_found` identifica la página auditada; `resource_url` identifica el recurso sospechoso. La allowlist se compara contra el recurso y respeta ámbito global/campaña y tipo.
 - **Estados de auditoría:** `PENDING`, `RUNNING`, `COMPLETED`, `COMPLETED_WITH_WARNINGS`, `FAILED`, `CANCELLED`. Usar `audit_state.py`; no sustituirlos por etiquetas locales. Un hallazgo no implica que la ejecución haya fallado.
 - **Cierre y latidos:** no sobrescribir estados terminales; conservar cancelación, watchdog y actualización de las auditorías en cola. Un proceso fallido debe dejar un motivo explícito.
@@ -222,6 +293,16 @@ Esta fotografía no sustituye revisar el código actual. Al actualizarla, indica
 Implementado en código: autenticación del dashboard, gestión de sitios, auditorías manuales y programadas, crawling/scraping, patrones y análisis Claude, exclusiones, señales de riesgo, migración de BD, estados con latidos/cancelación, historial, PDF, SMTP/SMS y el paquete de mejoras con WordPress y Teams.
 
 Valores iniciales de las mejoras: habilitadas globalmente, IA habilitada si hay clave, umbral 70%; WordPress deshabilitado, `auto_fix=False`, `dry_run=True`; distribución por campaña deshabilitada. Teams actualmente usa sesión de navegador Playwright, no webhook, aunque quedan comentarios heredados sobre webhooks.
+
+Desde `TB_VERSION = "2026-12-08b"`, la verificación de un envío a Teams funciona así:
+
+- **Requisito previo:** Teams responde 2xx a un POST de `.../messages` y ningún POST de mensaje falla ni devuelve error. Si no se cumple, el resultado es `NOT_DELIVERED` y no se mira el chat.
+- **Cuerpo con la referencia `SAAF-XXXXXX`:** el envío cuenta como entregado y `verified`, aunque el mensaje no se vea o Teams lo muestre como no enviado. En ese caso la evidencia se guarda como `fail-ui-…`.
+- **Cuerpo que no se puede leer:** el envío cuenta como entregado solo si el mensaje aparece en el chat. Se recarga la página una vez como máximo.
+
+Antes se exigían tres cosas: un 2xx, ver el mensaje en el chat y que siguiera visible tras recargar. La cabecera de `teams_browser.py` aún describe esa regla anterior.
+
+Si no existe el Chromium de Playwright y no se indica `SAAF_CHROMIUM_PATH`, se usa el del sistema: por ejemplo `config/chromium.path`, `chromium` o `google-chrome`. `profile_lock` sigue dependiendo de `fcntl`, así que Teams no funciona en Windows nativo.
 
 No hay evidencia en esta revisión de disponibilidad del servidor original, credenciales válidas, entregas reales por correo/Teams/SMS, auditorías completas con Chromium ni cambios/verificación pública en WordPress. Tampoco se certifica cobertura del paquete de mejoras: no se encontró una batería dedicada a sus flujos completos.
 
@@ -290,6 +371,7 @@ Get-Content opt/saaf/config/saaf.env | ForEach-Object {
 | `SAAF_DASHBOARD_URL` | Enlace al dashboard en correos y Teams; las alertas base usan por defecto la IP del servidor original |
 | `SAAF_SERPAPI_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` | Búsqueda en Google y Search Console del informe detallado; opcionales |
 | `PUPPETEER_EXECUTABLE_PATH` | Chrome o Chromium del scraper |
+| `SAAF_SCRAPER_TIMEOUT`, `SAAF_SCRAPER_INNER_TIMEOUT_MS` | Límite por página en Python (50 s) y en Node (45 000 ms); el de Node debe ser menor |
 | `SAAF_CLAUDE_TIMEOUT`, `SAAF_CLAUDE_MAX_RETRIES` | Límites del cliente Anthropic |
 | `SAAF_AI_ERROR_FAILS_AUDIT` | Por defecto `1`; con `0` el fallo de IA base permite terminar con advertencias |
 | `SAAF_ENHANCEMENTS` | `0` desactiva las mejoras opcionales |
