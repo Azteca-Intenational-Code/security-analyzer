@@ -74,7 +74,9 @@ def norm_page(url) -> str:
         if p.query:
             params = parse_qs(p.query, keep_blank_values=True)
             q = urlencode({k: v for k, v in params.items() if k.lower() not in _TRACKING}, doseq=True)
-        path = p.path
+        # La ruta vacía es la raíz, como en el orquestador: https://sitio.com y https://sitio.com/ son la
+        # misma página (Chromium informa la segunda; las URL de campaña suelen ser la primera).
+        path = p.path or ("/" if p.netloc else "")
         if path != "/" and path.endswith("/"):
             path = path.rstrip("/")
         return p._replace(path=path, query=q, fragment="").geturl().lower()

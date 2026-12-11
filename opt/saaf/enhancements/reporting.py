@@ -83,7 +83,8 @@ def known_hosts(facts) -> set:
         hosts.update(str(r.get("host")) for r in ext.get(key) or [] if isinstance(r, dict) and r.get("host"))
     for group in facts.get("groups") or []:
         hosts.update(str(h) for h in group.get("hosts") or [] if h)
-        hosts.update(_res_host(e.get("resource")) for e in group.get("examples") or [] if isinstance(e, dict))
+        hosts.update(_res_host(e.get(key)) for e in group.get("examples") or [] if isinstance(e, dict)
+                     for key in ("resource", "landing"))
     hosts.update(_res_host(p.get("resource")) for p in facts.get("pending") or [] if isinstance(p, dict))
     history = facts.get("history") or {}
     for text in history.get("persistent_examples") or []:
@@ -250,6 +251,9 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
             "examples": [
                 {
                     "page": page_path(m.get("page_url")),
+                    # Hallado en el documento de otro dominio al que navega la página del sitio. Como resource,
+                    # se guarda sin desarmar (la IA puede citarlo; known_hosts lo incluye) y se desarma al mostrarlo.
+                    "landing": res_key(m["landing_url"]) if m.get("landing_url") else "",
                     "resource": res_key(m.get("resource_url")) if m.get("resource_url") else "",
                     "type": m.get("threat_type"),
                     "status": m.get("status"),
@@ -533,7 +537,8 @@ def _technical_text(f: dict, an: dict, narrative: bool = True) -> list:
                 res = f" → {defang(e['resource'])}" if e["resource"] else ""
                 act = {"APPLIED": " [corregido]", "PENDING_AUTHORIZATION": " [pendiente de autorización]",
                        "DRY_RUN": " [simulado]", "FAILED": " [corrección fallida]"}.get(e["action"], "")
-                L.append(f"   • {e['page']}{res} ({e['confidence']}%){act}")
+                nav = f" (navega a {defang(e['landing'])})" if e.get("landing") else ""
+                L.append(f"   • {e['page']}{nav}{res} ({e['confidence']}%){act}")
     ext = _ext_sentence(f, text) if narrative else _legacy_ext_sentence(f)
     review_list = f["external_links"]["review_list"] if f["external_links"]["total"] else []
     unv = (f["external_links"].get("unverified_list") or []) if f["external_links"]["total"] else []
@@ -661,6 +666,7 @@ def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
     for g in f["groups"]:
         ex = "".join(
             f'<li style="margin:2px 0"><code>{_e(e["page"])}</code>'
+            + (f' (navega a <code>{_e(defang(e["landing"]))}</code>)' if e.get("landing") else "")
             + (f' → <code>{_e(defang(e["resource"]))}</code>' if e["resource"] else "")
             + f' <span style="color:#64748B">({_e(e["confidence"])}%)</span></li>'
             for e in g["examples"]

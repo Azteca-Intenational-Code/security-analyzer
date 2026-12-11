@@ -95,7 +95,7 @@ except ImportError as e:
     sys.exit(1)
 
 try:
-    from analyzer import analyze_html, Threat
+    from analyzer import analyze_html, Threat, navigation_by_doc, doc_key
 except ImportError as e:
     logger.error("No se pudo importar analyzer: %s", e)
     sys.exit(1)
@@ -115,7 +115,7 @@ try:
         AuditCancelled, AuditAborted, AuditError, classify_exception,
     )
     from allowlist import AllowlistMatcher, extract_resource_url
-    from url_utils import get_host
+    from url_utils import get_host, host_matches, nav_origins, nav_more, nav_neutral, nav_suffix
 except ImportError as e:
     logger.error("No se pudo importar severity/audit_state/allowlist: %s", e)
     sys.exit(1)
@@ -187,8 +187,9 @@ def _normalize_url_for_dedup(url: str) -> str:
             clean_query = urlencode(clean_params, doseq=True)
         else:
             clean_query = ""
-        # Normalizar path: eliminar trailing slash excepto en raíz "/"
-        path = parsed.path
+        # Normalizar path: eliminar trailing slash excepto en raíz "/". La ruta vacía
+        # es la raíz: https://sitio.com y https://sitio.com/ son la misma página.
+        path = parsed.path or ("/" if parsed.netloc else "")
         if path != "/" and path.endswith("/"):
             path = path.rstrip("/")
         normalized = parsed._replace(
@@ -308,9 +309,12 @@ def _run_scraper(url: str, *, detailed=False) -> dict:
     Usa _extract_json_from_output() para manejar ruido en stdout
     (logs de Chromium/Puppeteer que aparecen antes del JSON real).
     """
+    # requested_url es una clave añadida aquí (no la produce scraper.js): «url» es el
+    # documento final, que puede ser otro tras una navegación por JS o meta refresh.
     error_template = {
         "html": None,
         "url": url,
+        "requested_url": url,
         "status_code": None,
         "redirect_url": None,
         "response_time_ms": None,
@@ -335,7 +339,10 @@ def _run_scraper(url: str, *, detailed=False) -> dict:
             env=env, start_new_session=True,
         )
         stdout, _ = proc.communicate(timeout=SCRAPER_TIMEOUT_S)
-        return _extract_json_from_output(stdout)
+        data = _extract_json_from_output(stdout)
+        if isinstance(data, dict):
+            data.setdefault("requested_url", url)
+        return data
 
     except subprocess.TimeoutExpired:
         logger.warning("Timeout en scraper para %s", url)
@@ -511,14 +518,27 @@ class _AuditRun:
             logger.warning("  Aviso: %s", text)
 
 
-def _threat_key(threat_type, url_found, resource_url) -> tuple:
+def _threat_key(threat_type, url_found, resource_url, site_host: str = "", navigated: bool = False) -> tuple:
     """Clave de deduplicacion: tipo + PAGINA + RECURSO.
     Incluir el recurso evita que un script malicioso NUEVO en una pagina que ya
-    tenia otro script externo registrado se considere 'ya conocido' (y no alerte)."""
+    tenia otro script externo registrado se considere 'ya conocido' (y no alerte).
+    Si una pagina del sitio llevo a un documento de otro dominio (navigated), ese
+    documento se compara sin la query: un destino con token rotativo no debe volver
+    a ser nuevo en cada auditoria. Las paginas servidas en otro dominio por una
+    redireccion HTTP (la marca en otro TLD) conservan la query (?page_id=12)."""
+    page = url_found or ""
+    res = resource_url or ""
+    if navigated and site_host and page:
+        host = get_host(page)
+        if host and not host_matches(host, site_host):
+            stripped = urlparse(page)._replace(query="").geturl()
+            if res == page:  # casino_pharma_adult: el recurso es la propia URL
+                res = stripped
+            page = stripped
     return (
         threat_type,
-        _normalize_url_for_dedup(url_found),
-        _normalize_url_for_dedup(resource_url or ""),
+        _normalize_url_for_dedup(page),
+        _normalize_url_for_dedup(res),
     )
 
 
@@ -530,15 +550,26 @@ class _Baseline:
     # compara tambien por prefijo para no re-alertar amenazas ya conocidas.
     _TRUNC = 100
 
-    def __init__(self, rows):
+    def __init__(self, rows, site_url: str = ""):
         self._known, self._ignored = set(), set()
         self._known_trunc, self._ignored_trunc = [], []
+        # Paginas del sitio que llevaron a cada documento de otro dominio (url_utils.nav_origins), en todas
+        # las filas y en las omitidas: {clave: {"cited": citadas, "total": maximo de citadas + « y N más»,
+        # "open": alguna fila no citaba todas}}.
+        self._origins, self._ignored_origins = {}, {}
+        site_host = get_host(site_url)
         for b in rows:
             res = b["resource_url"] or extract_resource_url(
                 b["threat_type"], b["description"], b["code_snippet"], b["url_found"]
             ) or ""
-            key = _threat_key(b["threat_type"], b["url_found"], res)
+            origins = nav_origins(b["description"], site_url, b["url_found"])
+            key = _threat_key(b["threat_type"], b["url_found"], res, site_host, navigated=bool(origins))
             self._known.add(key)
+            if origins:
+                more = nav_more(b["description"])
+                self._add(self._origins, key, origins, more)
+                if b["ignored"]:
+                    self._add(self._ignored_origins, key, origins, more)
             if len(res) >= self._TRUNC:
                 self._known_trunc.append(key)
             if b["ignored"]:
@@ -556,8 +587,35 @@ class _Baseline:
     def is_known(self, key):
         return self._hit(self._known, self._known_trunc, key)
 
-    def is_ignored(self, key):
-        return self._hit(self._ignored, self._ignored_trunc, key)
+    @staticmethod
+    def _add(stats, key, origins, more):
+        s = stats.setdefault(key, {"cited": set(), "total": 0, "open": False})
+        s["cited"].update(_normalize_url_for_dedup(o) for o in origins)
+        s["total"] = max(s["total"], len(origins) + more)
+        s["open"] = s["open"] or more > 0
+
+    @staticmethod
+    def _covered(stats, origins, more) -> bool:
+        """Las paginas de origen actuales (citadas + more sin citar) ya estaban en la linea base.
+        Con mas de NAV_LIMIT, la descripcion cita solo algunas (en orden de URL): si la linea base tampoco
+        las citaba todas, solo cuenta como nueva una cantidad mayor que la vista hasta ahora; un cambio de
+        cuales se citan (una pagina que falla o se limpia) no."""
+        stats = stats or {"cited": set(), "total": 0, "open": False}
+        cited = {_normalize_url_for_dedup(o) for o in origins}
+        if len(cited) + more > max(stats["total"], len(stats["cited"])):
+            return False
+        return stats["open"] or cited <= stats["cited"]
+
+    def is_ignored(self, key, origins=(), more: int = 0):
+        """Ya omitida. Con origenes, solo si todas esas paginas estaban en filas omitidas: la omision de
+        /a/ no se hereda cuando /b/ empieza a llevar al mismo documento."""
+        if not self._hit(self._ignored, self._ignored_trunc, key):
+            return False
+        return not origins or self._covered(self._ignored_origins.get(key), origins, more)
+
+    def new_origins(self, key, origins, more: int = 0) -> bool:
+        """Alguna pagina del sitio lleva ahora a este documento y no llevaba en la linea base."""
+        return bool(origins) and not self._covered(self._origins.get(key), origins, more)
 
 
 def _fail_result(result: dict, audit_id, status: str, error: str) -> dict:
@@ -823,6 +881,15 @@ def audit_site(
                         url_found=a.get("url_found", site["url"]),
                     )
                 )
+            # Anomalias en el documento de otro dominio al que llevo una pagina del sitio: como en analyzer,
+            # la descripcion nombra esa pagina (url_utils.nav_origins la recupera).
+            nav_map = navigation_by_doc(html_results, site["url"])
+            for t in ai_threats:
+                t.description = nav_neutral(t.description)
+                origins = nav_map.get(doc_key(t.url_found or ""))
+                if origins:
+                    t.extra_context["navigated_from"] = list(origins)
+                    t.description = (t.description or "") + nav_suffix(origins)
             logger.info("  Claude API: %d anomalias adicionales", len(ai_threats))
         elif getattr(claude_result, "failed", bool(claude_result.error)):
             ai_error = getattr(claude_result, "error_human", None) or claude_result.error
@@ -848,14 +915,21 @@ def audit_site(
         # --- Paso 6: deduplicacion — marcar solo amenazas NUEVAS ---
         run.checkpoint("Guardando resultados", 94)
         cycle_start = cycle_started_at.isoformat() if cycle_started_at else None
-        baseline = _Baseline(get_baseline_threats(site_id, cycle_started_at=cycle_start))
+        baseline = _Baseline(get_baseline_threats(site_id, cycle_started_at=cycle_start), site_url=site["url"])
 
         # --- Paso 7: guardar amenazas en BD ---
         new_threats_count = 0
         for threat in classified:
-            key = _threat_key(threat.threat_type, threat.url_found, threat.resource_url)
-            is_new = not baseline.is_known(key)
-            was_ignored = baseline.is_ignored(key)
+            # Origenes leidos de la descripcion, como en la linea base: misma forma (url_utils._nav_quote)
+            # y mismo tope de citas en las dos auditorias.
+            origins = nav_origins(threat.description, site["url"], threat.url_found)
+            more = nav_more(threat.description) if origins else 0
+            key = _threat_key(threat.threat_type, threat.url_found, threat.resource_url, base_host,
+                              navigated=bool(origins))
+            # Una pagina del sitio que empieza a llevar a un destino ya conocido es una infeccion nueva:
+            # alerta y no hereda la omision.
+            is_new = not baseline.is_known(key) or baseline.new_origins(key, origins, more)
+            was_ignored = baseline.is_ignored(key, origins, more)
             add_threat(
                 audit_id=audit_id,
                 site_id=site_id,

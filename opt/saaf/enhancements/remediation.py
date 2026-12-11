@@ -261,6 +261,12 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
     counters = {"auto_applied": 0, "dry_run": 0, "failed": 0, "pending": 0, "skipped": 0}
     w = cfg["wp"]
     threshold = cfgmod.effective_threshold(cfg, glob)
+    site_url = site["url"] if site else ""
+
+    def foreign(item):
+        """La página es de otro dominio que la campaña y su WordPress (p. ej. servida por un 301 a otro sitio):
+        authorize() rechazaría la solicitud, así que no se crea."""
+        return bool(_navigation_block(site_url, w.get("base_url"), item.get("page_url"), None))
 
     # Pendientes cuyo hallazgo ya desaparecio por su cuenta -> ya no aplican
     with get_conn() as conn:
@@ -269,6 +275,19 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
                 """UPDATE enh_remediations SET status=?, updated_at=?, message=COALESCE(message,'') || ' (el hallazgo ya no aparece)'
                    WHERE site_id=? AND fingerprint=? AND status=?""",
                 (EXPIRED, store.now_iso(), site_id, fp, PENDING))
+        # Hallazgos de un documento de otro dominio al que navega la pagina: las solicitudes anteriores
+        # (cuando la pagina auditada era ese documento) tampoco aplican. Con o sin WordPress configurado.
+        for item in items:
+            if item.get("landing_url") and item.get("fingerprint"):
+                conn.execute(
+                    """UPDATE enh_remediations SET status=?, updated_at=?, message=COALESCE(message,'') || ' (la página navega a otro dominio)'
+                       WHERE site_id=? AND fingerprint=? AND status=?""",
+                    (EXPIRED, store.now_iso(), site_id, item["fingerprint"], PENDING))
+            elif item.get("fingerprint") and foreign(item):
+                conn.execute(
+                    """UPDATE enh_remediations SET status=?, updated_at=?, message=COALESCE(message,'') || ' (la página es de otro dominio)'
+                       WHERE site_id=? AND fingerprint=? AND status=?""",
+                    (EXPIRED, store.now_iso(), site_id, item["fingerprint"], PENDING))
 
     client = get_client(site_id, cfg)
     if not client:
@@ -279,6 +298,18 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
     # Mayor confianza primero: si se agota el tope, se corrige lo mas seguro
     for item in sorted(items, key=lambda i: -int(i.get("confidence") or 0)):
         if item.get("legit"):
+            continue
+        if item.get("landing_url"):
+            # Se halló en el documento de otro dominio al que navega la página del sitio: el código que
+            # redirige está en la página, no en ese documento. Ninguna acción automática ni pendiente.
+            item["rem_action"], item["rem_mode"] = None, "none"
+            item["rem_reason"] = "la página navega a otro dominio: revisar a mano el código que redirige"
+            counters["skipped"] += 1
+            continue
+        if foreign(item):
+            item["rem_action"], item["rem_mode"] = None, "none"
+            item["rem_reason"] = "la página es de otro dominio que la campaña y su WordPress: no es contenido del sitio"
+            counters["skipped"] += 1
             continue
         d = decide(item, cfg, glob, threshold, auto_used)
         item["rem_action"], item["rem_mode"], item["rem_reason"] = d["action"], d["mode"], d["reason"]
@@ -362,7 +393,8 @@ def get_remediation(rem_id: int):
 
 def list_remediations(site_id: int = None, statuses=None, limit: int = 200) -> list:
     store.ensure_schema()
-    q = ("SELECT r.*, s.name AS site_name FROM enh_remediations r JOIN sites s ON s.id=r.site_id WHERE 1=1")
+    q = ("SELECT r.*, s.name AS site_name, s.url AS site_url FROM enh_remediations r "
+         "JOIN sites s ON s.id=r.site_id WHERE 1=1")
     params = []
     if site_id:
         q += " AND r.site_id=?"; params.append(site_id)
@@ -399,6 +431,28 @@ def audit_actions(site_id: int, audit_id: int, limit: int = 50) -> list:
             for r in rows]
 
 
+def _navigation_block(site_url: str, wp_base: str, target_url: str, extra) -> str:
+    """Motivo para no ejecutar una solicitud cuya página es un documento de otro dominio (registrada antes de
+    atribuir esos hallazgos a la página del sitio que navega a él) o cuyo último hallazgo vino de uno; '' si no.
+    Son propios el dominio de la campaña y el de su WordPress (p. ej. la marca en otro TLD a la que redirige)."""
+    import json as _json
+    from url_utils import get_host, host_matches
+
+    t_host = get_host(target_url or "")
+    own = [h for h in (get_host(site_url or ""), get_host(wp_base or "")) if h]
+    if t_host and own and not any(host_matches(t_host, h) for h in own):
+        return ("La página de esta solicitud es de otro dominio que el de la campaña y su WordPress: "
+                "no es contenido del sitio. Recházala.")
+    try:
+        landing = (_json.loads(extra) or {}).get("landing_url") if extra else None
+    except (TypeError, ValueError):
+        landing = None
+    if landing:
+        return ("La página navega a otro dominio: revisa a mano el código que redirige. "
+                "Esta solicitud ya no aplica; recházala.")
+    return ""
+
+
 def authorize(rem_id: int, user: str = "dashboard") -> dict:
     """Ejecuta una correccion pendiente (accion real, no simulacion)."""
     r = get_remediation(rem_id)
@@ -408,8 +462,15 @@ def authorize(rem_id: int, user: str = "dashboard") -> dict:
         return {"ok": False, "message": f"La solicitud ya está en estado {STATUS_LABEL.get(r['status'], r['status'])}."}
     with get_conn() as conn:
         site = conn.execute("SELECT * FROM sites WHERE id=?", (r["site_id"],)).fetchone()
+        last = conn.execute(
+            "SELECT extra FROM enh_findings WHERE site_id=? AND fingerprint=? ORDER BY audit_id DESC, id DESC LIMIT 1",
+            (r["site_id"], r["fingerprint"])).fetchone()
     if not site:
         return {"ok": False, "message": "La campaña ya no existe."}
+    wp_base = (cfgmod.get_site_config(r["site_id"])["wp"].get("base_url") or "")
+    blocked = _navigation_block(site["url"], wp_base, r["target_url"], last["extra"] if last else None)
+    if blocked:
+        return {"ok": False, "message": blocked}
     client = get_client(r["site_id"])
     if not client:
         return {"ok": False, "message": "WordPress no está configurado para esta campaña (revisa que esté habilitado "

@@ -16,7 +16,7 @@ import traceback
 from bs4 import BeautifulSoup
 
 from database import get_conn, get_site, get_spam_domains
-from url_utils import get_host
+from url_utils import get_host, nav_strip, navigation_origin
 
 from . import ai_context, alerts_sync, config as cfgmod, distribution, history, items as itm, language, links as lk
 from . import remediation, reporting, review_facts, review_report, store
@@ -36,6 +36,67 @@ def report_exists(audit_id: int) -> bool:
 
 
 # ------------------------------------------------------------------
+def _loaded(r: dict) -> bool:
+    return bool(r.get("html")) and not r.get("error")
+
+
+def _navigation_origins(html_results: list, site_url: str) -> dict:
+    """{norm_page(documento final): [páginas del sitio]} de los documentos de OTRO dominio a los que llevó una
+    página del sitio sin que la prevalidación viera ese salto (url_utils.navigation_origin). Un None en la lista
+    indica que otro resultado llegó al mismo documento sin esa navegación (p. ej. por un 301 del servidor)."""
+    out = {}
+    for r in html_results or []:
+        origin = navigation_origin(r, site_url) if _loaded(r) else ""
+        if origin:
+            dests = out.setdefault(itm.norm_page(r["url"]), [])
+            if origin not in dests:
+                dests.append(origin)
+    for r in html_results or []:
+        dests = out.get(itm.norm_page(r.get("url")))
+        if dests is not None and None not in dests and _loaded(r) and not navigation_origin(r, site_url):
+            dests.append(None)
+    return out
+
+
+def _attribute_to_origin(items: list, origins: dict) -> list:
+    """Un elemento hallado en un documento de otro dominio se atribuye a cada página del sitio que navegó a
+    él: es la página que hay que revisar. El documento queda en landing_url. La copia pierde el sufijo con los
+    orígenes de la descripción: la clasificación no debe tomar los términos de las rutas de otras páginas."""
+    if not origins:
+        return items
+    out = []
+    for it in items:
+        dests = origins.get(itm.norm_page(it.get("page_url")))
+        if not dests:
+            out.append(it)
+            continue
+        for origin in dests:
+            out.append(it if origin is None else {**it, "page_url": origin, "landing_url": it.get("page_url"),
+                                                  "description": nav_strip(it.get("description"))})
+    return out
+
+
+def _gone_urls(r: dict) -> list:
+    """URL que respondieron 404/410. http_status es el del documento que sirvió el servidor (http_url);
+    status_code, el de page.goto, que tras un script que redirige pronto es el del destino."""
+    status, served = r.get("status_code"), r.get("http_status")
+    if not r.get("http_url") or served is None:  # resultados anteriores
+        return [r.get("url")] if status in (404, 410) and r.get("url") else []
+    out = [r.get("http_url"), r.get("requested_url"), r.get("prevalidated_url")] if served in (404, 410) else []
+    if status in (404, 410) and served not in (404, 410):
+        out.append(r.get("url"))
+    return [u for u in out if u]
+
+
+def _as_origin_pages(html_results: list, site_url: str) -> list:
+    """Resultados con la página del sitio como url cuando esta navegó a un documento de otro dominio."""
+    out = []
+    for r in html_results:
+        origin = navigation_origin(r, site_url) if _loaded(r) else ""
+        out.append({**r, "url": origin} if origin else r)
+    return out
+
+
 def _language_items(site: dict, html_results: list, explicit: list, niche: str):
     pages = []
     for r in html_results:
@@ -156,7 +217,8 @@ def _save_findings(site_id: int, audit_id: int, items: list):
             store.jdump({k: it.get(k) for k in ("h_confidence", "h_category", "ai_category", "ai_confidence",
                                                  "indicators", "rem_action", "rem_mode", "rem_status",
                                                  "rem_message", "rem_reason", "history_note", "times_seen",
-                                                 "first_seen_at", "signals") if it.get(k) is not None}),
+                                                 "first_seen_at", "signals", "landing_url")
+                         if it.get(k) is not None}),
             now,
         ))
     with get_conn() as conn:
@@ -205,13 +267,15 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     _map_threat_ids(audit_id, items)
     lang_items, expected_langs = _language_items(db_site, html_results, site_cfg["ai"]["expected_languages"], niche)
     items += lang_items
+    origins = _navigation_origins(html_results, db_site["url"])
+    items = _attribute_to_origin(items, origins)
 
     # 2) Clasificacion heuristica
     for it in items:
         itm.classify_item(it, niche, spam_domains, it.pop("page_terms", None))
 
     # 3) Enlaces externos
-    domains = lk.extract_external_links(html_results, db_site["url"], old_domains)
+    domains = lk.extract_external_links(_as_origin_pages(html_results, db_site["url"]), db_site["url"], old_domains)
     link_rows = lk.heuristic_verdicts(domains, niche, spam_domains, db_site["url"])
 
     # 4) IA contextual (conjunto)
@@ -259,9 +323,17 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     items = uniq
 
     # 6) Historial
-    fetched_ok = {itm.norm_page(r.get("url")) for r in html_results if r.get("html") and not r.get("error")}
-    gone = {itm.norm_page(r.get("url")) for r in html_results if r.get("status_code") in (404, 410)}
-    complete = bool(fetched_ok) and len(fetched_ok) / max(len(html_results), 1) >= 0.5
+    fetched_ok = {itm.norm_page(r.get("url")) for r in html_results if _loaded(r)}
+    # La URL pedida, la prevalidada y la de la respuesta HTTP también se comprobaron, salvo que la página llevara
+    # a otro dominio: entonces su propio HTML no se analizó y sus hallazgos no se dan por resueltos. Siguen
+    # abiertos mientras la página lleve fuera; se resuelven cuando deja de hacerlo.
+    fetched_ok |= {itm.norm_page(u) for r in html_results if _loaded(r) and not navigation_origin(r, db_site["url"])
+                   for u in (r.get("requested_url"), r.get("prevalidated_url"), r.get("http_url")) if u}
+    gone = {itm.norm_page(u) for r in html_results for u in _gone_urls(r)}
+    # Proporción de resultados cargados, no de URL únicas: varias páginas que navegan al mismo
+    # documento no deben dejar la auditoría como incompleta.
+    loaded = sum(1 for r in html_results if _loaded(r))
+    complete = bool(fetched_ok) and loaded / max(len(html_results), 1) >= 0.5
     if review is not None:
         fetched_ok, gone, complete = _review_history_inputs(review)
     hist_result = ({"resolved": []} if diagnostic else

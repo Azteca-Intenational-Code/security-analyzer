@@ -118,7 +118,13 @@ def apply_to_alerts(site_id: int, audit_id: int, items: list, glob: dict) -> dic
     store.ensure_schema()
     from database import ignore_threat
 
+    # Una misma alerta original puede tener varias copias: una por cada página del sitio que navegó al
+    # documento donde se halló (pipeline._attribute_to_origin). Se omite solo si todas pueden omitirse.
+    retenidas = {it.get("threat_id") for it in items or []
+                 if it.get("threat_id") and not puede_omitirse(it, glob)}
     for it in items or []:
+        if it.get("threat_id") in retenidas:
+            continue
         d = puede_omitirse(it, glob)
         if not d:
             continue
@@ -157,6 +163,7 @@ def sweep_open_alerts(site_id: int = None, glob: dict = None, limit: int = 5000)
     import json as _json
 
     from database import get_open_threats, get_site, get_spam_domains
+    from url_utils import get_host, host_matches, nav_more, nav_origins, nav_strip
 
     from . import config as cfgmod
     from . import items as itm
@@ -170,28 +177,42 @@ def sweep_open_alerts(site_id: int = None, glob: dict = None, limit: int = 5000)
         spam_domains = set(get_spam_domains() or [])
     except Exception:
         spam_domains = set()
-    niches, items_by_site = {}, {}
+    niches, urls, items_by_site = {}, {}, {}
     for r in get_open_threats(site_id)[:limit]:
         sid = r["site_id"]
         if sid not in niches:
             try:
                 s = get_site(sid)
                 niches[sid] = (s["niche"] if s and "niche" in s.keys() else "general") or "general"
+                urls[sid] = s["url"] if s else ""
             except Exception:
-                niches[sid] = "general"
+                niches[sid], urls[sid] = "general", ""
+        desc = r["description"] or ""
         it = {"source": "threat", "threat_id": r["id"], "threat_type": r["threat_type"],
               "severity": r["severity"], "page_url": r["url_found"], "resource_url": r["resource_url"] or "",
-              "description": r["description"] or "", "snippet": r["code_snippet"] or "",
+              "description": desc, "snippet": r["code_snippet"] or "",
               "signals": _json.loads(r["signals"]) if r["signals"] else [],
               "hidden": r["threat_type"] in ("hidden_iframe", "hidden_spam_link")}
-        try:
-            itm.classify_item(it, niches[sid], spam_domains)
-        except Exception:
-            log.warning("No se pudo clasificar la alerta #%s", r["id"], exc_info=True)
-            continue
-        it["fingerprint"] = itm.fingerprint(it)
-        items_by_site.setdefault(sid, []).append(it)
         out["revisadas"] += 1
+        # Hallada en el documento de otro dominio al que navegó una página del sitio: como en el
+        # análisis de cada auditoría, se atribuye a esa página (o páginas) y el documento queda en landing_url.
+        # Cada copia se clasifica con su propia página y sin el sufijo con las demás.
+        page_host, site_host = get_host(it["page_url"]), get_host(urls[sid])
+        offsite = bool(page_host and site_host and not host_matches(page_host, site_host))
+        origins = nav_origins(desc, urls[sid], it["page_url"]) if offsite else []
+        if origins and nav_more(desc):
+            continue  # la descripción no cita todas las páginas: no se puede omitir con seguridad
+        copies = ([{**it, "page_url": o, "landing_url": it["page_url"], "description": nav_strip(desc)}
+                   for o in origins] if origins else [it])
+        for c in copies:
+            try:
+                itm.classify_item(c, niches[sid], spam_domains)
+            except Exception:
+                log.warning("No se pudo clasificar la alerta #%s", r["id"], exc_info=True)
+                break
+            c["fingerprint"] = itm.fingerprint(c)
+        else:
+            items_by_site.setdefault(sid, []).extend(copies)
     for sid, its in items_by_site.items():
         res = apply_to_alerts(sid, None, its, glob)
         for k in ("muted", "legit", "false_positive"):
@@ -210,7 +231,7 @@ def list_muted(site_id: int = None, status: str = MUTED, limit: int = 200) -> li
     params.append(limit)
     with get_conn() as conn:
         rows = conn.execute(
-            f"""SELECT m.*, s.name AS site_name,
+            f"""SELECT m.*, s.name AS site_name, s.url AS site_url,
                        t.severity AS threat_severity, t.description AS threat_description, t.ignored AS threat_ignored
                   FROM enh_muted_alerts m
                   JOIN sites s ON s.id = m.site_id
@@ -257,6 +278,12 @@ def restore_all(site_id: int = None, user: str = "dashboard") -> int:
 
 def describe(row: dict) -> str:
     """Una línea legible para la pantalla."""
-    where = page_path(row.get("page_url")) or "(sitio)"
+    from url_utils import get_host, host_matches
+
+    page = row.get("page_url")
+    where = page_path(page) or "(sitio)"
+    if page and row.get("site_url") and get_host(page) and not host_matches(get_host(page), get_host(row["site_url"])):
+        from .reporting import defang  # registros anteriores: el documento de otro dominio, desarmado
+        where = defang(page)
     res = res_key(row["resource_url"]) if row.get("resource_url") else ""
     return f"{where}{f' → {res}' if res else ''}"

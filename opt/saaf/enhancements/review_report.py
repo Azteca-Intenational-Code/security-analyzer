@@ -926,6 +926,8 @@ def _selection(review, zone, ref_year, planned=None):
         some = isinstance(shown, int) and selected < shown
         if none_changed and selected == 1:
             text += f"; es el primero de los {shown} que muestra {path}" if some else f"; es el único que muestra {path}"
+        elif selected == 1:
+            text += f" más el primero de los {shown} que muestra {path}" if some else f" más el que muestra {path}"
         else:
             lead = "; son" if none_changed else " más"
             text += (f"{lead} los {selected} primeros de los {shown} que muestra {path}" if some
@@ -951,7 +953,10 @@ def _group_line(kind, group, review, zone, ref_year):
     deferred = outcomes.get("deferred", max(0, planned - group.get("attempted", planned)))
     limit_note = f" {deferred} sin intentar por el límite de URL." if deferred else ""
     if kind == "posts" and (review.get("scope") or {}).get("recent_posts_only"):
-        reach = "todos accesibles" if loaded == planned else f"{loaded} accesibles"
+        if loaded == planned:
+            reach = "accesible" if planned == 1 else "todos accesibles"
+        else:
+            reach = _plural(loaded, "accesible", "accesibles")
         selection, blog_unread = _selection(review, zone, ref_year, planned)
         return f"Posts: {planned} en total, {reach}. {selection}{limit_note}", blog_unread
     sources = {url: n for url, n in (group.get("sources") or {}).items() if n}
@@ -2092,7 +2097,8 @@ def _target_blocks(review, host, safe_resource, limit):
         else:
             codes = _join(sorted({str(row.get("final_http") or row.get("http")) for row in missing}), "o")
             pages = data.get("missing_pages")
-            where = f"; los enlazan {_plural(pages, 'página', 'páginas')}" if pages else ""
+            verb = "los enlaza" if pages == 1 else "los enlazan"
+            where = f"; {verb} {_plural(pages, 'página', 'páginas')}" if pages else ""
             lines = [f"Enlaces rotos: {len(missing)} destinos internos no existen (HTTP {codes}){where}:"]
             lines.extend(Sub(f"{path(row['url'])}: " + (f"redirige a {path(row['redirected_to'])}, que no existe; "
                                                          if row.get("redirected_to") else "")
@@ -2381,12 +2387,23 @@ def _source_lines(review, host, zone, safe_resource):
             window = f" · {'al menos ' if source.get('status') == 'partial' else ''}{seen} en la ventana"
         lines.append(f"WP REST API ({kind} por fecha de modificación) · {_status_word(source.get('status'))}"
                      f"{code}{window}")
+    # Una fuente que no se llegó a consultar no se presenta como consultada: se dice el motivo guardado.
     search = review.get("search") or {}
-    if search.get("status") not in (None, "not_configured"):
-        lines.append("Google vía SerpApi" + ("" if search.get("status") == "ok" else " · sin resultados verificables"))
+    if search.get("status") == "ok":
+        lines.append("Google vía SerpApi")
+    elif search.get("status") not in (None, "not_configured"):
+        code = f" (HTTP {search['http']})" if search.get("http") else ""
+        lines.append("Google vía SerpApi · " + (f"no consultado ({search['reason']})" if search.get("reason")
+                                                else f"sin resultados verificables{code}"))
     inspection = review.get("inspection") or {}
     if inspection.get("status") not in (None, "not_configured"):
-        lines.append(f"Search Console ({inspection.get('property') or 'propiedad sin indicar'})")
+        prop = f"Search Console ({inspection.get('property') or 'propiedad sin indicar'})"
+        if inspection.get("status") == "ok":
+            lines.append(prop)
+        elif inspection.get("reason") and not inspection.get("results"):
+            lines.append(f"{prop} · no consultado ({inspection['reason']})")
+        else:
+            lines.append(f"{prop} · {_status_word(inspection.get('status'))}")
     lines.append(f"Zona horaria del informe: {zone}.")
     return lines
 

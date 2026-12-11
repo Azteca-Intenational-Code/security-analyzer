@@ -81,6 +81,13 @@ def _plain(markdown):
     return re.sub(r"\\(.)", r"\1", markdown)
 
 
+def _alert(item):
+    """Texto visible de una alerta. Streamlit 1.66 (el dashboard del servidor) pasa el emoji inicial al icono;
+    1.28 lo deja en el texto. En pantalla se ve igual."""
+    icon = getattr(item.proto, "icon", "")
+    return _plain(f"{icon} {item.value}" if icon else item.value)
+
+
 def response(url, content, code=200, **headers):
     result = requests.Response()
     result.url = url
@@ -365,7 +372,7 @@ def test_example_coverage_diff_and_channels(monkeypatch, test_db):
         f"_tab_reports([dict(get_site({sid}))])", default_timeout=20,
     ).run()
     assert not view.exception
-    assert [_plain(item.value) for item in view.success] == [VERDICT]
+    assert [_alert(item) for item in view.success] == [VERDICT]
     headings = [_plain(item.value) for item in view.markdown if item.value.startswith("#")]
     assert headings[:7] == ["### ✅ Sitio limpio", "#### Qué revisé",
                             "#### Cambios respecto a la revisión anterior (4 de diciembre)",
@@ -827,7 +834,7 @@ def test_old_version_1_snapshot_and_report_render_without_errors(monkeypatch, te
         f"_tab_reports([dict(get_site({sid}))])", default_timeout=20,
     ).run()
     assert not view.exception
-    assert [_plain(item.value) for item in view.success] == [VERDICT]
+    assert [_alert(item) for item in view.success] == [VERDICT]
     assert any(item.value == "#### Detalle técnico" for item in view.markdown)
     assert any(item.proto.label == "Descargar evidencia (JSON)" for item in view.get("download_button"))
 
@@ -2564,3 +2571,27 @@ def test_a_failed_target_check_is_reported_and_the_review_goes_on(monkeypatch, t
     details = reporting.render_text(report).split("DETALLES MENORES (NO SON MALWARE)")[1]
     assert ("- No pude comprobar los destinos internos enlazados que no están en los sitemaps (falló la "
             "comprobación); no es concluyente.") in details
+
+
+def test_singular_counts_and_unconsulted_sources_read_correctly():
+    stamps = {"/": "2026-09-01T10:00:00Z", "/fence-service/": "2026-09-15T17:32:36Z",
+              "/post-01/": "2026-11-20T10:00:00Z"}
+    snapshot = _quiet_snapshot(stamps, posts=1)
+    snapshot["internal_targets"] = {"status": "ok", "limit": 20, "candidates": 2, "checked": 2, "skipped": 0,
+                                    "stopped": None,
+                                    "results": [_target("/roto-a/", "missing", 404), _target("/roto-b/", "missing", 404)]}
+    snapshot["search"] = {"status": "unavailable", "reason": "Falta SAAF_SERPAPI_KEY", "results": []}
+    snapshot["inspection"] = {"status": "unavailable", "property": "sc-domain:campaign.example.test",
+                              "reason": "Credenciales de Google no disponibles", "results": []}
+    review = review_report.compact(snapshot)
+    sections = dict(review_report.sections(_review_report(review=review)["facts"], reporting.defang))
+    checked = [str(line) for line in sections["Qué revisé"]]
+    assert ("Posts: 1 en total, accesible. Son los modificados desde el 5 de noviembre más el que muestra /blog/."
+            in checked), checked
+    minor = " ".join(str(line) for title, lines in sections.items() if title.startswith("Detalles menores")
+                     for line in lines)
+    assert "Enlaces rotos: 2 destinos internos no existen (HTTP 404); los enlaza 1 página:" in minor, minor
+    sources = [str(line) for line in sections["Fuentes"]]
+    assert "Google vía SerpApi · no consultado (Falta SAAF_SERPAPI_KEY)" in sources, sources
+    assert ("Search Console (sc-domain:campaign.example.test) · no consultado (Credenciales de Google no disponibles)"
+            in sources), sources

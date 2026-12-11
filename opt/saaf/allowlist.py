@@ -18,7 +18,7 @@
 
 import re
 
-from url_utils import split_url, url_matches, is_public_suffix
+from url_utils import idn_ascii, split_url, url_matches, is_public_suffix
 
 SCOPE_GLOBAL = "global"
 SCOPE_SITE = "site"
@@ -85,12 +85,14 @@ def validate_rule(scope, pattern, match_type=MATCH_URL, site_id=None):
         if re.search(r"\s", p):
             raise ValueError("Una URL o dominio no puede contener espacios.")
         host, _path, _q = split_url(p)
-        if not host or "." not in host:
+        # url_matches compara también la forma ASCII (UTS 46): «ｃｏ.uk» equivale a «co.uk»
+        ascii_host = idn_ascii(host) if host else host
+        if not host or "." not in host or "." not in ascii_host:
             raise ValueError(
                 "Indica un dominio completo (por ejemplo 'google.com' o "
                 "'google.com/recaptcha/'), no solo una palabra."
             )
-        if is_public_suffix(host):
+        if is_public_suffix(host) or is_public_suffix(ascii_host):
             raise ValueError(
                 "Ese patrón es un sufijo público (permitiría dominios ajenos). "
                 "Indica un dominio concreto."

@@ -23,7 +23,7 @@ La ruta de Chrome es un ejemplo ajustable. Con Chromium gestionado por Puppeteer
 
 La inspección de URLs con Search Console requiere acceso a la propiedad y credenciales de aplicación de Google con permiso de lectura de Webmasters. Una cuenta de servicio puede usar `GOOGLE_APPLICATION_CREDENTIALS` con una ruta de credenciales fuera de Git. La búsqueda por términos usa la primera página orgánica de SerpApi si hay términos en la campaña y `SAAF_SERPAPI_KEY` en el entorno. Ambas fuentes son opcionales y muestran el resultado disponible o el motivo de la limitación. WordPress se consulta por REST público para obtener fechas. Las credenciales de remediación pertenecen a su integración independiente.
 
-El grafo de `enhancements/review_graph.py` lleva el inventario, metadatos, alcance, capturas, comprobación de destinos internos (nodo `targets`, entre capturas y análisis), señales, comparación, Google opcional, revisión editorial y persistencia. El HTML vive en memoria. La tabla `enh_review_snapshots` conserva la evidencia por `audit_id`, y `enhancements/review_report.py` provee los hechos para el reporte versión 2. El reporte tradicional está disponible para las campañas con el informe detallado desactivado. El flujo guarda la evidencia al completar el grafo. Los campos nuevos en la salida de Chromium se solicitan mediante `--review-evidence`. Sin esa opción, la salida del scraper mantiene el contrato tradicional. Con ella añade `review`, que incluye zonas, enlaces con región, visibilidad y sección, última llamada a la acción, extractos, huellas por zona y `css_gaps`.
+El grafo de `enhancements/review_graph.py` lleva el inventario, metadatos, alcance, capturas, comprobación de destinos internos (nodo `targets`, entre capturas y análisis), señales, comparación, Google opcional, revisión editorial y persistencia. El HTML vive en memoria. La tabla `enh_review_snapshots` conserva la evidencia por `audit_id`, y `enhancements/review_report.py` provee los hechos para el reporte versión 2. El reporte tradicional está disponible para las campañas con el informe detallado desactivado. El flujo guarda la evidencia al completar el grafo. Los campos nuevos en la salida de Chromium se solicitan mediante `--review-evidence`. Sin esa opción, la salida del scraper mantiene el contrato tradicional, más las claves aditivas `http_url`, `http_status` y `prevalidated_url` (ver **URL final del scraper**). Con ella añade `review`, que incluye zonas, enlaces con región, visibilidad y sección, última llamada a la acción, extractos, huellas por zona y `css_gaps`.
 
 Si el grafo falla con una excepción ajena a la cancelación, la auditoría sigue por el camino tradicional con `COMPLETED_WITH_WARNINGS` y sin snapshot. Un fallo al leer la configuración del informe solo queda en el log. Una auditoría `FAILED` con evidencia genera un reporte marcado `diagnostic`, que no se usa como revisión anterior ni como último reporte programado.
 
@@ -41,14 +41,15 @@ Si el grafo falla con una excepción ajena a la cancelación, la auditoría sigu
   Una ruta vigilada que no carga no impide ✅. Si la ruta carga, o redirige dentro de sí misma, cuenta como señal. Un enlace interno que redirige fuera del sitio hacia un dominio de spam conocido o con términos del tema cuenta como `offsite_redirect`. Uno que redirige a una ruta vigilada cuenta como `watched_link`; los dos usan la región `link_redirect`. Un destino fuera del sitio sin indicios solo deja una nota neutra en **Qué revisé**.
 
   Un script de un dominio no declarado en la campaña y sin indicios deja 🟠. El veredicto lo explica y propone declararlo en **Campañas → IA → Servicios de terceros**. Esa propuesta, y la frase «sin indicios de spam», solo aparecen si `reporting.no_evidence(group)` lo confirma y ningún host del grupo está en las señales de la revisión. Con enlaces ocultos o un dominio de la lista de spam, el informe cita el motivo.
-- **Cambios**: sitemaps y autores respecto a la revisión anterior. También lotes de modificaciones agrupados por proximidad: masivos en el mismo segundo, manuales o sueltos. Cada lote indica la hora local y la UTC, si fue de madrugada y cuántas URL del lote se revisaron. Las fechas sin hora no producen afirmaciones horarias.
-- **Detalles menores**: no cambian el veredicto. Empiezan por los enlaces rotos (destinos internos con 404 o 410) y las redirecciones internas. Siguen los códigos editoriales, en el orden de `EDITORIAL_RANK`:
+- **Cambios**: sitemaps y autores respecto a la revisión anterior. También lotes de modificaciones agrupados por proximidad: masivos en el mismo segundo, manuales o sueltos. Un lote masivo indica la hora local y la UTC, si fue de madrugada y qué se sabe de sus URL: cuántas se revisaron o cuántas tienen señales de spam. Los manuales y sueltos dan la hora local; la madrugada y las señales de spam solo aparecen si las hay. Las fechas sin hora no producen afirmaciones horarias.
+- **Detalles menores**: no cambian el veredicto. Los enlaces rotos (destinos internos con 404 o 410) y las redirecciones internas (`TARGET_RANK`) se ordenan con los códigos editoriales (`EDITORIAL_RANK`) en una sola escala; a igual tipo, por número de enlaces:
   - `placeholder_text`: texto de relleno, como lorem ipsum.
-  - `unclosed_link`: un `<a>` sin cerrar, incluido el mismo bloque repetido en varias páginas.
+  - Enlaces rotos y `unclosed_link`: un `<a>` sin cerrar, incluido el mismo bloque repetido en varias páginas.
   - `title_mismatch`: el título SEO nombra otra página.
   - `placeholder_link`: destino de ejemplo (`example.*`).
   - `image_links_without_alt`: imágenes enlazadas sin texto alternativo, agrupadas por galería.
   - `empty_link`: enlace sin texto. En el cuerpo solo lo nombra otro enlace con texto del cuerpo.
+  - Redirecciones internas.
   - `anchor_mismatch`: el ancla no coincide con su destino.
   - `topic_mismatch`: el texto no corresponde al título.
 
@@ -74,30 +75,33 @@ Si el grafo falla con una excepción ajena a la cancelación, la auditoría sigu
 
   «Sin cambios en los últimos N días» exige todas las URL fechadas y un inventario sin truncar, o bien posts y páginas leídos en WordPress. Si una lectura de WordPress falla, el informe nombra el tipo afectado y su HTTP. Sobre los demás tipos sí afirma la ausencia de ediciones.
 - **Acciones**: se leen de `enh_remediations` con `remediation.audit_actions()`. Las aplicadas, simuladas, pendientes y fallidas se presentan por separado. Las acciones sin efecto (`noop`), como una entrada que ya estaba en la papelera, no cuentan como correcciones. Una acción fallida que pudo escribir no se presenta como «No modifiqué nada». Las señales de la revisión no crean remediaciones: la sección refleja lo que registró el motor existente.
+- **Fuentes**: SerpApi y Search Console sin consultar aparecen con «no consultado» y el motivo guardado (por ejemplo, la clave o las credenciales que faltan), no como fuentes consultadas.
 - El texto del sitio es dato no confiable. Sus URL salen desarmadas (`hxxps://`) en el texto, el HTML, el dashboard y Teams, salvo `example.*`.
 
 Pruebas reproducibles con un venv que incluya pytest.
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pytest opt/saaf/tests/test_review_langgraph.py -q
-node --test opt/saaf/scripts/node/review_evidence.test.js
+.\.venv\Scripts\python.exe -m pytest opt/saaf/tests/test_review_langgraph.py opt/saaf/tests/test_navegacion_final.py -q
+node --test opt/saaf/scripts/node/review_evidence.test.js opt/saaf/scripts/node/http_document.test.js opt/saaf/scripts/node/prevalidate.test.js
 ~~~
 
-La prueba de Python usa SQLite temporal, dos auditorías simuladas y el recorrido normal del orquestador. La prueba de Node usa Chromium sobre HTML local. El informe identifica fuentes indisponibles. El motor de remediación conserva su configuración y la sección de acciones refleja lo que registró.
+La prueba de Python usa SQLite temporal, dos auditorías simuladas y el recorrido normal del orquestador. `test_navegacion_final.py` cubre la URL final con resultados simulados del scraper. Las pruebas de Node usan Chromium sobre HTML local; la de `http_document.js`, un servidor HTTP local con redirecciones 301/302, JS, meta refresh y páginas 404. La de `prevalidate.js` usa un servidor local y un validador inyectado: cadenas 301 a 308, bucles, puertas de cookie, destinos internos, timeouts y el tarro de cookies, sin Chromium. El informe identifica fuentes indisponibles. El motor de remediación conserva su configuración y la sección de acciones refleja lo que registró.
 
 Para repetir las pruebas HTTP con la simulación local, iniciar `postman simulation run postman/simulations/saaf-review/saaf-review.sim.yaml --port 43182 --no-history` en otra terminal. Fijar `$env:SAAF_POSTMAN_PORT = '43182'` y ejecutar la misma suite Python. El contexto de la simulación documenta las respuestas observadas.
 
-Resultado al 2026-12-10, con los cambios del servidor integrados (Windows, Python 3.11.13, Node 18.20.4):
+Resultado al 2026-12-11, con los cambios del servidor y la URL final integrados (Windows, Python 3.11.13, Node 18.20.4):
 
-- `test_review_langgraph.py`: 75 OK y 1 omitida sin la simulación; 76 OK con la simulación de Postman.
+- `test_review_langgraph.py`: 76 OK y 1 omitida sin la simulación; 77 OK con la simulación de Postman.
 - `test_trusted_players.py` y `test_cdn_scripts.py`: 8 OK.
-- Node: 5/5.
-- Líneas base sin cambios: fase 1 da 33 OK / 3 FAIL y la selección de fase 5, 83 OK / 1 FAIL. `t_orch_*` da 43 OK / 0 FAIL con `SAAF_ENHANCEMENTS=0` y `=1`, y la UI, 2 OK / 6 FAIL.
+- `test_navegacion_final.py`: 47 OK. En una copia del código, deshacer por separado cincuenta y tres correcciones de esta rama hace fallar la prueba correspondiente: cuarenta y ocho en esta suite y cinco del informe (fuentes no consultadas y concordancia en singular) en `test_review_langgraph.py`. Ejecutada sola, la suite no crea `opt/saaf/logs`. Junto con `test_review_langgraph.py`, que importa `enhancements` antes de fijar `SAAF_LOG_DIR`, sus auditorías escriben en `opt/saaf/logs/enhancements.log`, como ya hacía esa suite.
+- Las cuatro suites juntas: 131 OK y 1 omitida, también con los venvs que reproducen el servidor (Python 3.12, Streamlit 1.28.1 y 1.66.1).
+- Node: 8/8 (`review_evidence.test.js` y `http_document.test.js`, con Chrome instalado en `PUPPETEER_EXECUTABLE_PATH`, y `prevalidate.test.js`). Deshacer por separado nueve partes de `prevalidate.js` (cookies, bucle con cookies, vuelta al 307, `startUrl`, cookies solo desde el 307, reinicio de los bucles en el 307, Domain, Secure y rechazo anti-SSRF) hace fallar su prueba. Con la máquina saturada, la navegación de `http_document.test.js` llegó a superar su plazo de 20 s (7/8); ahora tiene 60 s, y el caso de destino lento de `prevalidate.test.js`, 1,5 s en lugar de 300 ms.
+- Líneas base sin cambios: fase 1 da 33 OK / 3 FAIL y la selección de fase 5, 83 OK / 1 FAIL. `t_orch_*` da 43 OK / 0 FAIL con `SAAF_ENHANCEMENTS=0` y `=1`, y la UI, 2 OK / 6 FAIL (con Streamlit 1.66.1, 2 OK / 14 FAIL, igual que en `8478efd`).
 - Comprobación manual de `orchestrator._run_scraper` con un scraper simulado en Windows:
-  - el UTF-8 llega intacto;
+  - el UTF-8 llega intacto y el resultado lleva `requested_url`;
   - `--review-evidence` solo se pasa en modo detallado;
   - el perfil se crea y se borra;
-  - un timeout de 3 s corta a los 3,2 s sin dejar procesos;
+  - un timeout de 3 s corta entre 3,2 y 4,1 s (según la carga) sin dejar procesos;
   - `cleanup_stale_chrome()` borra los perfiles de más de 15 min.
 
 **Prueba con un sitio real** (chicagotopmaids.com, WordPress con Elementor, 2026-12-09). Fue de solo lectura, con GET públicos y sin login. Usó una BD temporal en `opt/saaf/logs/prueba-real/`, ignorada por Git, sin IA y sin envíos.
@@ -128,7 +132,7 @@ Límites conocidos del informe:
   - el tema frente al título;
   - la caché del léxico de lugares en sitios muy grandes.
 - La comprobación de destinos internos aplica su plazo de 45 s entre saltos. Dentro de cada petición solo rige `REQUEST_TIMEOUT` por lectura.
-- Los cambios de `scraper.js` para `css_gaps` y para el campo `url` no tienen prueba automática. Requieren el scraper real.
+- `scraper.js` completo no tiene prueba automática: su guardián anti-SSRF rechaza `localhost`. `http_document.test.js` prueba la captura de `http_url` y `http_status` con Puppeteer directamente, y `prevalidate.test.js`, la prevalidación de redirecciones. `css_gaps`, la asignación de `url`, `http_url`, `http_status` y `prevalidated_url` y el arranque de Chromium en `startUrl` siguen sin prueba.
 - Al reenviar un reporte guardado en `enh_reports` no se recalcula el estado de sus acciones. El informe versión 2 no tiene PDF.
 
 ### Cambios incorporados del servidor de producción
@@ -149,7 +153,7 @@ Ajustes al integrar:
 - `CHROME_TMP_ROOT` relativo al checkout (`opt/saaf/data/chrome_tmp`). Con el Chromium de snap, el checkout debe estar en una ruta no oculta bajo `$HOME`, porque snap no puede escribir en `/opt`, `/srv` ni `~/.*`. El servidor actual cumple esa condición.
 - Lectura de `stdout` en UTF-8.
 - `--review-evidence` conservado.
-- En Windows, `taskkill /T` en lugar de `os.killpg`. La búsqueda de Chromium huérfanos en `/proc` solo se hace en Linux; el borrado de perfiles viejos, en ambos.
+- En Windows, `taskkill /T` en lugar de `os.killpg`. La búsqueda de Chromium huérfanos en `/proc` solo se hace en Linux; el borrado de perfiles viejos, en ambos. En Windows, el perfil de una página puede quedar si Crashpad aún tiene abierto `CrashpadMetrics` al borrarlo: lo elimina la limpieza de perfiles de más de 15 min.
 
 No se incorporaron:
 
@@ -168,11 +172,18 @@ Al desplegar no se sobrescriben ni se borran estos archivos del servidor:
 
 Antes de instalar `requirements-review.txt`, obtener `python -V` y `pip freeze` del servidor y usar ese `freeze` como restricción. No usar `install.sh`. A partir de esta integración, el servidor se actualiza desde Git y no editando sus archivos.
 
-Decisión pendiente, sobre qué URL informa el scraper:
+**Estado del servidor el 2026-12-11** (lectura por SSH, sin cambios):
 
-- El servidor informaba desde el 29-nov `page.url()` en la auditoría tradicional, es decir, la URL después de una navegación por JS o un meta refresh.
-- En la auditoría tradicional, la rama informa la URL prevalidada si `page.url()` es https. Si es http, informa `page.url()`, como `8478efd`.
-- El informe detallado usa siempre `page.url()`.
+- El código coincide archivo por archivo con la copia del 10-dic: nadie lo editó después.
+- Python 3.12.3 en los dos venvs. El scheduler (`saaf.service`, `saaf_start.sh`) usa `venv/` con Streamlit 1.28.1 y anthropic 1.9.0. El dashboard que responde en el puerto 8501 se arrancó a mano en una sesión, desde `opt/saaf/venv`, con Streamlit 1.66.1, y no sobrevive a un reinicio. `saaf-dashboard.service` del repositorio usaría `venv/` (1.28.1).
+- `saaf-web.service` apunta a una ruta que no existe (`/home/admin_ubuntu/Desktop/Proyecto SAAF/...`): falla con 203/EXEC y systemd lo reinicia sin parar (43 750 reinicios). Conviene desactivarlo e instalar `saaf-dashboard.service`.
+- `saaf-api.service` ejecuta una instalación anterior, de junio, en `/opt/saaf` (`scraper.mjs`), escucha en 0.0.0.0:8000 sin autenticación y con CORS `*`. No es el código de esta rama. Si no se usa, conviene detenerlo; si se usa, limitarlo a 127.0.0.1.
+- Node 18.19.1, Puppeteer 21.6.1 en `node_modules` (el manifiesto pide `^24.43.0`) y Chromium 158 de snap. Disco al 34 %, sin perfiles de Chromium huérfanos. La BD ocupa 922 MB.
+- Faltan `langgraph`, `google-auth` y `cryptography`. `requirements-review.txt` resuelve con el `freeze` de cada venv como restricción (Linux, Python 3.12) y añade langgraph 1.3.2, google-auth 2.63 y cryptography 51; `pyarrow` solo se fija en Windows, porque el servidor tiene la 24. Con `cryptography` instalado y `SAAF_SECRET_KEY` definida, los secretos nuevos se guardan cifrados; los guardados en claro siguen legibles.
+- Con esas versiones (Python 3.12, Streamlit 1.28.1 y 1.66.1, idna 3.18, requests 2.31, pyarrow 24, Puppeteer 21.6.1) las suites dan lo mismo que en Windows con Python 3.11. Con Puppeteer 21.6.1 y Chrome 158 (la misma versión que el Chromium del servidor), las pruebas de Node dan 8/8 y `scraper.js` completo da en la copia de prueba los mismos resultados que con la 24: el despliegue no necesita `npm ci`. Streamlit 1.66 pasa el emoji inicial de una alerta al icono: el veredicto se ve igual y las pruebas leen los dos campos. Con 1.66, `test_fase5_ui.py` da 2 OK / 14 FAIL, igual que `8478efd` y `e804602`.
+- La comprobación de las credenciales de Anthropic, SMTP, Twilio y WordPress en el servidor, sin enviar nada, no se ejecutó: requiere autorización expresa para usar las credenciales de producción.
+
+La URL que informa el scraper quedó decidida el 2026-12-10: el documento final, como el servidor. Ver **URL final del scraper**.
 
 Defectos que venían del servidor y siguen abiertos:
 
@@ -193,6 +204,69 @@ Defectos que venían del servidor y siguen abiertos:
   - `api.py` no usa perfil propio.
 
 La limpieza en Linux (`os.killpg`, `/proc`, Chromium de snap) no tiene prueba automática: las suites sustituyen `_run_scraper`.
+
+### URL final del scraper
+
+Decisión del 2026-12-10: los dos modos informan en `url` el documento final (`page.url()`), es decir, la página cuyo HTML se analiza, también después de una navegación por JS o un meta refresh. Es lo que hacía el servidor desde el 29-nov. Antes, la auditoría tradicional en https informaba la URL prevalidada.
+
+Claves aditivas del resultado (los consumidores toleran su ausencia en resultados anteriores):
+
+- `http_url` y `http_status`, de `scraper.js`: el documento que sirvió el servidor, tras las redirecciones HTTP y antes de cualquier navegación posterior, y su estado. Los captura `scripts/node/http_document.js`, la primera respuesta de documento del marco principal que no es 3xx. `page.goto` no sirve: si un `<script>` redirige antes de `domcontentloaded`, devuelve la respuesta del destino, también su estado.
+- `prevalidated_url`, de `scraper.js`: la URL tras las redirecciones que siguió la prevalidación anti-SSRF (`scripts/node/prevalidate.js`), con el User-Agent de SAAF. Desde este cambio sigue 301, 302, 303, 307 y 308; antes no seguía 307/308.
+  - Desde el primer 307/308, guarda las cookies de cada respuesta y las envía en los saltos siguientes (dominio, ruta y `Secure`): una puerta que fija una cookie y redirige, a sí misma o a una URL con un contador, llega a la página. La misma URL con otras cookies no cuenta como bucle.
+  - Chromium empieza sin cookies en la primera URL que respondió 307/308 (`startUrl`, ya validada), como antes de seguirlos. Desde ahí recibe las mismas cookies que la prevalidación y recorre la cadena que se validó. Sin 307/308 empieza en `prevalidated_url`, como antes, y la prevalidación no envía cookies: los dos ven lo mismo. Así, un salto anterior que fija una cookie no lleva a Chromium por una cadena distinta de la validada, y un certificado no válido en ese salto no impide la captura.
+  - En el 307/308 reinicia la detección de bucles, porque Chromium empieza ahí sin cookies. Una vuelta a un salto anterior que ahora fija una cookie no cuenta como bucle. Los saltos se siguen contando desde la URL pedida (como mucho cinco), para no alargar la prevalidación.
+  - Tras un 307/308, un fallo posterior (bucle, más de cinco saltos, red, timeout o `Location` ausente) no impide la captura, como antes. El scraper lo anota en `stderr` y no informa `prevalidated_url`, porque no se sabe dónde lleva el servidor: `navigation_origin` compara entonces con `http_url`. Un destino rechazado por el guardián anti-SSRF, también detrás de una cookie, la detiene siempre.
+- `requested_url`, de `orchestrator._run_scraper`, también en la plantilla de error: la URL pedida.
+
+`url_utils.navigation_origin(result, site_url)` decide si una página del sitio llevó a un documento de otro dominio. Cuenta si el documento final no es del sitio ni del host de `prevalidated_url`, y devuelve la página del sitio: `prevalidated_url` si es del sitio y, si no, `requested_url`. Así cuentan la navegación por JS o meta refresh y la redirección que solo recibe Chromium (condicionada al navegador). La redirección que también vio la prevalidación es del servidor para cualquier visitante y no cuenta: el contenido es del destino, como antes del cambio. Los resultados sin `prevalidated_url` usan `http_url`; sin ninguno de los dos, no cuenta.
+
+Núcleo (`analyzer.py`, `orchestrator.py`):
+
+- El paso 1 busca el patrón de spam en la URL pedida y en el destino. Un destino que no es URL pedida se describe como «Destino de redirección» o «Destino de navegación».
+- Cada documento final se analiza una vez, aunque varias URL lleguen a él.
+- Cuando una página del sitio llevó al documento, los enlaces ocultos se miden contra el dominio del sitio. En los demás casos se miden contra el sitio y el dominio del documento, para que un 301 a la marca en otro TLD no convierta sus enlaces en externos.
+- Las amenazas halladas en ese documento, también las anomalías de Claude, terminan la descripción con «(navegación desde A, B y N más)» y llevan la lista completa en `extra_context["navigated_from"]`. Se citan hasta diez orígenes, recortados a 200 caracteres y con espacios, comillas, paréntesis y comas de la ruta codificados con % (el host no se toca). `url_utils.host_matches` compara los dominios internacionalizados en Unicode y en punycode, la forma en que los informa Chromium, con UTS 46 no transicional como Chromium (`url_utils.idn_ascii`): ß no equivale a «ss», las letras de ancho completo pasan a ASCII y la sigma mayúscula del host pasa a σ, no a la ς final de `str.lower()`. Convierte etiqueta por etiqueta: una que IDNA 2008 rechaza (por ejemplo, con «_») queda igual sin impedir el resto. Primero compara el texto tal cual, como antes. Usa el paquete `idna`, dependencia de `requests`; sin él, con más de 253 caracteres o en una etiqueta de más de 63, no convierte, y así el coste queda acotado (unos 2 ms por host distinto en el peor caso). La caché (4096 entradas) solo guarda hosts no ASCII de hasta 253 caracteres: los hosts enormes del HTML del sitio no quedan retenidos entre auditorías. `allowlist.validate_rule` rechaza también un patrón cuya forma ASCII es un sufijo público («ｃｏ.uk»). Con más de diez, se citan los primeros en orden de URL, no en el del sitemap.
+- La tabla `threats` no tiene columna para el origen: `url_utils.nav_origins(description, site_url, url_found)` lo lee de la descripción para el correo, el SMS, el detalle del sitio, la deduplicación y la revisión manual de alertas omitidas. La descripción contiene texto del sitio auditado, así que:
+  - `nav_neutral()` desactiva la marca en ese texto antes de añadir el sufijo real («[navegación desde»);
+  - solo se lee la última marca y la descripción debe terminar en ella;
+  - cada origen debe ser una URL del sitio, y `url_found` de otro dominio, salvo en un «Destino de…».
+  - `nav_more()` da los orígenes no citados («y N más»). Las alertas usan `navigated_from` cuando tienen el objeto `Threat`.
+- `_threat_key` compara sin la query el documento de otro dominio al que llevó una página del sitio, y también el recurso cuando es la propia URL (`casino_pharma_adult`): un token rotativo no vuelve a alertar en cada auditoría. Las páginas servidas en otro dominio por un 301 de la campaña conservan la query (`?page_id=12`). La ruta vacía equivale a «/», en el orquestador y en `items.norm_page`.
+- Si una página del sitio empieza a llevar a un documento ya conocido, la amenaza vuelve a ser nueva y alerta. La omisión como falso positivo solo se hereda si todas sus páginas de origen estaban en amenazas omitidas. Las dos auditorías comparan los orígenes leídos de la descripción, en la misma forma. Es nueva si hay más orígenes (citados más «y N más») que el máximo de la línea base, o si un origen citado no estaba en la línea base y esta los citaba todos. Si la línea base tampoco los citaba todos, un cambio de cuáles se citan (una página que falla o se limpia) no la vuelve nueva.
+
+Mejoras:
+
+- `pipeline` atribuye los hallazgos de un documento de otro dominio a cada página del sitio que llevó a él (`page_url`) y guarda el documento en `landing_url`. La copia se clasifica sin el sufijo con las demás páginas. Si otro resultado llegó al mismo documento sin esa navegación, el hallazgo también queda en el documento. Los enlaces externos se cuentan con la página de origen. Como en el núcleo, el dominio de un documento servido por una redirección del servidor a otro dominio es propio para los enlaces externos; tras una navegación por JS o meta refresh solo cuenta el del sitio.
+- Un elemento con `landing_url` no genera acción de WordPress: el código que redirige está en la página. Sus solicitudes pendientes anteriores caducan, haya o no cliente de WordPress. `authorize()` rechaza una solicitud cuya página no es del dominio de la campaña ni del de su WordPress (`base_url`, por ejemplo la marca en otro TLD), o cuyo último hallazgo tiene `landing_url`. Esas solicitudes tampoco se crean: un elemento cuya página es de otro dominio (por ejemplo, servida por un 301 a otro sitio) no genera acción y sus pendientes anteriores caducan.
+- Una alerta original con varias copias se omite solo si todas pueden omitirse. La revisión manual de alertas omitidas no omite una alerta cuya descripción no cita todos los orígenes.
+- El informe muestra «/pagina/ (navega a hxxps://…)». `examples[].landing` se guarda sin desarmar, como `resource`, para que la IA pueda citarlo, y se desarma al mostrarlo.
+- El dashboard desarma las páginas de corrección de otro dominio, las URL de sus mensajes y el destino en el detalle del sitio. El detalle muestra un «Destino de…» como «La página navega (o redirige) a una URL con patrón spam». Cita la página de origen una sola vez («página de origen: …»), sin el sufijo de la descripción, que el recorte del detalle dejaría a medias. El texto del sitio no se interpreta como markdown: el detalle se muestra en una línea dentro de un code span. La tabla lo escapa y desarma `http(s)://`, `www.`, `//host` y los correos en cualquier posición (también tras «_»), porque Streamlit enlaza las URL de los nodos de texto ya decodificados. El código de la tabla y del detalle sigue la misma ruta, con los saltos de línea como `<br>`: una línea en blanco cerraría el bloque HTML y el resto se interpretaría como markdown. El «Recurso» del detalle va en un code span que su texto no puede cerrar. `$` también se codifica, para que KaTeX no lo interprete como fórmula. La celda «URL afectada» se desarma igual. El patrón y la categoría de una URL del sitemap con patrón spam («Hallazgo» y «Detalle») salen del texto del analizador, no del de la URL. En una anomalía de Claude de ese tipo, cuyo `code_snippet` es HTML del sitio, la categoría queda en «spam».
+- El SMS muestra «destino ← /ruta-de-la-página (+N)», con el destino primero porque se recorta a 60 caracteres. El correo desarma el destino, el recurso, el detalle y el código cuando el documento es de otro dominio: URL con esquema, protocolo-relativas (`//host/…`) y hosts `www.…`.
+- Historial:
+  - `fetched_ok` añade `requested_url`, `prevalidated_url` y `http_url` de los resultados sin navegación a otro dominio;
+  - `gone` toma el 404/410 de `http_status` para `http_url`, `requested_url` y `prevalidated_url`, y el de `status_code` solo para el documento final. Los resultados sin `http_status` usan `status_code` para el documento final, como antes;
+  - `complete` cuenta resultados cargados, no URL únicas.
+  - Los orígenes que siguen llevando fuera no entran en `fetched_ok`: su propio HTML no se analizó. Sus hallazgos siguen abiertos mientras la página lleve fuera, aunque el destino ya no tenga hallazgos, y se resuelven cuando deja de hacerlo.
+
+Al desplegar sobre la BD del servidor:
+
+- Los hallazgos guardados con la portada sin barra final cambian de huella: en el primer informe, el mismo hallazgo de portada aparece una vez como nuevo y como resuelto. No hay migración de huellas.
+- Una página cuya URL normalizada cambie (navegación por JS dentro del sitio, codificación de caracteres) puede aparecer una vez como hallazgo nuevo junto a uno resuelto.
+- Desde el 29-nov, el servidor pudo registrar correcciones pendientes cuya página es el documento de otro dominio. **Autorizaciones** las muestra desarmadas y `authorize()` ya no las ejecuta: rechazarlas. Los estados abiertos con esa página se resuelven en la siguiente auditoría completa solo si se vuelve a cargar el mismo documento, con la misma query. Si la URL lleva un token que cambia, quedan abiertos.
+
+Límites:
+
+- `status_code` sigue siendo el de la respuesta de `page.goto`: con un `<script>` que redirige antes de `domcontentloaded`, es el del destino. El historial usa `http_status`.
+- Una navegación por JS a otro dominio legítimo de la marca (por ejemplo, geolocalización) mide los enlaces ocultos contra el dominio del sitio y puede marcarlos. Los `old_domains` de la campaña tampoco cuentan como propios en ese caso.
+- Una redirección condicionada al User-Agent de SAAF (que solo vea la prevalidación) no se distingue.
+- Con más de diez orígenes, el detalle y el correo citan diez y «y N más»; la lista completa está en `enh_findings`. Si en la misma auditoría una página se limpia y otra empieza a llevar al destino, sin que crezca el total, y la línea base tampoco los citaba todos, la amenaza no vuelve a alertar.
+- Una página que navega por JS a una URL del propio sitio con un parámetro que cambia en cada visita (`/oferta/?sid=…`) da una clave distinta en cada auditoría y vuelve a alertar: solo se quita la query de los documentos de otro dominio. Con la URL prevalidada de antes, la clave era la página pedida.
+- La revisión manual de alertas omitidas atribuye a la página en la forma citada (codificada): en una URL con comas o paréntesis, su huella difiere de la que calcula el análisis de la auditoría.
+- El modo detallado solo analiza capturas cargadas dentro de la campaña: un resultado «Fuera de la campaña» no llega al analizador.
+- `scraper.js` completo no tiene prueba automática (su guardián anti-SSRF rechaza `localhost`): la asignación de `prevalidated_url`, `http_url` y `http_status` y el arranque de Chromium en `startUrl` se comprobaron el 2026-12-10 con una copia cuyo validador aceptaba 127.0.0.1, Chrome y un servidor local: una puerta de cookie con 307 y contador carga con 200 empezando en el 307; un 302 con cookie seguido de un 307 empieza en el 307; un 307 seguido de seis 301 carga con aviso y sin `prevalidated_url`; un 302 con cookie, un 307 y la vuelta a ese 302, que con la cookie lleva a un destino interno, se rechaza; un 302 que fija una cookie de la que depende el destino se trata como en `8478efd` (sin cookies), y se rechaza si sin ella el destino es interno; un 301 da `prevalidated_url` en el destino; una navegación por JS da `http_url` en la página y `url` en el destino. La prevalidación tiene prueba propia (`prevalidate.test.js`).
+- En el detalle del sitio, `:nombre:` dentro de la tabla todavía se muestra como emoji (remark-emoji actúa sobre el texto ya decodificado). Solo altera la presentación: no crea enlaces ni imágenes. `views/alerts.py` y `views/history.py`, que esta rama no modifica, muestran el código y la descripción sin estas protecciones, como en `8478efd`.
+- El tarro de cookies de la prevalidación es mínimo: no aplica la lista de sufijos públicos ni la ruta por defecto del RFC 6265 (usa «/»).
 
 ## 1. Contexto y estado de referencia
 
@@ -273,10 +347,12 @@ Esta fotografía no sustituye revisar el código actual. Al actualizarla, indica
 
 ## 4. Contratos que deben conservarse
 
-- **Salida Node:** `stdout` contiene un solo objeto JSON; los logs van a `stderr`. Campos actuales: `html`, `url`, `status_code`, `error`, `redirect_url`, `response_time_ms`. Mantener consumidores de `api.py`, `orchestrator.py` y pruebas alineados.
+- **Salida Node:** `stdout` contiene un solo objeto JSON; los logs van a `stderr`. Campos actuales: `html`, `url`, `http_url`, `http_status`, `prevalidated_url`, `status_code`, `error`, `redirect_url`, `response_time_ms`, y `review` con `--review-evidence`. Mantener consumidores de `api.py`, `orchestrator.py` y pruebas alineados.
+  - `url` es el documento final (`page.url()`), también tras una navegación por JS o meta refresh; `http_url` y `http_status`, el documento que sirvió el servidor; `prevalidated_url`, la URL tras las redirecciones de la prevalidación. `orchestrator._run_scraper` añade `requested_url`. Ver **URL final del scraper**.
   - El orquestador pasa el perfil de Chromium en `SAAF_CHROME_PROFILE`. Sin esa variable, el scraper crea uno en el directorio temporal.
   - Si se cumple `SAAF_SCRAPER_INNER_TIMEOUT_MS`, el scraper cierra Chromium y escribe un JSON con `error`. Ese límite debe quedar por debajo de `SAAF_SCRAPER_TIMEOUT`.
 - **Amenazas:** `Threat` se define en `analyzer.py`. `url_found` identifica la página auditada; `resource_url` identifica el recurso sospechoso. La allowlist se compara contra el recurso y respeta ámbito global/campaña y tipo.
+  - Si una página del sitio llevó a un documento de otro dominio, `url_found` es ese documento, `extra_context["navigated_from"]` lista las páginas y la descripción termina con `url_utils.nav_suffix()`. Leer el origen con `url_utils.nav_origins(description, site_url, url_found)`, sin duplicar el formato, y aplicar `nav_neutral()` al texto del sitio antes de añadir el sufijo.
 - **Estados de auditoría:** `PENDING`, `RUNNING`, `COMPLETED`, `COMPLETED_WITH_WARNINGS`, `FAILED`, `CANCELLED`. Usar `audit_state.py`; no sustituirlos por etiquetas locales. Un hallazgo no implica que la ejecución haya fallado.
 - **Cierre y latidos:** no sobrescribir estados terminales; conservar cancelación, watchdog y actualización de las auditorías en cola. Un proceso fallido debe dejar un motivo explícito.
 - **Severidad:** `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`. Usar normalizadores existentes para valores heredados en español. No duplicar el cálculo de señales en las vistas.

@@ -1,5 +1,6 @@
 langgraph>=1.2,<2
 google-auth>=2.40,<3
-# Version verificada con Streamlit 1.28.1 y NumPy 1.x.
-pyarrow==20.0.0
+# Version verificada en Windows con Streamlit 1.28.1 y NumPy 1.x. En Linux se conserva la del entorno (el
+# servidor tiene pyarrow 24 con NumPy 1.26): un pin aquí impide instalar con su pip freeze como restricción.
+pyarrow==20.0.0; sys_platform == "win32"
 tzdata>=2025.1; sys_platform == "win32"

@@ -26,6 +26,7 @@ from enhancements import alerts_sync, distribution, history, pipeline, remediati
 from enhancements import review_report, secrets_store, store  # noqa: E402
 from enhancements import schedule as sched  # noqa: E402
 from enhancements.wordpress import WPClient, WPError, looks_like_app_password  # noqa: E402
+from url_utils import get_host, host_matches  # noqa: E402
 
 SEV_ICON = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪"}
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
@@ -34,6 +35,23 @@ _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
 def _esc(text) -> str:
     """Texto proveniente del sitio auditado -> markdown inerte (sin enlaces ni formato)."""
     return _MD_SPECIAL.sub(r"\\\1", str(text or ""))
+
+
+_URL_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>`]+", re.I)
+
+
+def _target(url, site_url=None) -> str:
+    """Página de una corrección: desarmada si no es de la campaña (p. ej. el destino de una navegación)."""
+    if not url:
+        return ""
+    if site_url and host_matches(get_host(url), get_host(site_url)):
+        return url
+    return reporting.defang(url)
+
+
+def _defang_urls(text) -> str:
+    """Mensajes de corrección: sus URL pueden ser de otro dominio; se muestran desarmadas."""
+    return _URL_RE.sub(lambda m: reporting.defang(m.group(0)), str(text or ""))
 
 
 def _box():
@@ -195,7 +213,8 @@ def _tab_reports(sites):
             for note in g.get("code_notes") or []:
                 st.caption("Código: " + _esc(note))
             st.dataframe(
-                [{"Página": e["page"], "Recurso": reporting.defang(e["resource"]), "Confianza %": e["confidence"],
+                [{"Página": e["page"] + (f" (navega a {reporting.defang(e['landing'])})" if e.get("landing") else ""),
+                  "Recurso": reporting.defang(e["resource"]), "Confianza %": e["confidence"],
                   "Estado": history.STATE_LABEL.get(e["lifecycle"], e["lifecycle"] or ""),
                   "Corrección": remediation.STATUS_LABEL.get(e["action"], e["action"] or "—")}
                  for e in g["examples"]],
@@ -287,9 +306,10 @@ def _tab_reports(sites):
         with st.expander(f"Registro de correcciones de esta campaña ({len(log)})"):
             st.dataframe([{"Fecha": to_local_str(r["updated_at"]),
                            "Acción": cfgmod.ACTIONS.get(r["action"], {}).get("label", r["action"]),
-                           "Página": r["target_url"], "Confianza %": r["confidence"],
+                           "Página": _target(r["target_url"], site["url"]), "Confianza %": r["confidence"],
                            "Resultado": remediation.STATUS_LABEL.get(r["status"], r["status"]),
-                           "Detalle": r["message"]} for r in log], hide_index=True, use_container_width=True)
+                           "Detalle": _defang_urls(r["message"])} for r in log],
+                         hide_index=True, use_container_width=True)
 
 
 # =============================================================
@@ -336,8 +356,9 @@ def _tab_authorizations():
         label = cfgmod.ACTIONS.get(r["action"], {}).get("label", r["action"])
         with _box():
             st.markdown(f"**{_esc(r['site_name'])}** — {label}  \n"
-                        f"Página: `{r['target_url']}`" + (f"  \nRecurso: `{reporting.defang(r['resource_url'])}`" if r["resource_url"] else ""))
-            st.caption(f"Confianza {r['confidence']}% (umbral {r['threshold']}%) · {_esc(r['message'])}")
+                        f"Página: `{_target(r['target_url'], r.get('site_url'))}`"
+                        + (f"  \nRecurso: `{reporting.defang(r['resource_url'])}`" if r["resource_url"] else ""))
+            st.caption(f"Confianza {r['confidence']}% (umbral {r['threshold']}%) · {_esc(_defang_urls(r['message']))}")
             c1, c2, _ = st.columns([1, 1, 3])
             if c1.button("✅ Autorizar", key=f"enh_auth_{r['id']}"):
                 res = remediation.authorize(r["id"])
@@ -355,7 +376,7 @@ def _tab_authorizations():
     for r in done:
         c1, c2 = st.columns([5, 1])
         c1.markdown(f"{_esc(r['site_name'])} · {cfgmod.ACTIONS.get(r['action'], {}).get('label', r['action'])} · "
-                    f"`{r['target_url']}` · {to_local_str(r['updated_at'])}")
+                    f"`{_target(r['target_url'], r.get('site_url'))}` · {to_local_str(r['updated_at'])}")
         if c2.button("↩️ Revertir", key=f"enh_rev_{r['id']}"):
             res = remediation.revert(r["id"])
             _flash("success" if res["ok"] else "error", res["message"])
@@ -402,8 +423,9 @@ def _tab_muted(sites):
             st.rerun()
         for r in rows:
             with _box():
+                # Dentro de un code span el markdown no se interpreta: sin _esc, que dejaría las barras visibles.
                 st.markdown(f"**{_esc(r['site_name'])}** — {alerts_sync.KIND_LABEL.get(r['kind'], r['kind'])}  \n"
-                            f"`{_esc(alerts_sync.describe(r))}`")
+                            f"`{alerts_sync.describe(r).replace('`', chr(39))}`")
                 st.caption(f"{_esc(r['severity'] or '')} · confianza {r['confidence']}% · "
                            f"{to_local_str(r['created_at'])} · {_esc(r['reason'] or '')}")
                 if r.get("threat_ignored") == 0:

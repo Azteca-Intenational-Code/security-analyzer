@@ -53,6 +53,71 @@ _EMAIL_RE = re.compile(
 # Regex E.164 para validar números de teléfono internacionales
 _PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 
+# Paginas del sitio que llevaron (navegacion por JS o meta refresh, o redireccion) al documento
+# donde se hallo la amenaza: analyzer.py las anota al final de la descripcion.
+try:
+    from url_utils import nav_origins, nav_more
+except ImportError:  # ejecucion aislada sin opt/saaf en el path
+    def nav_origins(description, site_url=None, url_found=None):
+        return []
+
+    def nav_more(description):
+        return 0
+
+
+def _origins(site: dict, threat) -> tuple:
+    """(paginas del sitio que llevaron al documento de la amenaza, cuantas mas no se citan). Prefiere la lista
+    completa que dejo analyzer en extra_context; la descripcion (texto con datos del sitio) solo se lee con las
+    comprobaciones de nav_origins."""
+    ctx = getattr(threat, "extra_context", None) or {}
+    if ctx.get("navigated_from"):
+        return list(ctx["navigated_from"]), 0
+    desc = getattr(threat, "description", "")
+    found = nav_origins(desc, (site or {}).get("url") or "", getattr(threat, "url_found", "") or "")
+    return found, (nav_more(desc) if found else 0)
+
+
+_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")
+
+
+def _host(url: str) -> str:
+    return _SCHEME.sub("", url or "").split("/")[0].split("?")[0].split("#")[0]
+
+
+def _defang_host(url: str) -> str:
+    """Host de la URL desarmado (casino-x[.]top): en un SMS o correo no debe ser un enlace."""
+    return _host(url).replace(".", "[.]")
+
+
+def _defang_url(url: str) -> str:
+    """hxxps://casino-x[.]top/ruta?t=1"""
+    url = url or ""
+    rest = _SCHEME.sub("", url)
+    scheme = url[:len(url) - len(rest)]
+    host = _host(url)
+    return re.sub(r"^http", "hxxp", scheme, flags=re.I) + host.replace(".", "[.]") + rest[len(host):]
+
+
+def _defang_text(text) -> str:
+    """URL con esquema, protocolo-relativas (//host/…) y hosts www.… desarmados: los clientes de correo los
+    convierten en enlace."""
+    text = re.sub(r"https?://[^\s'\"<>]+", lambda m: _defang_url(m.group(0)), str(text or ""), flags=re.I)
+    text = re.sub(r"(?<![:\w/])//([\w-]+(?:\.[\w-]+)+)", lambda m: "//" + m.group(1).replace(".", "[.]"), text)
+    return re.sub(r"(?i)www\.([\w-]+(?:\.[\w-]+)+)", lambda m: "www[.]" + m.group(1).replace(".", "[.]"), text)
+
+
+def _path(url: str) -> str:
+    rest = _SCHEME.sub("", url or "")
+    return rest[len(_host(url)):] or "/"
+
+
+def _offsite(site: dict, url: str) -> bool:
+    """La URL es de otro dominio que la campaña (subdominios incluidos como propios)."""
+    h, s = _host(url).lower(), _host((site or {}).get("url") or "").lower()
+    h, s = (h[4:] if h.startswith("www.") else h), (s[4:] if s.startswith("www.") else s)
+    return bool(h and s and h != s and not h.endswith("." + s))
+
+
 # Severidades: fuente unica en severity.py (CRITICAL/HIGH/MEDIUM/LOW/INFO).
 # normalize_severity() tambien entiende los nombres antiguos (CRITICO/ALTO...).
 try:
@@ -307,6 +372,11 @@ def _build_sms_threat_body(site: dict, threats: list) -> str:
             getattr(t, "threat_type", ""), getattr(t, "threat_type", "")
         )
         url = getattr(t, "url_found", "") or ""
+        origins, more = _origins(site, t)
+        if origins:  # destino primero (el SMS se recorta) y la pagina del sitio que hay que revisar
+            extra = len(origins) - 1 + more
+            dest = _defang_host(url) if _offsite(site, url) else _path(url)
+            url = f"{dest} ← {_path(origins[0])}{f' (+{extra})' if extra else ''}"
         # Acortar URL para que quepa en SMS
         url_short = url[:60] + "..." if len(url) > 60 else url
         lines.append(f"• {label}")
@@ -442,19 +512,27 @@ def _build_threat_body(site: dict, threats: list, cycle_started_at: str = None) 
             getattr(threat, "threat_type", ""), getattr(threat, "threat_type", "")
         )
         lines.append(f"\n[{i}] {icon} {sev} — {label}")
-        lines.append(f"    Pagina  : {getattr(threat, 'url_found', None) or 'N/A'}")
+        origins, more = _origins(site, threat)
+        found = getattr(threat, "url_found", "") or ""
+        # Documento de otro dominio al que llevo la pagina: sus URL salen desarmadas en todo el bloque.
+        show = _defang_text if origins and _offsite(site, found) else (lambda x: x)
+        if origins:
+            lines.append(f"    Pagina  : {', '.join(origins)}{f' y {more} más' if more else ''}")
+            lines.append(f"    Destino : {show(found)}")
+        else:
+            lines.append(f"    Pagina  : {found or 'N/A'}")
         resource = getattr(threat, "resource_url", None)
         if resource:
-            lines.append(f"    Recurso : {resource}")
+            lines.append(f"    Recurso : {show(resource)}")
         sigs = [getattr(s, "label", None) or (s.get("label") if isinstance(s, dict) else "")
                 for s in (getattr(threat, "signals", None) or [])]
         sigs = [x for x in sigs if x]
         if sigs:
             lines.append("    Señales : " + "; ".join(sigs[:6]))
-        lines.append(f"    Detalle : {getattr(threat, 'description', '')}")
+        lines.append(f"    Detalle : {show(getattr(threat, 'description', ''))}")
         snippet = getattr(threat, "code_snippet", "") or ""
         if snippet:
-            lines.append(f"    Codigo  : {snippet[:200].replace(chr(10), ' ')}")
+            lines.append(f"    Codigo  : {show(snippet[:200].replace(chr(10), ' '))}")
 
     lines.append("")
     lines.append("-" * 60)

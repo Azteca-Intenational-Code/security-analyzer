@@ -18,7 +18,7 @@ import re
 
 from bs4 import BeautifulSoup
 
-from url_utils import split_url, registrable_domain, get_host
+from url_utils import split_url, registrable_domain, get_host, navigation_origin
 
 from . import taxonomy as tx
 from .items import res_key
@@ -59,6 +59,11 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None) 
         html, page = res.get("html"), res.get("url") or site_url
         if res.get("error") or not html:
             continue
+        # Como el núcleo (analyzer): un documento servido por una redirección del servidor a otro dominio (p. ej.
+        # la marca en otro TLD) es propio y sus enlaces a ese dominio no son externos. Tras una navegación por JS
+        # o meta refresh desde una página del sitio, solo cuenta el dominio del sitio.
+        doc_reg = registrable_domain(get_host(page)) if not navigation_origin(res, site_url) else ""
+        own = {r for r in (site_reg, doc_reg) if r}
         try:
             soup = BeautifulSoup(html, "html.parser")
         except Exception:
@@ -73,7 +78,7 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None) 
             if not host:
                 continue
             reg = registrable_domain(host)
-            if not reg or reg == site_reg or reg in old:
+            if not reg or reg in own or reg in old:
                 continue
             info = out.setdefault(
                 reg,

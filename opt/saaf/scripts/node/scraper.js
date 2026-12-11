@@ -12,10 +12,10 @@ import os from 'os';
 import path from 'path';
 import dns from "dns/promises";
 import net from 'net';
-import http from 'http';
-import https from 'https';
 import { URL } from "url";
 import { captureReviewEvidence } from "./review_evidence.js";
+import { trackHttpDocument } from "./http_document.js";
+import { preValidateRedirects } from "./prevalidate.js";
 
 // ============================================
 // 1. TODOS los logs van a stderr
@@ -145,90 +145,8 @@ async function validateUrlWithDns(rawUrl) {
 }
 
 // ============================================
-// 3. Pre-validacion GET con manejo de timeout
+// 3. Pre-validacion GET: prevalidate.js (anti-SSRF, cookies, 307/308)
 // ============================================
-async function preValidateRedirects(startUrl, maxRedirects = 5, timeoutMs = 10000) {
-    let currentUrl = startUrl;
-    let redirectCount = 0;
-    const visited = new Set();
-
-    while (redirectCount <= maxRedirects) {
-        if (visited.has(currentUrl)) {
-            return { ok: false, reason: 'Redireccion circular detectada' };
-        }
-        visited.add(currentUrl);
-
-        // Determinar el modulo cliente segun el protocolo de currentUrl
-        const urlObj = new URL(currentUrl);
-        const isHttps = urlObj.protocol === 'https:';
-        const client = isHttps ? https : http;
-
-        const promise = new Promise((resolve) => {
-            const options = {
-                method: 'GET',
-                // SECURITY: rejectUnauthorized:false permite redirecciones HTTPS con certificados
-                // autofirmados o caducados. Riesgo MITM si un atacante controla un hop intermedio.
-                // Mitigación: solo usado en pre-validación de redirecciones (no en navegación final).
-                rejectUnauthorized: false,
-                timeout: timeoutMs,
-                headers: { 'User-Agent': 'SAAF-PreValidate/6.7.14' }
-            };
-            const req = client.get(currentUrl, options, (res) => {
-                const status = res.statusCode;
-                // Solo seguir 301, 302, 303
-                if (status === 301 || status === 302 || status === 303) {
-                    const location = res.headers.location;
-                    if (!location) {
-                        resolve({ ok: false, reason: `Redireccion ${status} sin cabecera Location` });
-                        return;
-                    }
-                    let nextUrl;
-                    try {
-                        nextUrl = new URL(location, currentUrl).href;
-                    } catch (e) {
-                        resolve({ ok: false, reason: `Location invalido: ${location}` });
-                        return;
-                    }
-                    // Validar la nueva URL (anti-SSRF)
-                    validateUrlWithDns(nextUrl).then(v => {
-                        if (!v.valid) {
-                            resolve({ ok: false, reason: `Redireccion a URL no permitida: ${v.reason}` });
-                        } else {
-                            currentUrl = nextUrl;
-                            redirectCount++;
-                            req.destroy();
-                            resolve({ ok: 'redirect', nextUrl: currentUrl, redirectCount });
-                        }
-                    }).catch(err => {
-                        resolve({ ok: false, reason: `Error validando redireccion: ${err.message}` });
-                    });
-                } else {
-                    // No es redireccion o es 307/308 -> consideramos ok
-                    req.destroy();
-                    resolve({ ok: true, finalUrl: currentUrl, statusCode: status });
-                }
-            });
-
-            req.on('error', (err) => {
-                resolve({ ok: false, reason: `Error en pre-validacion: ${err.message}` });
-            });
-
-            // Manejo explicito del timeout: destruir la request y resolver con error
-            req.on('timeout', () => {
-                req.destroy(new Error(`Timeout despues de ${timeoutMs}ms`));
-            });
-
-            req.end()
-        });
-
-        const result = await promise;
-        if (result.ok !== 'redirect') {
-            return result;
-        }
-        // Si es 'redirect', continuar el bucle con currentUrl actualizado
-    }
-    return { ok: false, reason: `Demasiadas redirecciones (max ${maxRedirects})` };
-}
 
 // ============================================
 // 4. Detectar Chromium
@@ -299,7 +217,10 @@ function getChromiumPath() {
 
     // Pre-validacion GET (detecta redirecciones no permitidas antes de lanzar Puppeteer)
     log.info(`Ejecutando pre-validacion GET para ${rawUrl}`);
-    const preCheck = await preValidateRedirects(rawUrl, 5, 10000);
+    const preCheck = await preValidateRedirects(rawUrl, { maxRedirects: 5, timeoutMs: 10000, validate: validateUrlWithDns });
+    if (preCheck.ok && preCheck.warning) {
+        log.warn(`Pre-validación incompleta tras un 307/308 (${preCheck.warning}): Chromium sigue desde ${preCheck.startUrl}`);
+    }
     if (!preCheck.ok) {
         log.warn(`Pre-validación fallida: ${preCheck.reason}`);
         const errorResult = {
@@ -314,6 +235,9 @@ function getChromiumPath() {
     }
 
     const finalUrl = preCheck.finalUrl || rawUrl;
+    // Chromium empieza en el primer 307/308 de la cadena (ya validado), como antes de seguirlos, para recibir
+    // las mismas cookies que la prevalidación y recorrer la misma cadena.
+    const startUrl = preCheck.startUrl || finalUrl;
     if (finalUrl !== rawUrl) {
         log.info(`Pre-validación siguió redirección a: ${finalUrl}`);
         // Validar de nuevo la URL final por si acaso (aunque ya se hizo en cada paso)
@@ -426,10 +350,12 @@ function getChromiumPath() {
             });
         }
 
+        const httpDocument = trackHttpDocument(page);
+
         const timeStart = Date.now();
 
         // Navegación con domcontentloaded y timeout reducido
-        const response = await page.goto(finalUrl, {
+        const response = await page.goto(startUrl, {
             waitUntil: 'domcontentloaded',
             timeout: 20000
         });
@@ -447,12 +373,20 @@ function getChromiumPath() {
         if (finalPageUrl && !finalPageUrl.startsWith('http://') && !finalPageUrl.startsWith('https://')) {
             log.warn(`URL final no es HTTP/HTTPS: ${finalPageUrl}, se reemplaza por ${finalUrl}`);
             finalPageUrl = finalUrl;
-        } else if (!detailed && finalPageUrl.startsWith('https://')) {
-            // Semántica de la auditoría tradicional: en https se informa la URL prevalidada, no la navegación
-            // posterior por JS o meta refresh (url_found sigue siendo la página del sitio).
-            finalPageUrl = finalUrl;
         }
+        // En los dos modos se informa la URL del documento final, también tras una navegación por JS
+        // o meta refresh: es la página cuyo HTML se devuelve y se analiza.
         result.url = finalPageUrl;
+        // Documento de la respuesta HTTP, tras las redirecciones HTTP y antes de cualquier navegación posterior.
+        // Distingue un 301 a otro dominio (el contenido es del destino) de una navegación inyectada por JS.
+        const served = httpDocument();
+        result.http_url = (served && served.url) || (response && response.url()) || finalUrl;
+        result.http_status = served ? served.status : (response ? response.status() : null);
+        // URL tras las redirecciones que siguió la prevalidación (con el User-Agent de SAAF): una redirección a
+        // otro dominio que solo ve Chromium no es del servidor para cualquier visitante.
+        // Si la prevalidación no terminó la cadena (tras un 307/308), no se sabe dónde lleva el servidor: sin
+        // prevalidated_url, url_utils.navigation_origin compara con http_url.
+        result.prevalidated_url = preCheck.warning ? null : finalUrl;
         result.status_code = response ? response.status() : null;
         result.html = await page.content();
         result.response_time_ms = responseTimeMs;

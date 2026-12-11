@@ -15,7 +15,7 @@ import logging
 from pathlib import Path
 from urllib.parse import urlparse, urljoin
 
-from url_utils import strip_www, url_matches
+from url_utils import strip_www, url_matches, nav_neutral, nav_suffix, navigation_origin
 from risk_signals import user_content_cdn
 
 from bs4 import BeautifulSoup
@@ -181,6 +181,27 @@ def _get_domain(url: str) -> str:
         return ""
 
 
+def navigation_by_doc(html_results: list, site_url: str) -> dict:
+    """{doc_key(documento): [paginas del sitio]} de los documentos de otro dominio a los que llevo una pagina
+    del sitio sin que la prevalidacion viera ese salto (url_utils.navigation_origin)."""
+    out = {}
+    for r in html_results or []:
+        origin = navigation_origin(r, site_url)
+        if origin and origin not in out.setdefault(doc_key(r["url"]), []):
+            out[doc_key(r["url"])].append(origin)
+    return out
+
+
+def doc_key(url) -> str:
+    """Clave de documento para comparar URL: sin esquema, www, fragmento ni barra final."""
+    try:
+        p = urlparse(str(url).strip())
+        key = strip_www(p.netloc.lower()) + p.path.rstrip("/")
+        return (key + ("?" + p.query if p.query else "")).lower()
+    except Exception:
+        return str(url).lower()
+
+
 def _is_hidden(tag) -> bool:
     """
     Determina si un tag HTML está visualmente oculto.
@@ -231,14 +252,15 @@ def _truncate(text: str, max_len: int = MAX_SNIPPET_LEN) -> str:
 # =============================================================}
 
 
-def detect_hidden_span_links(soup: BeautifulSoup, page_url: str) -> list:
+def detect_hidden_span_links(soup: BeautifulSoup, page_url: str, own_domains=None) -> list:
     """
     Busca links (<a>) ocultos con CSS que apunten a dominios EXTERNOS con
     patrones casino/pharma/adult.
     Solo se alerta si el link apunta a un dominio distinto al del sitio —
     esto evita falsos positivos en articulos legitimos sobre estos temas.
+    own_domains: dominios propios (y sus subdominios). Sin ellos, el de la pagina.
     """
-    base_domain = _get_domain(page_url)
+    own = {d for d in (own_domains or ()) if d} or {_get_domain(page_url)}
     threats = []
     seen_hrefs = set()
 
@@ -252,7 +274,7 @@ def detect_hidden_span_links(soup: BeautifulSoup, page_url: str) -> list:
         link_domain = _get_domain(href)
         if not link_domain:
             continue
-        if link_domain == base_domain or link_domain.endswith("." + base_domain):
+        if any(link_domain == d or link_domain.endswith("." + d) for d in own):
             continue
 
         # Deduplicar por href
@@ -630,13 +652,17 @@ def detect_broken_internal_links(
     return threats
 
 
-def detect_spam_urls(urls: list, site_url: str) -> list:
+def detect_spam_urls(urls: list, site_url: str, origin_of: dict = None) -> list:
     """
     Analiza la lista de URLs del sitio buscando patrones
     casino / pharma / adult en las propias URLs del sitemap/crawl.
+    origin_of: {url de destino: (tipo, [urls pedidas])} de los destinos que no
+    estaban en el sitemap/crawl. tipo es «redirección» (HTTP) o «navegación»
+    (JS o meta refresh, después de cargar).
     """
     threats = []
     seen = set()
+    origin_of = origin_of or {}
     for url in urls:
         if url in seen:
             continue
@@ -644,19 +670,28 @@ def detect_spam_urls(urls: list, site_url: str) -> list:
         match = URL_SPAM_PATTERNS.search(url)
         if match:
             pattern_found = match.group(0)
-            threats.append(
-                Threat(
-                    threat_type="casino_pharma_adult",
-                    description=f"URL del sitemap con patron spam '{pattern_found}': {url[:200]}",
-                    code_snippet=(
-                        f"URL del sitemap:\n{url}\n\n"
-                        f"Patron detectado: '{pattern_found}'\n"
-                        f"Categoria: {_classify_spam_pattern(pattern_found)}"
-                    ),
-                    url_found=url,
-                    resource_url=url,
-                )
+            kind, origins = origin_of.get(url) or ("", [])
+            if origins:
+                label = f"Destino de {kind}"
+                where = f"{label}:\n{url}\n{kind.capitalize()} desde: {', '.join(origins[:10])}\n\n"
+                desc = nav_neutral(f"{label} con patron spam '{pattern_found}': {url[:200]}") + nav_suffix(origins, kind)
+            else:
+                where = f"URL del sitemap:\n{url}\n\n"
+                desc = nav_neutral(f"URL del sitemap con patron spam '{pattern_found}': {url[:200]}")
+            threat = Threat(
+                threat_type="casino_pharma_adult",
+                description=desc,
+                code_snippet=(
+                    where
+                    + f"Patron detectado: '{pattern_found}'\n"
+                    + f"Categoria: {_classify_spam_pattern(pattern_found)}"
+                ),
+                url_found=url,
+                resource_url=url,
             )
+            if origins:
+                threat.extra_context["navigated_from"] = list(origins)
+            threats.append(threat)
             logger.debug(
                 "casino_pharma_adult URL: %s (patron: %s)", url[:100], pattern_found
             )
@@ -707,18 +742,33 @@ def analyze_html(
     spam_set = set(spam_domains or [])
     base_domain = _get_domain(site["url"])
 
-    # 1. Analizar URLs del sitio buscando patrones spam
-    all_urls = [
-        r.get("url") or r.get("redirect_url") or ""
-        for r in html_results
-        if r.get("url")
-    ]
-    spam_url_threats = detect_spam_urls(all_urls, site["url"])
+    # 1. Analizar URLs del sitio buscando patrones spam: la pedida (sitemap/crawl)
+    #    y, si la pagina llevo a otra (redireccion HTTP, JS o meta refresh), tambien el destino.
+    #    requested_url lo anade orchestrator._run_scraper y http_url scraper.js; los resultados
+    #    antiguos no los traen.
+    requested_docs = {doc_key(r["requested_url"]) for r in html_results if r.get("requested_url")}
+    all_urls, origin_of, seen_docs = [], {}, set()
+    for r in html_results:
+        req, fin, http = r.get("requested_url"), r.get("url"), r.get("http_url")
+        for u in (req, fin):
+            if u and doc_key(u) not in seen_docs:
+                seen_docs.add(doc_key(u))
+                all_urls.append(u)
+        if req and fin and doc_key(fin) not in requested_docs:
+            kind = "redirección" if http and doc_key(http) == doc_key(fin) else "navegación"
+            origins = origin_of.setdefault(fin, (kind, []))[1]
+            if req not in origins:
+                origins.append(req)
+    spam_url_threats = detect_spam_urls(all_urls, site["url"], origin_of)
     all_threats.extend(spam_url_threats)
     if spam_url_threats:
         logger.info("[%s] %d URLs con patron spam", site["name"], len(spam_url_threats))
 
-    # 2. Analizar el HTML de cada página
+    # 2. Analizar el HTML de cada página. Cada documento final se analiza una vez:
+    #    dos URL pedidas que navegan al mismo documento no duplican sus amenazas.
+    #    nav_by_doc: paginas del sitio que llevaron a cada documento de otro dominio.
+    nav_by_doc = navigation_by_doc(html_results, site["url"])
+    analyzed_docs = set()
     for i, result in enumerate(html_results, 1):
         if progress_cb:
             progress_cb(i, len(html_results))
@@ -729,6 +779,11 @@ def analyze_html(
         if error or not html:
             logger.debug("Sin HTML para analizar en %s: %s", url, error)
             continue
+        doc = doc_key(url)
+        if doc in analyzed_docs:
+            logger.debug("Documento ya analizado en esta auditoria: %s", url)
+            continue
+        analyzed_docs.add(doc)
 
         try:
             soup = BeautifulSoup(html, "html.parser")
@@ -736,8 +791,13 @@ def analyze_html(
             logger.warning("Error parseando HTML de %s: %s", url, e)
             continue
 
+        # Tras una navegacion por JS o meta refresh, los enlaces se miden contra el dominio del sitio.
+        # Si no, el documento es propio aunque venga de una redireccion HTTP a otro dominio (p. ej. la
+        # marca en otro TLD): sus enlaces a su propio dominio no son externos.
+        origins = nav_by_doc.get(doc) or []
+        own = {base_domain} if origins else {base_domain, _get_domain(url)}
         page_threats = []
-        page_threats.extend(detect_hidden_span_links(soup, url))
+        page_threats.extend(detect_hidden_span_links(soup, url, own_domains=own))
         page_threats.extend(detect_external_scripts(soup, url, spam_set, base_domain))
         page_threats.extend(detect_hidden_iframes(soup, url))
         page_threats.extend(detect_obfuscated_js(soup, url))
@@ -745,6 +805,14 @@ def analyze_html(
         page_threats.extend(
             detect_broken_internal_links(soup, url, base_domain, old_domains)
         )
+        # Las paginas del sitio que navegaron a este documento de otro dominio: url_found
+        # (el documento analizado) ya no las nombra. url_utils.nav_origins() las recupera.
+        # El texto del sitio no puede imitar ese sufijo (nav_neutral).
+        for t in page_threats:
+            t.description = nav_neutral(t.description)
+            if origins:
+                t.extra_context["navigated_from"] = list(origins)
+                t.description += nav_suffix(origins)
 
         if page_threats:
             logger.info("[%s] %d amenazas en %s", site["name"], len(page_threats), url)

@@ -31,6 +31,7 @@ from database import (
     init_db,
 )
 from audit_runner import start_site_audit
+from url_utils import get_host, host_matches, nav_more, nav_origins, nav_strip
 from audit_state import STATUS_ICON, normalize_status
 from risk_signals import signals_from_json
 from severity import SEVERITY_COLOR as SEV_COLOR, SEVERITY_ICON as SEV_ICON
@@ -67,14 +68,90 @@ def _extract_domain(url: str) -> str:
         return url
 
 
-def _interpret_threat(t: dict) -> dict:
+def _defang(url: str) -> str:
+    """URL de otro dominio, no clicable: hxxps://host[.]tld/…"""
+    return re.sub(r"^http", "hxxp", str(url or ""), flags=re.I).replace(".", "[.]")
+
+
+_MD_CHARS = {c: f"&#{ord(c)};" for c in "[]()!*_`~#|\\:$"}
+
+
+def _defang_text(text) -> str:
+    """Desarma lo que GFM convierte en enlace aunque llegue como entidad HTML: http(s)://, www., //host y
+    correos, en cualquier posición (para GFM, «_» antes de la URL es puntuación)."""
+    text = re.sub(r"(?i)http(s?)://", r"hxxp\1://", str(text or ""))
+    text = re.sub(r"(?i)www\.", "www[.]", text)
+    text = re.sub(r"(?<![:\w/])//([\w-]+(?:\.[\w-]+)+)", lambda m: "//" + m.group(1).replace(".", "[.]"), text)
+    return re.sub(r"@(?=[\w-]+\.\w)", "[@]", text)
+
+
+def _md_safe(text) -> str:
+    """Texto para HTML dentro de st.markdown, sin sintaxis de markdown (enlaces, imágenes, énfasis)."""
+    return "".join(_MD_CHARS.get(c) or _html.escape(c) for c in str(text or ""))
+
+
+def _html_text(text) -> str:
+    """Texto del sitio para HTML dentro de st.markdown: sin sintaxis de markdown, escapado como HTML y con las
+    URL desarmadas (Streamlit enlaza las URL de los nodos de texto ya decodificados)."""
+    return _md_safe(_defang_text(text))
+
+
+def _html_block(text) -> str:
+    """Texto del sitio para un <div> de st.markdown: _html_text y los saltos de línea como <br>. Una línea en
+    blanco cerraría el bloque HTML y el resto se interpretaría como markdown."""
+    return re.sub(r"\r\n|\r|\n", "<br>", _html_text(text))
+
+
+def _site_url(site_id) -> str:
+    try:
+        s = get_site(site_id)
+        return (s["url"] if s else "") or ""
+    except Exception:
+        return ""
+
+
+def _origins_text(t: dict, site_url: str) -> str:
+    """Páginas del sitio que llevaron al documento donde se halló la amenaza («A, B y 2 más»), o ''."""
+    desc = t.get("description", "") or ""
+    origins = nav_origins(desc, site_url, t.get("url_found") or "")
+    if not origins:
+        return ""
+    more = nav_more(desc)
+    return ", ".join(origins) + (f" y {more} más" if more else "")
+
+
+def _interpret_threat(t: dict, site_url: str = "") -> dict:
     """
     Convierte los campos técnicos de una amenaza en texto legible
     para las columnas Hallazgo y Detalle de la tabla de auditoría.
+    Si una página del sitio llevó al documento donde se halló (navegación
+    o redirección), el detalle lo indica.
 
     Returns:
         dict con claves: hallazgo, detalle, codigo
     """
+    origins = _origins_text(t, site_url)
+    # El origen se cita una sola vez: la interpretación base no ve el sufijo «(navegación desde …)», que
+    # además un recorte de la descripción dejaría a medias.
+    out = _interpret_threat_base({**t, "description": nav_strip(t.get("description"))} if origins else t)
+    if origins:
+        out["detalle"] = f"{out['detalle']} (página de origen: {origins})"
+    # Texto del sitio auditado: una línea en blanco sacaría el resto del code span de la vista Detalle.
+    out["detalle"] = re.sub(r"\s+", " ", out["detalle"] or "").strip()
+    return out
+
+
+def _page_label(t: dict, site_url: str = "") -> str:
+    """Página afectada: la del sitio que llevó a otro documento, seguida de ese documento (desarmado)."""
+    url = t.get("url_found") or ""
+    origins = _origins_text(t, site_url)
+    if origins and url:
+        offsite = site_url and not host_matches(get_host(url), get_host(site_url))
+        return f"{origins} → {_defang(url) if offsite else url}"
+    return url
+
+
+def _interpret_threat_base(t: dict) -> dict:
     ttype = t.get("threat_type", "")
     description = t.get("description", "")
     snippet = t.get("code_snippet", "") or ""
@@ -103,12 +180,22 @@ def _interpret_threat(t: dict) -> dict:
 
         return {"hallazgo": hallazgo, "detalle": detalle, "codigo": snippet[:300]}
 
+    # ── Destino con patrón spam (la página redirige o navega a él) ──
+    if ttype == "casino_pharma_adult" and description.startswith("Destino de "):
+        m_pat = re.search(r"patron spam '([^']+)'", description)
+        accion = "redirige" if description.startswith("Destino de redirección") else "navega"
+        hallazgo = f"La página {accion} a una URL con patrón spam"
+        detalle = (f"Patrón '{m_pat.group(1)}' en " if m_pat else "") + _defang(url_found)[:160]
+        return {"hallazgo": hallazgo, "detalle": detalle, "codigo": ""}
+
     # ── URL spam en sitemap ───────────────────────────────────
     if ttype == "casino_pharma_adult":
-        m_pat = re.search(r"Patron detectado: '([^']+)'", description)
-        m_cat = re.search(r"Categoria: (.+)$", description, re.MULTILINE)
+        # El patrón y la categoría salen del texto del analizador, que precede a la URL (texto del sitio). En
+        # las anomalías de Claude, el code_snippet es HTML del sitio: no se lee.
+        from analyzer import _classify_spam_pattern
+        m_pat = re.match(r"[^']*? patron spam '([^']+)'", description)
         patron = m_pat.group(1) if m_pat else ""
-        cat = m_cat.group(1).strip() if m_cat else "spam"
+        cat = _classify_spam_pattern(patron) if patron else "spam"
         hallazgo = f"URL indexada con contenido spam ({cat})"
         detalle = f"Patrón detectado: '{patron}'" if patron else description[:80]
         return {"hallazgo": hallazgo, "detalle": detalle, "codigo": ""}
@@ -461,13 +548,14 @@ def _render_threats_table(threats: list, site_id):
         unsafe_allow_html=True,
     )
 
+    site_url = _site_url(site_id)
     for _row in threats:
         t = dict(_row)
-        interp = _interpret_threat(dict(t))
+        interp = _interpret_threat(dict(t), site_url)
         sev = t["severity"]
         icon = SEV_ICON.get(sev, "")
         color = SEV_COLOR.get(sev, "#666")
-        url = t["url_found"] or "—"
+        url = _page_label(t, site_url) or "—"
         url_short = url.replace("https://", "").replace("http://", "")
         url_display = url_short[:55] + "…" if len(url_short) > 55 else url_short
         resolved = t.get("resolved", 0)
@@ -515,7 +603,7 @@ def _render_threats_table(threats: list, site_id):
         # Col 2 — Hallazgo
         with row[2]:
             st.markdown(
-                f"<span style='font-size:13px;color:#E2E8F0'>{_html.escape(interp['hallazgo'])}</span>",
+                f"<span style='font-size:13px;color:#E2E8F0'>{_html_text(interp['hallazgo'])}</span>",
                 unsafe_allow_html=True,
             )
 
@@ -523,23 +611,23 @@ def _render_threats_table(threats: list, site_id):
         with row[3]:
             st.markdown(
                 f"<code style='font-size:11px;background:#0F172A;color:#7DD3FC;"
-                f"padding:2px 6px;border-radius:4px;word-break:break-all'>{_html.escape(url_display)}</code>",
+                f"padding:2px 6px;border-radius:4px;word-break:break-all'>{_html_text(url_display)}</code>",
                 unsafe_allow_html=True,
             )
 
         # Col 4 — Detalle
         with row[4]:
             st.markdown(
-                f"<span style='font-size:12px;color:#CBD5E1'>{_html.escape(interp['detalle'])}</span>",
+                f"<span style='font-size:12px;color:#CBD5E1'>{_html_text(interp['detalle'])}</span>",
                 unsafe_allow_html=True,
             )
             if interp["codigo"]:
-                codigo_short = interp["codigo"][:70]
+                codigo_short = " ".join(interp["codigo"].split())[:70]
                 st.markdown(
                     f"<code style='font-size:10px;background:#0F172A;color:#93C5FD;"
                     f"padding:1px 5px;border-radius:3px;display:block;margin-top:4px;"
                     f"overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>"
-                    f"{_html.escape(codigo_short)}</code>",
+                    f"{_html_text(codigo_short)}</code>",
                     unsafe_allow_html=True,
                 )
 
@@ -572,7 +660,7 @@ def _render_threats_table(threats: list, site_id):
 
         # Código expandido bajo la fila
         if st.session_state.get(f"expand_{t['id']}") and interp["codigo"]:
-            safe_code = _html.escape(interp["codigo"][:600])
+            safe_code = _html_block(interp["codigo"][:600])
             st.markdown(
                 f"<div style='background:#0F172A;border:1px solid #334155;border-radius:6px;"
                 f"padding:10px 14px;font-family:monospace;font-size:11px;color:#7DD3FC;"
@@ -599,6 +687,7 @@ def _render_threats_detail(threats: list, site_id):
         st.session_state[sel_key] = set()
     selected = st.session_state[sel_key]
 
+    site_url = _site_url(site_id)
     for _row in threats:
         t = dict(_row)
         sev = t["severity"]
@@ -607,7 +696,7 @@ def _render_threats_detail(threats: list, site_id):
         label = THREAT_LABELS.get(t["threat_type"], t["threat_type"])
         resolved = t.get("resolved", 0)
         ignored = t.get("ignored", 0)
-        interp = _interpret_threat(dict(t))
+        interp = _interpret_threat(dict(t), site_url)
 
         prefix = "✅ " if resolved else ("🔕 " if ignored else "")
         with st.expander(
@@ -623,11 +712,13 @@ def _render_threats_detail(threats: list, site_id):
                     f"<span style='color:{color};font-weight:700'>{icon} {sev}</span>",
                     unsafe_allow_html=True,
                 )
-                st.markdown(f"**Hallazgo:** {interp['hallazgo']}")
-                st.markdown(f"**URL afectada:** `{t['url_found'] or '—'}`")
+                st.markdown(f"**Hallazgo:** {_html_text(interp['hallazgo'])}")
+                st.markdown(f"**URL afectada:** `{(_page_label(t, site_url) or '—').replace('`', chr(39))}`")
                 if t.get("resource_url"):
-                    st.markdown(f"**Recurso:** `{t['resource_url']}`")
-                st.markdown(f"**Detalle:** {interp['detalle']}")
+                    _res = " ".join(str(t["resource_url"]).split()).replace("`", chr(39))
+                    st.markdown(f"**Recurso:** `{_res}`")
+                # Texto del sitio auditado: en un code span no se autoenlaza ni se interpreta como markdown.
+                st.markdown(f"**Detalle:** `{interp['detalle'].replace('`', chr(39))}`")
                 _sigs = signals_from_json(t.get("signals"))
                 if _sigs:
                     st.markdown("**Por qué esta severidad:**")
@@ -638,7 +729,7 @@ def _render_threats_detail(threats: list, site_id):
 
                 if interp["codigo"]:
                     st.markdown("**Código sospechoso detectado:**")
-                    safe = _html.escape(interp["codigo"][:500])
+                    safe = _html_block(interp["codigo"][:500])
                     st.markdown(
                         f'<div class="code-snippet">{safe}</div>',
                         unsafe_allow_html=True,
