@@ -73,9 +73,11 @@ GLOBAL_DEFAULTS = {
 }
 
 SITE_DEFAULTS = {
+    # El informe detallado (versión 2) es el reporte de todas las campañas desde el 17-dic-2026: el correo, Teams y
+    # el dashboard lo muestran. Una campaña puede desactivarlo en Campañas → Informe detallado.
     "review": {
-        "enabled": False,
-        "wordpress": False,
+        "enabled": True,
+        "wordpress": True,
         "recent_posts_only": False,
         "lookback_days": 30,
         "blog_path": "",

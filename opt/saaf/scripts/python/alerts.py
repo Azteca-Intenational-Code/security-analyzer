@@ -224,7 +224,8 @@ def should_send_alert(severity: str) -> bool:
 
 
 def should_send_sms(severity: str) -> bool:
-    """Decide si enviar SMS según severidad y configuración."""
+    """El SMS se retiró el 17-dic-2026: ninguna amenaza se envía por SMS, sea cual sea SAAF_SMS_ENABLED."""
+    return False
     cfg = get_config()
     if cfg.get("sms_enabled") != "1":
         return False
@@ -255,7 +256,11 @@ def send_sms(to: str, body: str) -> bool:
         SAAF_TWILIO_AUTH_TOKEN    — Auth Token
         SAAF_TWILIO_FROM_NUMBER   — Número Twilio en E.164 (+1XXXXXXXXXX)
         SAAF_SMS_ENABLED          — "1" para activar
+
+    El SMS se retiró el 17-dic-2026: no se envía nada, tampoco desde la prueba manual de este módulo.
     """
+    logger.info("SMS retirado: no se envía el mensaje a %s", to)
+    return False
     cfg = get_config()
 
     if cfg.get("sms_enabled") != "1":

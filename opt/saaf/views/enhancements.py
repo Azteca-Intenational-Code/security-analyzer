@@ -936,7 +936,7 @@ def _tab_general(sites):
             _flash("success", "Configuración general guardada.")
             st.rerun()
     if alerts_sync.mode_of(g) != alerts_sync.OFF:
-        st.caption("El correo o SMS de una amenaza nueva lo envía el sistema original antes de este análisis, "
+        st.caption("El correo de una amenaza nueva lo envía el sistema original antes de este análisis, "
                    "así que esa primera notificación se manda igual. El efecto se ve en la pantalla desde ese "
                    "momento, y en las notificaciones de las auditorías siguientes.")
 

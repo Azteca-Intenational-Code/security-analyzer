@@ -6270,3 +6270,11 @@ def test_singular_counts_and_unconsulted_sources_read_correctly():
     assert "Google vía SerpApi · no consultado (Falta SAAF_SERPAPI_KEY)" in sources, sources
     assert ("Search Console (sc-domain:campaign.example.test) · no consultado (Credenciales de Google no disponibles)"
             in sources), sources
+
+
+@pytest.fixture(autouse=True)
+def _classic_report_by_default(monkeypatch):
+    """Estas pruebas modelan campañas con el reporte tradicional (el valor por defecto anterior al 17-dic-2026):
+    las que usan el informe detallado lo activan en su configuración."""
+    monkeypatch.setitem(config.SITE_DEFAULTS["review"], "enabled", False)
+    monkeypatch.setitem(config.SITE_DEFAULTS["review"], "wordpress", False)

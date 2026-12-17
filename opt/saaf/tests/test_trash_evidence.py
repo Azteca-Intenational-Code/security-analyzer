@@ -666,3 +666,12 @@ def test_the_detailed_report_does_not_count_a_hidden_guide_related_to_the_page()
     assert review_facts.analyze_review(site, [], obs, docs)["security"] == []
     docs["p1"]["title"] = "Kitchen cleaning"
     assert [row["resource"] for row in review_facts.analyze_review(site, [], obs, docs)["security"]] == [guide["url"]]
+
+
+def test_a_campaign_without_saved_settings_gets_the_detailed_report():
+    from enhancements import config
+    cfg = config.normalize_site_config(config._deep_merge(config.SITE_DEFAULTS, {"wp": {"enabled": False}}))
+    assert cfg["review"]["enabled"] is True and cfg["review"]["wordpress"] is True
+    # Una campaña que lo desactivó en el dashboard lo conserva desactivado
+    off = config.normalize_site_config(config._deep_merge(config.SITE_DEFAULTS, {"review": {"enabled": False}}))
+    assert off["review"]["enabled"] is False

@@ -326,6 +326,9 @@ class Env:
             patch.object(o, "send_threat_alert", self.alert),
             patch.object(o, "send_site_down_alert", self.down),
         ]
+        # Campañas con el reporte tradicional, el valor por defecto anterior al 17-dic-2026
+        from enhancements import config as enh_config
+        self.ps.append(patch.dict(enh_config.SITE_DEFAULTS["review"], {"enabled": False, "wordpress": False}))
         for p in self.ps:
             p.start()
         return self

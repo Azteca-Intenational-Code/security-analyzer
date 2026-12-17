@@ -7,7 +7,7 @@ Este archivo es la referencia compartida para trabajar con Codex, Claude y otros
 La rama `feature/informe-langgraph` incorpora este flujo al lanzar una auditoría normal desde el tablero o el scheduler. Las secciones históricas de esta guía describen el commit base de la revisión original.
 
 1. Instalar las dependencias del dashboard y del informe desde el venv del checkout. En este worktree se probó Python 3.11 y el manifiesto Node versionado.
-2. Abrir **Auditoría IA → Campañas → Informe detallado**, elegir la campaña y activar **Generar informe detallado**.
+2. Desde el 17-dic-2026 el informe detallado es el reporte de todas las campañas, con la lectura pública de WordPress (`config.SITE_DEFAULTS`). Una campaña sin esa sección guardada lo tiene activado. Para desactivarlo o ajustar el alcance, abrir **Auditoría IA → Campañas → Informe detallado**.
 3. Configurar el alcance. Para un caso como el ejemplo, usar una ventana de 30 días, lectura pública de WordPress, posts recientes, ruta `/blog/`, hasta 10 entradas visibles, páginas prioritarias con doble captura y rutas que deban vigilarse. Los límites de intentos de páginas y rutas vigiladas son independientes. La zona IANA, por ejemplo `America/Chicago`, se aplica a las fechas de evidencia.
 4. Ejecutar **Auditar ahora**. En **Auditoría IA → Reportes** aparecen la cobertura por tipo, las rutas y reintentos, las diferencias, las consultas a Google y la evidencia descargable. El correo muestra el informe completo y Teams muestra un resumen con la referencia al dashboard si esos canales están configurados.
 
@@ -555,6 +555,7 @@ Producción se actualizó con `desplegar` dos veces:
   - 39 archivos copiados; los 91 que pone el paquete coinciden con él.
   - El scheduler y el dashboard arrancaron sin tracebacks y siguieron en marcha a los 65 s.
   - La BD se respaldó con `quick_check` ok.
+- El 17-dic-2026 a las 15:53, con el informe detallado activado por defecto en todas las campañas y el SMS retirado: árbol `3d0a38733eeb`, paquete `fbf706b0914db8ff`, respaldo `~/saaf_backups/20261217-155317`. Copió 11 archivos y el scheduler y el dashboard arrancaron sin tracebacks.
 
 ### URL final del scraper
 
@@ -822,7 +823,7 @@ Get-Content opt/saaf/config/saaf.env | ForEach-Object {
 | `SAAF_AI_ERROR_FAILS_AUDIT` | Por defecto `1`; con `0` el fallo de IA base permite terminar con advertencias |
 | `SAAF_ENHANCEMENTS` | `0` desactiva las mejoras opcionales |
 | `SAAF_SECRETS_PATH`, `SAAF_SECRET_KEY` | Archivo y clave de cifrado de secretos de mejoras |
-| `SAAF_EMAIL_ENABLED`, `SAAF_SMTP_*`, `SAAF_SMS_ENABLED` | Canales base; revisar nombres exactos en `alerts.get_config()` |
+| `SAAF_EMAIL_ENABLED`, `SAAF_SMTP_*` | Correo de las alertas base; revisar nombres exactos en `alerts.get_config()`. El SMS se retiró el 17-dic-2026: `alerts.should_send_sms` y `send_sms` no envían nada, aunque `SAAF_SMS_ENABLED` valga 1 |
 | `SAAF_NETWORK_TIMEOUT` | Timeout para comunicaciones externas |
 | `SAAF_MAX_CRAWL_PAGES`, `SAAF_MAX_SITEMAP_URLS`, `SAAF_REQUEST_TIMEOUT`, `SAAF_CRAWL_DELAY` | Límites de crawling |
 | `SAAF_AUDIT_MAX_MINUTES`, `SAAF_AUDIT_STALE_MINUTES`, `SAAF_AUDIT_DEAD_GRACE_SECONDS` | Duración máxima y detección de ejecuciones abandonadas |

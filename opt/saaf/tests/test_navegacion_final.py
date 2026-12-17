@@ -899,3 +899,21 @@ def test_external_links_of_a_document_served_by_a_301_to_the_brand_are_own():
     assert own in out and spam in out and out[own]["pages"] == [BASE + "/js"]
     # También sin _as_origin_pages: el documento al que se llegó navegando no hace propio su dominio.
     assert own in lk.extract_external_links([navigated], BASE)
+
+
+def test_sms_is_retired_even_if_configured(monkeypatch):
+    import alerts
+    for key, value in {"SAAF_SMS_ENABLED": "1", "SAAF_SMS_CRITICAL_ONLY": "0",
+                       "SAAF_TWILIO_ACCOUNT_SID": "AC" + "0" * 32, "SAAF_TWILIO_AUTH_TOKEN": "x",
+                       "SAAF_TWILIO_FROM_NUMBER": "+15550000000", "SAAF_SMS_RECIPIENTS": "+573001234567"}.items():
+        monkeypatch.setenv(key, value)
+    assert alerts.should_send_sms("CRITICAL") is False and alerts.should_send_sms("HIGH") is False
+    assert alerts.send_sms("+573001234567", "prueba") is False
+
+
+@pytest.fixture(autouse=True)
+def _classic_report_by_default(monkeypatch):
+    """Estas pruebas modelan campañas con el reporte tradicional (el valor por defecto anterior al 17-dic-2026):
+    las que usan el informe detallado lo activan en su configuración."""
+    monkeypatch.setitem(config.SITE_DEFAULTS["review"], "enabled", False)
+    monkeypatch.setitem(config.SITE_DEFAULTS["review"], "wordpress", False)

@@ -590,3 +590,11 @@ def test_audit_stores_info_rows_without_alert_severity_or_ai(monkeypatch, test_d
     assert findings == 0
     assert all(t.severity == INFO for t in sent)
     assert db.get_audit(result["audit_id"])["site_id"] == sid
+
+
+@pytest.fixture(autouse=True)
+def _classic_report_by_default(monkeypatch):
+    """Estas pruebas modelan campañas con el reporte tradicional (el valor por defecto anterior al 17-dic-2026):
+    las que usan el informe detallado lo activan en su configuración."""
+    monkeypatch.setitem(config.SITE_DEFAULTS["review"], "enabled", False)
+    monkeypatch.setitem(config.SITE_DEFAULTS["review"], "wordpress", False)
