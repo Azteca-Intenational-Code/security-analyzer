@@ -12,7 +12,7 @@ http.createServer((req, res) => {
     if (req.method === "GET" && pathname === "/wp-json/wp/v2/posts") {
         const page = Number(searchParams.get("page"));
         if (![1, 2].includes(page) || searchParams.get("status") !== "publish"
-                || !searchParams.has("modified_after") || searchParams.get("orderby") !== "modified") {
+                || searchParams.has("modified_after") || searchParams.get("orderby") !== "modified") {
             return answer(res, 400, { code: "rest_invalid_param" });
         }
         return answer(res, 200, [{

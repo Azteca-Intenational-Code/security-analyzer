@@ -48,6 +48,12 @@ ACTIONS = {
         "sensitive": True,
         "help": "Sensible: siempre requiere autorización.",
     },
+    "replace_link": {
+        "label": "Sustituir enlace roto por una página parecida del sitio",
+        "sensitive": False,
+        "help": "Cambia solo la dirección del enlace; se guarda copia para revertir. Fuera de las acciones "
+                "permitidas, cada sustitución pide autorización.",
+    },
 }
 
 GLOBAL_DEFAULTS = {
@@ -116,8 +122,15 @@ SITE_DEFAULTS = {
         "base_url": "",
         "username": "",
         "auto_fix": False,            # corregir automaticamente (si confianza >= umbral)
+        "auto_fix_probable_links": False,
         "dry_run": True,              # simulacion: registra pero no cambia nada
         "allowed_actions": ["trash_post", "remove_link"],
+        # Proponer la sustitucion de enlaces internos rotos (404/410) por una pagina parecida del sitio.
+        # Automatica solo con auto_fix y "replace_link" en allowed_actions (no esta en la lista por defecto).
+        "replace_broken_links": False,
+    },
+    "quality": {
+        "broken_links": True,         # comprobar los enlaces de todas las paginas (internos y externos)
     },
 }
 
@@ -307,8 +320,11 @@ def normalize_site_config(cfg: dict) -> dict:
     w["base_url"] = (w.get("base_url") or "").strip().rstrip("/")
     w["username"] = (w.get("username") or "").strip()
     w["auto_fix"] = bool(w.get("auto_fix"))
+    w["auto_fix_probable_links"] = bool(w.get("auto_fix_probable_links"))
     w["dry_run"] = bool(w.get("dry_run", True))
     w["allowed_actions"] = [x for x in (w.get("allowed_actions") or []) if x in ACTIONS]
+    w["replace_broken_links"] = bool(w.get("replace_broken_links"))
+    cfg["quality"] = {"broken_links": bool((cfg.get("quality") or {}).get("broken_links", True))}
     cfg["review"] = normalize_review(cfg.get("review"))
     return cfg
 

@@ -16,9 +16,14 @@
 # presenta como alerta.
 # =============================================================
 
+import functools
+import logging
 import re
 
-from url_utils import idn_ascii, split_url, url_matches, is_public_suffix
+from url_utils import (idn_ascii, split_url, url_matches, is_public_suffix, _cut_query, _DOT, _DOTDOT,
+                       _SCHEME_COLON_RE, _SPECIAL_SCHEMES)
+
+logger = logging.getLogger(__name__)
 
 SCOPE_GLOBAL = "global"
 SCOPE_SITE = "site"
@@ -82,21 +87,9 @@ def validate_rule(scope, pattern, match_type=MATCH_URL, site_id=None):
         raise ValueError("El patrón contiene caracteres de control no permitidos.")
     
     if match_type == MATCH_URL:
-        if re.search(r"\s", p):
-            raise ValueError("Una URL o dominio no puede contener espacios.")
-        host, _path, _q = split_url(p)
-        # url_matches compara también la forma ASCII (UTS 46): «ｃｏ.uk» equivale a «co.uk»
-        ascii_host = idn_ascii(host) if host else host
-        if not host or "." not in host or "." not in ascii_host:
-            raise ValueError(
-                "Indica un dominio completo (por ejemplo 'google.com' o "
-                "'google.com/recaptcha/'), no solo una palabra."
-            )
-        if is_public_suffix(host) or is_public_suffix(ascii_host):
-            raise ValueError(
-                "Ese patrón es un sufijo público (permitiría dominios ajenos). "
-                "Indica un dominio concreto."
-            )
+        problem = _url_pattern_problem(p)
+        if problem:
+            raise ValueError(problem)
     
     elif match_type == MATCH_CONTAINS:
         core = re.sub(r"^(https?:)?//", "", p.lower()).replace("www.", "").strip("/. ")
@@ -129,6 +122,56 @@ def validate_rule(scope, pattern, match_type=MATCH_URL, site_id=None):
     return p, match_type, site_id
 
 
+def _url_pattern_problem(p: str):
+    """Motivo, apto para mostrar al usuario, por el que `p` no sirve como patrón de tipo URL; None si sirve.
+
+    url_matches lee el patrón como el navegador (url_utils.split_url): «\\» como «/», las barras de más tras
+    el esquema se ignoran, «.», «..» y %2e se resuelven y el % del host se decodifica. Un patrón escrito así
+    tendría otro alcance que el texto que se guarda y se muestra («cdn.com/npm/lib/..» cubriría todo /npm/):
+    se pide escribirlo en su forma normal."""
+    if re.search(r"\s", p):
+        return "Una URL o dominio no puede contener espacios."
+    host, _path, _q = split_url(p)
+    # url_matches compara también la forma ASCII (UTS 46): «ｃｏ.uk» equivale a «co.uk»
+    ascii_host = idn_ascii(host) if host else host
+    if not host or "." not in host or "." not in ascii_host:
+        return ("Indica un dominio completo (por ejemplo 'google.com' o "
+                "'google.com/recaptcha/'), no solo una palabra.")
+    if is_public_suffix(host) or is_public_suffix(ascii_host):
+        return ("Ese patrón es un sufijo público (permitiría dominios ajenos). "
+                "Indica un dominio concreto.")
+    if "\\" in p:
+        return "El patrón contiene «\\», que el navegador lee como «/». Escríbelo con «/»."
+    rest = p
+    m = _SCHEME_COLON_RE.match(p)
+    if m and m.group(1).lower() in _SPECIAL_SCHEMES:
+        rest = p[m.end():]
+        if not rest.startswith("//"):  # «https:dominio» o «https:/dominio»
+            return "Escribe el esquema con dos barras («https://dominio/ruta») o quítalo («dominio/ruta»)."
+    if rest.startswith("///"):
+        return "Escribe el esquema con dos barras («https://dominio/ruta») o quítalo («dominio/ruta»)."
+    head = _cut_query(rest[2:] if rest.startswith("//") else rest)[0]
+    authority, _, path = head.partition("/")
+    if "%" in authority.rpartition("@")[2]:
+        return "El dominio no puede llevar caracteres codificados con «%». Escríbelo sin codificar."
+    if any(seg.lower() in _DOT or seg.lower() in _DOTDOT for seg in path.split("/")):
+        return ("La ruta no puede contener segmentos «.» ni «..» (tampoco %2e): el navegador los resuelve. "
+                "Escribe la ruta resultante.")
+    return None
+
+
+@functools.lru_cache(maxsize=1024)
+def _url_rule_usable(pattern: str) -> bool:
+    """False, y un aviso en el log, si una regla URL guardada ya no pasaría validate_rule: un host sin punto, un
+    sufijo público o una forma que el navegador normaliza. Una regla antigua («bet.\\», «cdn.com/npm/lib/..»)
+    no puede ampliar así su alcance a todo un sufijo o a otra ruta."""
+    problem = _url_pattern_problem(pattern)
+    if problem:
+        logger.warning("Se ignora la regla de exclusión %r: %s", pattern, problem)
+        return False
+    return True
+
+
 def _get(rule, key, default=None):
     """Acceso uniforme a dict o sqlite3.Row."""
     try:
@@ -141,7 +184,8 @@ def _get(rule, key, default=None):
 def rule_matches(rule, resource_url, threat_type=None, site_id=None, _rx_cache=None) -> bool:
     """
     ¿La regla (dict/Row) permite este recurso para este sitio/tipo de amenaza?
-    No valida el patron: asume que se creo con validate_rule().
+    No valida el patron: asume que se creo con validate_rule(). Una regla URL guardada que hoy no lo
+    pasaría se ignora (_url_rule_usable).
     """
     if not resource_url:
         return False
@@ -159,7 +203,7 @@ def rule_matches(rule, resource_url, threat_type=None, site_id=None, _rx_cache=N
     pattern = _get(rule, "pattern", "")
     mtype = _get(rule, "match_type", MATCH_URL)
     if mtype == MATCH_URL:
-        return url_matches(resource_url, pattern)
+        return _url_rule_usable(str(pattern).strip()) and url_matches(resource_url, pattern)
     if mtype == MATCH_CONTAINS:
         return pattern.lower() in str(resource_url).lower()
     if mtype == MATCH_REGEX:

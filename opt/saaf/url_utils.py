@@ -22,8 +22,9 @@
 # =============================================================
 
 import functools
+import ipaddress
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 try:  # dependencia de requests; sin él, los hosts IDN solo coinciden escritos igual
     import idna as _uts46
@@ -51,33 +52,204 @@ def strip_www(host: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+# Lectura de URL como los navegadores (WHATWG). El HTML auditado es del sitio (dato no confiable): si Python
+# entiende otro host que Chromium, un recurso del atacante puede pasar por uno de confianza. Diferencias
+# que importan en http(s):
+#   - los tabuladores y saltos de línea se eliminan en cualquier posición, y los controles C0 y espacios
+#     de los extremos se recortan;
+#   - «\» equivale a «/» antes de «?» y «#»: «https://evil.tk\@cdn.com/x.js» carga evil.tk, no cdn.com;
+#   - el esquema no distingue mayúsculas y las barras que siguen a «https:» o «//» se ignoran
+#     («HTTPS:///evil.tk/x.js» carga evil.tk);
+#   - los segmentos «.», «..», «%2e» y «%2e%2e» de la ruta se resuelven;
+#   - el % del host se decodifica («evil%2Ebet» carga evil.bet), y un host que tras decodificarlo contiene un
+#     punto de código prohibido no se carga.
+_TAB_NL = {9: None, 10: None, 13: None}
+_C0_SPACE = "".join(map(chr, range(0x21)))
+_SCHEME_COLON_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):")
+_SPECIAL_SCHEMES = frozenset({"http", "https", "ws", "wss", "ftp"})
+_SLASHES = ("/", "\\")
+_DOT = frozenset({".", "%2e"})
+_DOTDOT = frozenset({"..", ".%2e", "%2e.", "%2e%2e"})
+# Puntos de código de dominio prohibidos (WHATWG), más U+FFFD: el % de un UTF-8 no válido
+_FORBIDDEN_HOST = frozenset(_C0_SPACE + "#/:<>?@[\\]^|%\x7f�")
+
+
+def _cut_query(u: str) -> tuple:
+    """(parte anterior a «?» o «#», resto)."""
+    i = min((j for j in (u.find("?"), u.find("#")) if j != -1), default=len(u))
+    return u[:i], u[i:]
+
+
+def _two_slashes(u: str) -> bool:
+    return u[:1] in _SLASHES and u[1:2] in _SLASHES
+
+
+def _with_authority(scheme: str, rest: str) -> str:
+    """«esquema://» + rest, con las barras iniciales de rest ignoradas y «\\» como «/» antes de «?» y «#»."""
+    head, tail = _cut_query(rest.lstrip("/\\"))
+    return f"{scheme}://{head.replace(chr(92), '/')}{tail}"
+
+
+def _remove_dot_segments(path: str) -> str:
+    """Resuelve «.», «..» y sus formas con %2e, como el estado de ruta de WHATWG."""
+    if not path:
+        return path
+    segs = path[1:].split("/") if path.startswith("/") else path.split("/")
+    out = []
+    for i, seg in enumerate(segs):
+        last = i == len(segs) - 1
+        low = seg.lower()
+        if low in _DOTDOT:
+            if out:
+                out.pop()
+            if last:
+                out.append("")
+        elif low in _DOT:
+            if last:
+                out.append("")
+        else:
+            out.append(seg)
+    return "/" + "/".join(out)
+
+
+def _dots_resolved(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    path = _remove_dot_segments(parts.path)
+    return parts._replace(path=path).geturl() if path != parts.path else url
+
+
+def _absolute(url: str) -> tuple:
+    """(url, True) con la ruta resuelta, o ('', False) sin host («https://»), con un espacio Unicode en el host
+    (UTS 46 lo convierte en un espacio, prohibido) o con un % que decodificado da un punto de código prohibido:
+    el navegador lo rechaza."""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return "", False
+    if not host or any(c.isspace() for c in host) or ("%" in host and not _pct_decoded_host(host)):
+        return "", False
+    return _dots_resolved(url), True
+
+
+def browser_ref(ref, base: str) -> tuple:
+    """(url, propia): la URL absoluta que pide un navegador para `ref` (un src o href) en un documento cuya
+    URL base es `base` (http o https), y si `ref` trae su propio host. `propia` es False en una referencia
+    relativa, que toma el host de `base`. url es '' si `ref` está vacío o no es http(s) (data:,
+    javascript:, blob:…). Nunca lanza una excepción: el src y el <base> son del sitio auditado."""
+    u = str(ref or "").translate(_TAB_NL).strip(_C0_SPACE)
+    try:
+        bscheme = urlsplit(base).scheme.lower() if base else ""
+    except ValueError:
+        bscheme = ""
+    m = _SCHEME_COLON_RE.match(u)
+    if m:
+        scheme = m.group(1).lower()
+        if scheme not in ("http", "https"):
+            return "", False
+        rest = u[m.end():]
+        # Con el mismo esquema que la base, «https:x» y «https:/x» son relativas (estado relative de WHATWG)
+        if scheme != bscheme or _two_slashes(rest):
+            return _absolute(_with_authority(scheme, rest))
+        if not rest:  # «https:» sola: el documento base, sin fragmento
+            return str(base).split("#", 1)[0], False
+        u = rest
+    elif bscheme in _SPECIAL_SCHEMES and _two_slashes(u):
+        return _absolute(_with_authority(bscheme, u))
+    if not u or bscheme not in ("http", "https"):
+        return "", False  # src vacío: el navegador no pide nada
+    head, tail = _cut_query(u)
+    # Aquí la referencia ya no tiene esquema ni autoridad. Con «./» delante, urljoin no lee «x:y» como un
+    # esquema ni « //host» (urlsplit quita el espacio inicial) como una autoridad: Chromium pide
+    # «/%20//host» del documento.
+    head = head.replace("\\", "/")
+    if head and not head.startswith("/"):
+        head = "./" + head
+    try:
+        url = _dots_resolved(urljoin(base, head + tail))
+    except ValueError:
+        return "", False
+    return (url, False) if url.lower().startswith(("http://", "https://")) else ("", False)
+
+
+def link_identity(href, base: str):
+    """Identidad de navegación de un enlace en un documento cuya base es `base`: (esquema, host ASCII,
+    puerto si no es el predeterminado, usuario, clave, ruta, query, fragmento). La ruta, la query y el
+    fragmento quedan codificados con %, así que el href escrito en el HTML («https://Casino.com») y el que
+    informa Chromium («https://casino.com/») dan la misma identidad. Conserva el puerto, la caja de la ruta,
+    la query y el fragmento. None si el enlace no lleva a una URL http(s) con host."""
+    url, _ = browser_ref(href, base)
+    try:
+        url.encode("utf-8")
+        parts = urlsplit(url)
+        if not parts.hostname:
+            return None
+        port = parts.port
+    except (UnicodeError, ValueError):
+        return None  # también un sustituto suelto («\ud800»), que un script puede escribir: no es una URL
+    if port == (443 if parts.scheme == "https" else 80):
+        port = None
+    # El host sin pasar a minúsculas (hostname usa str.lower, que da la sigma final «ς»), como en split_url.
+    host = parts.netloc.rpartition("@")[2]
+    if host.startswith("["):
+        host = _ipv6_host(host[1:host.find("]")])
+    else:
+        host = _ipv4_host(idn_ascii(unquote(host.partition(":")[0]).replace("Σ", "σ").lower()))
+    if not host:
+        return None  # una dirección IP que el navegador rechaza
+    # Un usuario o una clave vacíos («https://@host», «https://u:@host») no aparecen en la URL de Chromium, que
+    # codifica con % los caracteres del conjunto userinfo de WHATWG («@», «;», «=», espacios, no ASCII…).
+    return (parts.scheme, host, port, quote(parts.username or "", safe=_USERINFO_SAFE) or None,
+            quote(parts.password, safe=_USERINFO_SAFE) if parts.password else None,
+            quote(parts.path or "/", safe="/!$&'()*+,-.:;=@_%~"),
+            quote(parts.query, safe="/?!$&()*+,-.:;=@_%~"), quote(parts.fragment, safe="/?!$&'()*+,-.:;=@_%~"))
+
+
+def _pct_decoded_host(host: str) -> str:
+    """El host con el % decodificado (UTF-8), como el analizador de host WHATWG antes de IDNA, o '' si entonces
+    contiene un punto de código prohibido o un UTF-8 no válido: Chromium no carga esa URL."""
+    host = unquote(host, errors="replace")
+    if any(c in _FORBIDDEN_HOST for c in host):
+        return ""
+    return host.replace("Σ", "σ")  # como en split_url: UTS 46 y Chromium no aplican la sigma final
+
+
 def split_url(url) -> tuple:
     """
      Devuelve (host, path, query) normalizados: minusculas, sin puerto,
     sin 'www.', path con '/' inicial y sin '/' duplicados.
     Acepta URLs completas, protocolo-relativas ('//host/x') y patrones sin
     esquema ('google.com/recaptcha/'). Si no se puede interpretar: ('','','').
+    Interpreta host y ruta como los navegadores (ver browser_ref).
     """
     if url is None:
         return("", "", "")
-    u = str(url).strip().strip("'\"")
+    u = str(url).strip().translate(_TAB_NL).strip(_C0_SPACE).strip("'\"")
     if not u:
         return("", "", "")
-    if u.startswith("//"):
-        u = "https:" + u
+    m = _SCHEME_COLON_RE.match(u)
+    if m and m.group(1).lower() in _SPECIAL_SCHEMES:
+        u = _with_authority(m.group(1).lower(), u[m.end():])
+    elif _two_slashes(u):
+        u = _with_authority("https", u)
     elif not _SCHEME_RE.match(u):
-        u = "http://" + u
+        head, tail = _cut_query(u)
+        u = "http://" + head.replace("\\", "/") + tail
     if "Σ" in u:  # str.lower() aplica la sigma final (ς) al host; UTS 46 y Chromium usan siempre σ
         m = re.match(r"[^:/?#]+://[^/?#]*", u)
         if m:
             u = m.group(0).replace("Σ", "σ") + u[m.end():]
     try:
         parts = urlsplit(u)
-        host = (parts.hostname or "").lower().rstrip(".")
+        host = parts.hostname or ""
     except ValueError:
         return("", "", "")
-    host = strip_www(host)
-    path = re.sub(r"/{2,}", "/", parts.path or "/").lower()
+    if "%" in host and parts.scheme in _SPECIAL_SCHEMES:
+        host = _pct_decoded_host(host)
+    host = strip_www(host.lower().rstrip("."))
+    path = re.sub(r"/{2,}", "/", _remove_dot_segments(parts.path) or "/").lower()
     if not path.startswith("/"):
         path = "/" + path
     return (host, path, parts.query or "")
@@ -124,6 +296,80 @@ def is_public_suffix(host: str) -> bool:
         and len(labels[1]) == 2
     )
     
+
+_USERINFO_SAFE = "!$%&()*+,"  # Chromium escribe «'» como %27 en el usuario y la clave (new URL() no)
+
+
+def _ipv4_number(part):
+    """Una parte de una IPv4 como la lee el navegador: decimal, octal (0…) o hexadecimal (0x…). None si no lo es."""
+    if not part or not part.isascii():
+        return None
+    radix = 10
+    if part[:2] in ("0x", "0X"):
+        part, radix = part[2:], 16
+    elif len(part) > 1 and part[0] == "0":
+        part, radix = part[1:], 8
+    if not part:
+        return 0
+    if any(c not in "0123456789abcdef"[:radix] for c in part.lower()):
+        return None
+    if len(part.lstrip("0")) > 32:
+        return 1 << 32  # no cabe en una IPv4 (e int() no convierte más de 4 300 cifras decimales)
+    return int(part, radix)
+
+
+def _ipv4_host(host: str):
+    """El host como lo serializa el navegador (WHATWG): si termina en un número es una IPv4 («3232235777»,
+    «0x7f.1», «1.2.3.4.»), en decimal con puntos, o '' si no es válida. Los demás hosts quedan igual."""
+    parts = host.split(".")
+    if len(parts) > 1 and parts[-1] == "":
+        parts.pop()
+    last = parts[-1]
+    if not (last.isascii() and last.isdigit()) and _ipv4_number(last) is None:
+        return host  # no termina en un número: es un nombre de dominio
+    numbers = [_ipv4_number(part) for part in parts]
+    if (len(numbers) > 4 or None in numbers or any(n > 255 for n in numbers[:-1])
+            or numbers[-1] >= 256 ** (5 - len(numbers))):
+        return ""
+    value = numbers[-1] + sum(n * 256 ** (3 - i) for i, n in enumerate(numbers[:-1]))
+    return ".".join(str(value >> shift & 255) for shift in (24, 16, 8, 0))
+
+
+def _ipv6_host(host: str) -> str:
+    """Una IPv6 como la serializa el navegador: en minúsculas, sin ceros a la izquierda y con «::» en la primera
+    serie más larga de dos o más grupos a cero (también una IPv4 incrustada pasa a hexadecimal). '' si no es
+    válida."""
+    if "%" in host:
+        return ""
+    try:
+        value = int(ipaddress.IPv6Address(host))
+    except ValueError:
+        return ""
+    pieces = [value >> 16 * (7 - i) & 0xFFFF for i in range(8)]
+    best, size, i = None, 1, 0
+    while i < 8:
+        j = i
+        while j < 8 and pieces[j] == 0:
+            j += 1
+        if j - i > size:
+            best, size = i, j - i
+        i = max(j, i + 1)
+    text = [f"{piece:x}" for piece in pieces]
+    if best is None:
+        return ":".join(text)
+    return ":".join(text[:best]) + "::" + ":".join(text[best + size:])
+
+
+def stored_ref(raw: str, resolved: str) -> str:
+    """El recurso que la auditoría guarda para un src o href: tal cual si ya era absoluto (las claves de las
+    amenazas registradas no cambian, y split_url lo lee igual que browser_ref), «https:» + «//host…» como antes,
+    y la URL resuelta en los demás casos. La lista permitida se compara con esta forma."""
+    if raw.startswith(("http://", "https://")):
+        return raw
+    if raw.startswith("//"):
+        return "https:" + raw
+    return resolved
+
 
 def idn_ascii(host: str) -> str:
     """Host en forma ASCII (punycode), como lo informa Chromium para un dominio internacionalizado escrito en

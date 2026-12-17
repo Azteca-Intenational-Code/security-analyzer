@@ -131,9 +131,12 @@ CREATE TABLE IF NOT EXISTS enh_remediations (
     threshold INTEGER,
     message TEXT,
     backup TEXT,
+    written_sha256 TEXT,
     prev_status TEXT,
     decided_by TEXT,
-    decided_at TEXT
+    decided_at TEXT,
+    -- Sustitución de un enlace roto (replace_link): la URL que lo sustituye.
+    replacement_url TEXT
 );
 
 -- Alertas ORIGINALES que este paquete marco como omitidas (ignored=1) por
@@ -191,6 +194,12 @@ def ensure_schema():
         with get_conn() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.executescript(INDEXES_SQL)
+            conn.execute("BEGIN IMMEDIATE")
+            # Columnas opcionales añadidas después: las BD existentes las reciben vacías.
+            columns = {col[1] for col in conn.execute("PRAGMA table_info(enh_remediations)")}
+            for name in ("written_sha256", "replacement_url"):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE enh_remediations ADD COLUMN {name} TEXT")
         _ready.add(key)
 
 

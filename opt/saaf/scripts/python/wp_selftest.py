@@ -118,7 +118,8 @@ def main() -> int:
         good &= row(bad_host not in html2, "Después: el enlace inyectado YA NO está en la página pública")
         good &= row(f"Texto legítimo SAAF {tag}" in html2 and legit in html2, "Después: el contenido legítimo sigue intacto")
         raw = client.get_content("pages", p["id"])
-        good &= row(bad_host not in raw and "display:none" not in raw, "Después: el contenido editable está limpio")
+        good &= row(bad_host not in raw and "oferta casino" in raw and legit in raw,
+                    "Después: se retiró el vínculo y se conservaron el texto y el enlace legítimo")
         if res.get("backup"):
             client.set_content("pages", p["id"], res["backup"])
             _, html3 = client.fetch_public(url)

@@ -171,9 +171,19 @@ def _interpret_threat_base(t: dict) -> dict:
         )
         texto_str = m_texto.group(1) if m_texto else ""
 
-        # Clasificar por categoría del dominio
-        cat = _classify_domain(domain_str)
-        hallazgo = f"Spam links de {cat} inyectados en footer"
+        # Un organismo público o una guía relacionada con el tema (INFO, analyzer) no es spam inyectado. Se mira el
+        # comienzo de la descripción, que escribe el analizador: el texto del enlace (del sitio) va después.
+        benign = str(t.get("severity") or "").upper() == "INFO"
+        if benign and description.startswith("Link externo oculto a un dominio institucional"):
+            hallazgo = "Enlace oculto a un organismo público (no es spam)"
+        elif benign and description.startswith("Link externo a un dominio institucional"):
+            hallazgo = "Enlace a un organismo público (no es spam)"
+        elif benign and description.startswith("Link externo oculto relacionado con el tema de la página"):
+            hallazgo = "Enlace oculto a una guía relacionada con el tema (no es spam)"
+        else:
+            # Clasificar por categoría del dominio
+            cat = _classify_domain(domain_str)
+            hallazgo = f"Spam links de {cat} inyectados en footer"
         detalle = domain_str
         if texto_str:
             detalle += f' — texto: "{texto_str}"'

@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlparse
 
 import requests
 
-from url_utils import split_url
+from url_utils import browser_ref, split_url
 from .items import norm_page
 
 TIMEOUT = 15
@@ -59,6 +59,20 @@ def _same_page(a: str, b: str) -> bool:
 
 def is_front_page(site_url: str, page_url: str) -> bool:
     return _same_page(site_url, page_url) or split_url(page_url)[1] in ("", "/")
+
+
+# Un solo segmento con forma de código de idioma (en, es, fr, pt-br, zh-hans, es_mx, es-419): la portada de un
+# idioma en un sitio multilingüe (WPML, Polylang…), que también puede estar en otro idioma que el esperado. La
+# subetiqueta es una región (2 letras o 3 cifras) o una escritura conocida: /hk-slot/ o /id-judi/ no lo son.
+_LANGUAGE_CODE = re.compile(r"[a-z]{2}(?:[-_](?:[a-z]{2}|\d{3}|hans|hant|latn|cyrl|arab|deva|beng|thai|jpan|kore))?")
+
+
+def is_language_home(page_url: str) -> bool:
+    """¿La URL es la portada de un idioma (/en/, /pt-br, /es_mx/?x=1, con cualquier query)? Nunca va sola a la
+    papelera: solo con autorización y si su contenido muestra spam (remediation.decide y process_items). Aparte de
+    is_front_page, que también protege la retirada y la sustitución de enlaces."""
+    segments = [s for s in unquote(split_url(page_url)[1]).split("/") if s]
+    return len(segments) == 1 and bool(_LANGUAGE_CODE.fullmatch(segments[0].lower()))
 
 
 class WPClient:
@@ -288,6 +302,24 @@ class WPClient:
             return {"ok": True}
         raise WPError(self._err(r, "No se pudo guardar el contenido"), r.status_code)
 
+    def get_elementor(self, document_id: int) -> dict:
+        response = self._call("GET", f"/saaf/v1/elementor/{int(document_id)}")
+        if response.status_code == 404 and self._json(response).get("code") == "rest_no_route":
+            raise WPError("Instala el conector SAAF Elementor en este WordPress.", 404)
+        if response.status_code != 200:
+            raise WPError(self._err(response, "No se pudo leer el documento de Elementor"), response.status_code)
+        data = self._json(response)
+        if (data.get("id") != document_id or not isinstance(data.get("content"), str)
+                or not isinstance(data.get("type"), str)):
+            raise WPError("El conector devolvió un documento de Elementor no válido.")
+        return data
+
+    def set_elementor(self, document_id: int, expected_sha256: str, content: str) -> None:
+        response = self._call("POST", f"/saaf/v1/elementor/{int(document_id)}",
+                              json={"expected_sha256": expected_sha256, "content": content})
+        if response.status_code != 200:
+            raise WPError(self._err(response, "No se pudo guardar el documento de Elementor"), response.status_code)
+
     # ---------------------------------------------------------- verificacion en la pagina PUBLICA
     def fetch_public(self, url: str):
         """GET anonimo de la pagina publica saltandose cachés (parametro unico). -> (http_status, html)."""
@@ -325,7 +357,7 @@ class WPClient:
             if status >= 400:
                 last = {"ok": None, "detail": f"la página pública respondió HTTP {status}"}
                 continue
-            if public_references(html, resource_url):
+            if _public_references(html, resource_url, page_url):
                 last = {"ok": False, "detail": "el recurso sigue apareciendo en el HTML público (¿caché, tema, widget o plugin?)"}
                 continue
             missing = [h for h in keep_hrefs if h and h not in html]
@@ -347,7 +379,13 @@ _HIDDEN_WRAP_OPEN = re.compile(
     r"font-size\s*:\s*0|height\s*:\s*0|hidden)[^>]*>\s*$", re.I)
 
 
-def _res_matches(href: str, resource_url: str) -> bool:
+def _res_matches(href: str, resource_url: str, page_url: str = "") -> bool:
+    """¿El href o src lleva a `resource_url`? Con page_url, el href se resuelve como el navegador en esa página
+    (url_utils.browser_ref): en una página https, «https:/spam.com/x» es la ruta /spam.com/x del sitio."""
+    if page_url:
+        href, _ = browser_ref(href, page_url)
+        if not href:
+            return False
     h, p, _ = split_url(href)
     rh, rp, _ = split_url(resource_url)
     if not h or h != rh:
@@ -356,10 +394,10 @@ def _res_matches(href: str, resource_url: str) -> bool:
     return (not rp) or p == rp or p.startswith(rp + "/")
 
 
-def _remove(raw: str, rx, resource_url: str):
+def _remove(raw: str, rx, resource_url: str, page_url: str = ""):
     removed, out, last = 0, [], 0
     for m in rx.finditer(raw):
-        if _res_matches(m.group("href"), resource_url):
+        if _res_matches(m.group("href"), resource_url, page_url):
             out.append(raw[last:m.start()])
             last = m.end()
             removed += 1
@@ -379,15 +417,16 @@ def _remove(raw: str, rx, resource_url: str):
     return new, removed
 
 
-def strip_links(raw: str, resource_url: str):
-    """Quita los <a href> hacia `resource_url`. (nuevo_contenido, n_quitados)."""
-    return _remove(raw, _A_RE, resource_url)
+def strip_links(raw: str, resource_url: str, page_url: str = "", *, hidden: bool = False):
+    """Quita los vínculos a `resource_url` conservando su contenido (ver wp_links.unwrap_links)."""
+    from .wp_links import unwrap_links
+    return unwrap_links(raw, resource_url, page_url, hidden=hidden)
 
 
-def strip_code(raw: str, resource_url: str):
+def strip_code(raw: str, resource_url: str, page_url: str = ""):
     """Quita <script src> e <iframe src> hacia `resource_url`."""
-    new, n1 = _remove(raw, _SCRIPT_RE, resource_url)
-    new, n2 = _remove(new, _IFRAME_RE, resource_url)
+    new, n1 = _remove(raw, _SCRIPT_RE, resource_url, page_url)
+    new, n2 = _remove(new, _IFRAME_RE, resource_url, page_url)
     return new, n1 + n2
 
 
@@ -403,29 +442,34 @@ def extract_post_id(html: str):
 
 def public_references(html: str, resource_url: str) -> bool:
     """True si el HTML publico enlaza/carga `resource_url` (a, script o iframe)."""
+    return _public_references(html, resource_url)
+
+
+def _public_references(html: str, resource_url: str, page_url: str = "") -> bool:
+    """public_references(), con los href resueltos contra page_url (la página pública consultada) si se da."""
     if not resource_url:
         return False
     for rx in (_A_RE, _SCRIPT_RE, _IFRAME_RE):
         for m in rx.finditer(html or ""):
-            if _res_matches(m.group("href"), resource_url):
+            if _res_matches(m.group("href"), resource_url, page_url):
                 return True
     # etiquetas <link>/<img> o enlaces fuera de patron
     for m in re.finditer(r"(?:href|src)\s*=\s*([\"'])(.*?)\1", html or "", re.I | re.S):
-        if _res_matches(m.group(2), resource_url):
+        if _res_matches(m.group(2), resource_url, page_url):
             return True
     return False
 
 
-def kept_hrefs(raw: str, resource_url: str) -> list:
+def kept_hrefs(raw: str, resource_url: str, page_url: str = "") -> list:
     """href/src de a, script e iframe que NO apuntan a `resource_url` (lo legitimo que debe sobrevivir)."""
     out = []
     for rx in (_A_RE, _SCRIPT_RE, _IFRAME_RE):
-        out += [m.group("href") for m in rx.finditer(raw or "") if not _res_matches(m.group("href"), resource_url)]
+        out += [m.group("href") for m in rx.finditer(raw or "") if not _res_matches(m.group("href"), resource_url, page_url)]
     return out
 
 
-def legit_preserved(before: str, after: str, resource_url: str) -> tuple:
+def legit_preserved(before: str, after: str, resource_url: str, page_url: str = "") -> tuple:
     """(ok, faltantes): todo enlace/script/iframe que no es el retirado sigue en `after`."""
-    need, have = Counter(kept_hrefs(before, resource_url)), Counter(kept_hrefs(after, resource_url))
+    need, have = Counter(kept_hrefs(before, resource_url, page_url)), Counter(kept_hrefs(after, resource_url, page_url))
     missing = [h for h, n in need.items() if have.get(h, 0) < n]
     return (not missing), missing

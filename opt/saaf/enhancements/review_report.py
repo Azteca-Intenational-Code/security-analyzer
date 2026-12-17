@@ -61,7 +61,8 @@ KINDS = {"pages": ("Páginas", "página", "páginas", "f"), "posts": ("Posts", "
          "authors": ("Autores", "autor", "autores", "m"), "other": ("Otras URL", "URL", "URL", "f")}
 ZONES = {"header": "la cabecera", "navigation": "la navegación", "main": "el cuerpo", "footer": "el pie",
          "body": "la página", "title": "el título", "route": "la ruta", "redirect": "la redirección"}
-SIGNALS = {"watched_link": "Enlace a ruta vigilada", "known_spam": "Dominio de spam conocido"}
+SIGNALS = {"watched_link": "Enlace a ruta vigilada", "known_spam": "Dominio de spam conocido",
+           "probable_spam": "Destino con alta probabilidad de spam"}
 INDEX_STATES = {
     "URL is unknown to Google": "Google no la conoce", "Submitted and indexed": "indexada",
     "Crawled - currently not indexed": "rastreada, sin indexar",
@@ -104,11 +105,12 @@ DETAIL_PHRASES = {
                         "{n} enlaces cuyo texto no coincide con su destino"),
     "topic_mismatch": ("un texto que no coincide con su título", "{n} textos que no coinciden con su título"),
     "missing": ("un destino interno que no existe", "{n} destinos internos que no existen"),
+    "broken": ("un enlace roto", "{n} enlaces rotos"),
     "outside": ("un destino que redirige fuera del sitio", "{n} destinos que redirigen fuera del sitio"),
     "redirected": ("una redirección interna", "{n} redirecciones internas"),
 }
 # Orden de los destinos comprobados entre los detalles de las páginas (mismas unidades que EDITORIAL_RANK).
-TARGET_RANK = {"missing": 1, "outside": 2, "redirected": 5.5}
+TARGET_RANK = {"missing": 1, "broken": 1, "outside": 2, "redirected": 5.5}
 
 
 class Sub(str):
@@ -458,6 +460,20 @@ def _compact_targets(data):
             "missing_pages": pages("missing"), "redirected_pages": pages("redirected")}
 
 
+def _shared_links(security, limit=COMPACT_LIMIT):
+    """Destinos confirmados o probables que aparecen en más de una página, de más a menos páginas."""
+    groups = {}
+    for row in security:
+        if not (row.get("confirmed_link") or row.get("probable_link")):
+            continue
+        key = (row["resource"], row.get("region"), row.get("widget"), row.get("elementor_document"))
+        groups.setdefault(key, set()).add(row["page"])
+    return [{"resource": resource, "region": region, "widget": widget, "count": len(pages),
+             "pages": sorted(pages)[:5], "elementor_document": document}
+            for (resource, region, widget, document), pages in sorted(groups.items(), key=lambda item: -len(item[1]))
+            if len(pages) > 1][:limit]
+
+
 def compact(snapshot):
     """El reporte referencia la auditoría. La evidencia completa vive en su propia tabla."""
     observations = snapshot.get("observations") or []
@@ -478,7 +494,8 @@ def compact(snapshot):
         "coverage": snapshot.get("coverage") or {}, "scope": snapshot.get("scope") or {},
         "timezone": snapshot.get("timezone") or "UTC",
         "sitemaps": {key: value for key, value in (snapshot.get("sitemaps") or {}).items() if key != "entries"},
-        "wordpress": {key: value for key, value in (snapshot.get("wordpress") or {}).items() if key != "entries"},
+        "wordpress": {key: value for key, value in (snapshot.get("wordpress") or {}).items()
+                      if key not in ("entries", "inventory")},
         "blog": snapshot.get("blog") or {},
         "inspection": snapshot.get("inspection") or {"status": "not_configured", "results": []},
         "search": search,
@@ -491,6 +508,7 @@ def compact(snapshot):
                     for key, value in changes.items()},
         "changes_counts": {key: len(value) for key, value in changes.items() if isinstance(value, list)},
         "security": security[:COMPACT_LIMIT], "security_count": len(security),
+        "shared_links": _shared_links(security), "shared_links_count": len(_shared_links(security, None)),
         "editorial": editorial[:COMPACT_LIMIT], "editorial_count": len(editorial),
         "editorial_pages": editorial_pages, "editorial_pages_count": editorial_pages_count,
         "editorial_sitewide": editorial_sitewide, "editorial_sitewide_count": sitewide_count,
@@ -525,7 +543,17 @@ def _action_counts(facts):
     return (max(counts["APPLIED"], (rem.get("auto_applied") or 0) - noops),
             max(counts["DRY_RUN"], rem.get("dry_run") or 0),
             max(counts["PENDING_AUTHORIZATION"], rem.get("pending") or 0),
-            max(counts["FAILED"], rem.get("failed") or 0))
+            max(counts["FAILED"] + counts["STILL_PRESENT"] + counts["EDITED_UNVERIFIED"], rem.get("failed") or 0))
+
+
+def _failed_without_writing(facts, failed):
+    """Todas las fallidas del informe son retiradas o sustituciones de enlaces en FAILED, que no escriben nada
+    (WordPress rechazó la escritura o no se llegó a intentar; las que escribieron quedan EDITED_UNVERIFIED o
+    STILL_PRESENT), y la lista no está recortada. Una papelera FAILED pudo enviar la página a la papelera."""
+    actions = [a for a in (facts.get("remediation") or {}).get("actions") or [] if not a.get("noop")]
+    bad = [a for a in actions if a.get("status") in ("FAILED", "STILL_PRESENT", "EDITED_UNVERIFIED")]
+    return (len(bad) == failed
+            and all(a.get("status") == "FAILED" and a.get("action") in ("remove_link", "replace_link") for a in bad))
 
 
 def actions_sentence(facts):
@@ -536,6 +564,12 @@ def actions_sentence(facts):
     waiting = _plural(pending, "corrección", "correcciones") + " esperando tu autorización"
     if applied:
         text = f"Apliqué {_plural(applied, 'corrección', 'correcciones')} en WordPress (ver «Acciones en WordPress»)."
+    elif failed and _failed_without_writing(facts, failed):
+        # Todas las fallidas son FAILED sin copia de seguridad: WordPress no llegó a escribir nada.
+        text = (f"{_plural(failed, 'corrección falló', 'correcciones fallaron')} sin modificar el sitio "
+                "(ver «Acciones en WordPress»).")
+        if simulated:
+            text += f" Modo simulación: {_plural(simulated, 'corrección simulada', 'correcciones simuladas')}."
     elif failed:
         # Una corrección que falla en la comprobación pública puede haber escrito ya en WordPress.
         text = (f"{_plural(failed, 'corrección no se pudo confirmar', 'correcciones no se pudieron confirmar')} y "
@@ -1665,6 +1699,8 @@ def _quiet_line(review, changes, zone, ref_year):
     tail = f"desde el {since}; {_latest_text(timeline, zone, ref_year)}."
     wordpress = review.get("wordpress") or {}
     sources = [s for s in wordpress.get("sources") or [] if isinstance(s, dict)]
+    if any(s.get("undated") for s in sources):
+        return None
     # Los sitemaps solo prueban la ausencia de cambios si se leyeron enteros y cada URL trae fecha con hora.
     dated = timeline.get("undated_urls") == 0 and not (review.get("sitemaps") or {}).get("truncated")
     if not dated:
@@ -1694,15 +1730,22 @@ def _quiet_line(review, changes, zone, ref_year):
     if not unread:
         return f"{head}: ni los sitemaps ni WordPress muestran ediciones {tail}"
     names = {"posts": "posts", "pages": "páginas"}
-    found = sorted({str(s["http"]) for s in unread if isinstance(s.get("http"), int)})
+    found = sorted({str(s["http"]) for s in unread if _failed_http(s)})
     codes = f" (HTTP {_join(found)})" if found else ""
     text = f"{head}: los sitemaps no muestran ediciones {tail}"
     if not read:
         return text + f" No pude leer las fechas de WordPress{codes}."
     seen = _join(names.get(s.get("type"), str(s.get("type"))) for s in read)
     missing = _join(names.get(s.get("type"), str(s.get("type"))) + (
-        f" (HTTP {s['http']})" if isinstance(s.get("http"), int) else "") for s in unread)
+        f" (HTTP {s['http']})" if _failed_http(s) else "") for s in unread)
     return text + f" WordPress no registra ediciones de {seen} desde el {since}; no pude leer las fechas de {missing}."
+
+
+def _failed_http(source):
+    """El código HTTP de una lectura de WordPress que falló, si es un error. Con un 2xx falló la respuesta
+    (JSON no válido, otra cosa que una colección): citarlo haría pensar que se leyó."""
+    http = source.get("http")
+    return isinstance(http, int) and not isinstance(http, bool) and not 200 <= http < 300
 
 
 def _recent_line(review, changes, zone, ref_year):
@@ -1731,11 +1774,15 @@ def _wordpress_recent(wordpress, edits):
     'unavailable' no se leyó: se nombra con su código HTTP.
     """
     sources = [s for s in wordpress.get("sources") or [] if isinstance(s, dict)]
+    if any(s.get("undated") for s in sources):
+        recent = (f" WordPress registra al menos {_plural(edits, 'edición', 'ediciones')} en las últimas 24 horas."
+                  if edits else "")
+        return recent + " Faltan fechas de modificación en WordPress para completar el recuento."
     unread = [s for s in sources if s.get("status") == "unavailable"]
     read = [s for s in sources if s.get("status") in ("ok", "partial")]
 
     def codes(rows):
-        found = sorted({str(s["http"]) for s in rows if isinstance(s.get("http"), int)})
+        found = sorted({str(s["http"]) for s in rows if _failed_http(s)})
         return f" (HTTP {_join(found)})" if found else ""
 
     if not sources:
@@ -1801,6 +1848,21 @@ def _url_change_lines(review, changes):
     return lines
 
 
+def _wp_edit_day(day, zone, ref_year):
+    counts = day["counts"]
+    kinds = _kinds_text([(kind, counts[kind], False) for kind in ("pages", "posts") if counts.get(kind)], [])
+    verb = "se modificó" if sum(counts.values()) == 1 else "se modificaron"
+    return (f"El {_day(date.fromisoformat(day['date']), ref_year)} {verb} {kinds}. "
+            f"Última modificación {_moment(_utc(day['latest']), zone, ref_year)}.")
+
+
+def latest_wordpress_edit(facts):
+    review = facts.get("review") or {}
+    days = ((review.get("changes") or {}).get("wp_edit_days") or {}).get("days") or []
+    when = _reviewed_local(facts)
+    return _wp_edit_day(days[0], review.get("timezone") or "UTC", when.year if when else None) if days else ""
+
+
 def _change_lines(review, zone, ref_year, authors, safe_resource):
     changes = review.get("changes") or {}
     lines = []
@@ -1814,6 +1876,21 @@ def _change_lines(review, zone, ref_year, authors, safe_resource):
     lines.extend(_author_lines(review, changes, authors))
     previous_at = _utc(changes.get("previous_at"))
     lines.extend(_batch_line(item, zone, ref_year, previous_at, safe_resource) for item in _batches(changes))
+    edits = changes.get("wp_edit_days")
+    if edits is not None:
+        wp = review.get("wordpress") or {}
+        if edits["total"]:
+            count = _plural(edits["total"], "URL publicada con cambios", "URL publicadas con cambios")
+            window = _window_days(review, _window_start(review))
+            period = f" en los últimos {window} días" if window else ""
+            lines.append(f"WordPress registró {count}{period}. El recuento incluye las URL fuera de la captura.")
+            lines.extend(_wp_edit_day(day, zone, ref_year) for day in edits["days"])
+        if wp.get("status") != "ok" or any(s.get("undated") for s in wp.get("sources", [])):
+            lines.append("El recuento de WordPress es parcial. Faltan registros o fechas de modificación.")
+        elif not edits["total"] and not quiet:
+            window = _window_days(review, _window_start(review))
+            if window:
+                lines.append(f"WordPress no registra cambios en sus páginas ni entradas publicadas en los últimos {window} días.")
     if not quiet:
         lines.append(_recent_line(review, changes, zone, ref_year))
     lines.extend(_url_change_lines(review, changes))
@@ -2078,18 +2155,123 @@ STOPPED = {"rate_limited": "el sitio pidió esperar (HTTP 429 o 503 con Retry-Af
            "unreachable": "varios destinos seguidos no respondieron"}
 
 
+_NESTED_URL = re.compile(r"(?i)https?://[^\s«»()]+")
+
+
+_LOOSE_DOT = re.compile(r"(?<!\[)\.(?!\])")
+
+
+def _dots(host):
+    """Los puntos de un host como «[.]», sin tocar los que ya lo están."""
+    return _LOOSE_DOT.sub("[.]", host)
+
+
+def disarm_text(text) -> str:
+    """Última pasada sobre texto del sitio que se pinta en markdown, HTML o Teams: desarma en cualquier posición
+    (también tras «_» o una letra, que para GFM no impiden el enlace) http(s)://, www., //host y los correos, con
+    los puntos de su host. Es idempotente: lo ya desarmado no cambia."""
+    text = re.sub(r"(?i)h(?:tt|xx)p(s?)://([^\s/?#\\]*)", lambda m: f"hxxp{m.group(1).lower()}://{_dots(m.group(2))}",
+                  str(text or ""))
+    text = re.sub(r"(?i)www(?:\.|\[\.\])([\w-]+(?:(?:\.|\[\.\])[\w-]+)*)", lambda m: "www[.]" + _dots(m.group(1)),
+                  text)
+    text = re.sub(r"(?<![:\w/\]])//([\w-]+(?:\.[\w-]+)+)", lambda m: "//" + _dots(m.group(1)), text)
+    return re.sub(r"@([\w-]+(?:\.[\w-]+)+)", lambda m: "[@]" + _dots(m.group(1)), text)
+
+
+def _full_check(review):
+    """La comprobación de enlaces de todas las páginas (link_check), si se completó: sustituye a la de los
+    destinos internos fuera de los sitemaps para los enlaces rotos y las notas de lo no comprobado."""
+    full = review.get("broken_links")
+    return full if isinstance(full, dict) and full.get("status") in ("ok", "partial") else None
+
+
+def _broken_blocks(full, safe_resource, limit):
+    """«Enlaces rotos» de la comprobación completa (internos y externos), con el sustituto propuesto."""
+    path = lambda url: _inert(_label(url), safe_resource)  # noqa: E731
+    rows = [row for row in full.get("broken") or [] if isinstance(row, dict) and row.get("url")]
+    total = max(full.get("broken_count") or 0, len(rows))
+    blocks, notes = [], []
+
+    def describe(row):
+        # Un externo desarmado, también las URL que lleve dentro (una redirección en la query).
+        target = (path(row["url"]) if row.get("internal") else
+                  _NESTED_URL.sub(lambda m: safe_resource(m.group(0)), safe_resource(row["url"])))
+        why = f"HTTP {row['http']}" if row.get("http") else _inert(row.get("reason") or "no responde", safe_resource)
+        if row.get("hidden_only"):
+            why += ", oculto con CSS"
+        pages = [path(page) for page in row.get("pages") or [] if page]
+        count = max(row.get("page_count") or 0, len(pages))
+        where = (_listing(pages, count, 3) if pages else _plural(count, "página", "páginas"))
+        text = f"{target} ({why}), en {where}" if where else f"{target} ({why})"
+        suggestion = row.get("suggestion") if isinstance(row.get("suggestion"), dict) else {}
+        if suggestion.get("url"):
+            text += f"; sugerencia: {path(suggestion['url'])} ({suggestion.get('score', 0)} %)"
+        elif row.get("theme_only"):
+            text += "; está en el menú, la cabecera o el pie del tema: corregirlo a mano en WordPress"
+        return disarm_text(text)
+
+    if rows:
+        if total == 1:
+            lines = [f"Enlace roto: {describe(rows[0])}."]
+        else:
+            internal = sum(bool(row.get("internal")) for row in rows)
+            kinds = _join([_plural(full.get("internal_count", internal), "interno", "internos")
+                           if full.get("internal_count", internal) else "",
+                           _plural(full.get("external_count", len(rows) - internal), "externo", "externos")
+                           if full.get("external_count", len(rows) - internal) else ""])
+            lines = [f"Enlaces rotos: {total} destinos no existen" + (f" ({kinds})" if kinds else "") + ":"]
+            lines.extend(Sub(describe(row) + ".") for row in rows[:limit])
+            if total > min(limit, len(rows)):
+                lines.append(Sub(f"Y {total - min(limit, len(rows))} más en el dashboard."))
+        weight = sum(row.get("links") or 0 for row in rows)
+        hidden = sum(1 for row in rows if row.get("hidden_only"))
+        summary = _phrase("broken", total) + (f" ({hidden} oculto con CSS)" if hidden == 1 else
+                                              f" ({hidden} ocultos con CSS)" if hidden else "")
+        blocks.append(_block(TARGET_RANK["broken"], weight, lines, [
+            {"rank": TARGET_RANK["broken"], "weight": weight, "text": summary, "where": None}]))
+    if full.get("unverified"):
+        notes.append(f"No pude comprobar {_plural(full['unverified'], 'destino enlazado', 'destinos enlazados')} "
+                     "(el servidor no respondió o no permite la consulta); no es concluyente.")
+    if full.get("skipped"):
+        by = full.get("skipped_by") if isinstance(full.get("skipped_by"), dict) else {}
+        budget = (by.get("budget") or 0) + (by.get("deadline") or 0)
+        stopped = by.get("stopped") or 0
+        if not by or budget + stopped != full["skipped"]:
+            budget, stopped = full["skipped"], 0
+        of = (f"De {_plural(full.get('destinations') or 0, 'destino enlazado', 'destinos enlazados')} en "
+              f"{_plural(full.get('pages') or 0, 'página', 'páginas')}, ")
+        if budget:
+            notes.append(of + f"{_plural(budget, 'quedó', 'quedaron')} fuera del presupuesto de esta auditoría.")
+        if stopped:
+            notes.append(f"No comprobé {_plural(stopped, 'destino', 'destinos')} porque su servidor pidió esperar o "
+                         "dejó de responder.")
+    if full.get("pages_incomplete"):
+        notes.append(f"En {_plural(full['pages_incomplete'], 'página', 'páginas')} no pude leer todos los enlaces "
+                     "(demasiados, o sin tiempo); no es concluyente.")
+    return blocks, notes
+
+
 def _target_blocks(review, host, safe_resource, limit):
     """Bloques de los destinos internos comprobados (rotos y que redirigen) y las notas finales (sin comprobar,
     límite de la comprobación). Los que salen del sitio sin indicios van en «Qué revisé» (outside_lines) y los
-    que tienen indicios son señales de seguridad."""
+    que tienen indicios son señales de seguridad. Con la comprobación de todos los enlaces (link_check), los
+    rotos y lo no comprobado salen de ella, internos y externos."""
     data = review.get("internal_targets") or {}
+    full = _full_check(review)
+    # Con la comprobación completa, sus rotos sustituyen a los de internal_targets. Si quedó parcial (presupuesto,
+    # un host que pidió esperar), se conservan los 404 de internal_targets que ella no lista y sus notas.
+    complete = bool(full) and full.get("status") == "ok"
+    # Todos los rotos que vio la comprobación completa (broken_keys), no solo las filas que guarda el reporte.
+    listed = ({_target_key(row.get("url")) for row in (full or {}).get("broken") or [] if isinstance(row, dict)}
+              | {_target_key(key) for key in (full or {}).get("broken_keys") or [] if isinstance(key, str)})
     by_status = {}
     for status, row in _target_rows(review):
         by_status.setdefault(status, []).append(row)
     path = lambda url: _inert(_label(url), safe_resource)  # noqa: E731
     links = lambda group: sum(row.get("links") or 0 for row in group)  # noqa: E731
-    blocks, notes = [], []
-    missing = by_status.get("missing") or []
+    blocks, notes = _broken_blocks(full, safe_resource, limit) if full else ([], [])
+    missing = [] if complete else [row for row in by_status.get("missing") or []
+                                   if _target_key(row.get("url")) not in listed]
     if missing:
         if len(missing) == 1:
             row = missing[0]
@@ -2127,14 +2309,17 @@ def _target_blocks(review, host, safe_resource, limit):
     for row in unchecked:
         notes.append(f"{path(row['url'])} redirige ({row.get('http')}) a {_show(row.get('location'), host, safe_resource)} "
                      f"(no comprobé el destino final); {_linked_from(row, safe_resource)}.")
-    unverified = by_status.get("unverified") or []
+    # Con la comprobación completa, sus notas de lo no comprobado sustituyen a las de internal_targets.
+    unverified = [] if full else by_status.get("unverified") or []
     if unverified:
         codes = sorted({f"HTTP {row['http']}" if isinstance(row.get("http"), int) else "sin respuesta"
                         for row in unverified})
         notes.append(f"No pude comprobar {_plural(len(unverified), 'destino enlazado', 'destinos enlazados')} "
                      f"({_listing([path(row['url']) for row in unverified], len(unverified), 3)}: {_join(codes, 'o')}); "
                      "no es concluyente.")
-    if data.get("status") == "unavailable":
+    if full:
+        pass
+    elif data.get("status") == "unavailable":
         notes.append("No pude comprobar los destinos internos enlazados que no están en los sitemaps (falló la "
                      "comprobación); no es concluyente.")
     elif data.get("stopped"):
@@ -2271,11 +2456,27 @@ def _action_line(action, safe_resource):
         what = ("Moví a la papelera " if done else "Mover a la papelera ") + page
     elif kind == "remove_link":
         what = ("Quité el enlace a " if done else "Quitar el enlace a ") + f"{resource} en {page}"
+        if action.get("elementor_document"):
+            what += f" (documento Elementor #{action['elementor_document']})"
     elif kind == "remove_code":
         what = ("Quité código inyectado en " if done else "Quitar código inyectado en ") + page
+    elif kind == "replace_link":
+        broken = _inert(_label(action.get("resource")), safe_resource) or "un enlace roto"
+        new = _inert(_label(action.get("replacement")), safe_resource)
+        what = (("Sustituí el enlace roto a " if done else "Sustituir el enlace roto a ") + broken
+                + (f" por {new}" if new else "") + f" en {page}")
+        if action.get("elementor_document"):
+            what += f" (documento Elementor #{action['elementor_document']})"
     else:
         what = f"{kind} en {page}"
-    if status == "FAILED":
+    if kind in ("remove_link", "replace_link") and status in ("EDITED_UNVERIFIED", "STILL_PRESENT"):
+        state = ("editado, pendiente de verificación" if status == "EDITED_UNVERIFIED"
+                 else "editado, el enlace sigue presente en la página renderizada")
+    elif kind == "remove_link" and status == "APPLIED" and action.get("verified_render"):
+        state = "eliminado y verificado en Chromium"
+    elif kind == "replace_link" and status == "APPLIED" and action.get("verified_render"):
+        state = "sustituido y verificado en Chromium"
+    elif status == "FAILED":
         detail = " ".join(_inert(action.get("message"), safe_resource).split()).rstrip(". ")
         state = "falló: " + ((detail[:157].rstrip() + "…") if len(detail) > 160 else detail or "sin detalle")
     else:
@@ -2301,8 +2502,38 @@ def action_lines(facts, safe_resource, limit=8, max_chars=None):
     total = max(len(actions), sum(_action_counts(facts)))
     if actions and total > len(lines):
         lines.append(f"Y {total - len(lines)} más en SAAF → Autorizaciones.")
+        used += len(lines[-1]) + 1
     if not actions:
         lines.append(actions_sentence(facts))
+        used += len(lines[-1] or "") + 1
+    # Con max_chars (Teams), los enlaces repetidos comparten el presupuesto de las acciones.
+    review = facts.get("review") or {}
+    shared = [g for g in review.get("shared_links") or () if isinstance(g, dict)]
+    # La lista guardada está limitada: el total sale del recuento (los reportes anteriores no lo tienen).
+    total_shared = review.get("shared_links_count")
+    total_shared = total_shared if isinstance(total_shared, int) and total_shared >= len(shared) else len(shared)
+    omitted = total_shared - min(len(shared), limit)
+    for i, group in enumerate(shared[:limit]):
+        region = ZONES.get(group["region"], "el documento")
+        widget = group.get("widget")
+        origin = f" en el widget {widget}" if widget and re.fullmatch(r"[\w-]{1,64}", widget) else ""
+        document = group.get("elementor_document")
+        if isinstance(document, int):
+            origin = (f"{origin} del documento Elementor #{document}" if origin
+                      else f" en el documento Elementor #{document}")
+        examples = ", ".join(_inert(urlsplit(p).path or "/", safe_resource) for p in group["pages"])
+        advise = "Revisar ese widget." if origin else "Revisar si comparten una plantilla."
+        line = (f"El enlace a {safe_resource(group['resource'])} apareció en {region}{origin} "
+                f"en {group['count']} páginas ({examples}). {advise}")
+        if max_chars is not None and used + len(line) + 1 > max_chars:
+            omitted += len(shared[:limit]) - i
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if omitted:
+        where = "ver el informe completo" if max_chars is not None else "la lista completa está en la evidencia del dashboard"
+        lines.append(f"Y {_plural(omitted, 'enlace más que se repite', 'enlaces más que se repiten')} en varias "
+                     f"páginas: {where}.")
     wp = rem.get("wp")
     if isinstance(wp, dict):
         if not wp.get("enabled"):
@@ -2313,6 +2544,8 @@ def action_lines(facts, safe_resource, limit=8, max_chars=None):
             lines.append("Modo simulación activo.")
         else:
             lines.append("La corrección automática está activa para las acciones permitidas que no son sensibles.")
+        if wp.get("auto_fix") and wp.get("auto_fix_probable_links"):
+            lines.append("La retirada automática también evalúa destinos con alta probabilidad de spam.")
     return lines
 
 
@@ -2379,12 +2612,28 @@ def _source_lines(review, host, zone, safe_resource):
                                                          " · " + STATUS.get(blog.get("status"), "").lower()))
     for source in (review.get("wordpress") or {}).get("sources") or []:
         kind = {"posts": "posts", "pages": "páginas"}.get(source.get("type"), source.get("type"))
-        code = f" (HTTP {source['http']})" if source.get("http") and source.get("status") != "ok" else ""
+        # Una página posterior que falló: su HTTP, o «error de lectura» si no respondió o devolvió otra cosa (el
+        # HTTP guardado es entonces el 200 de la página anterior).
+        http, failed = source.get("http"), source.get("failed_page")
+        failure = f"HTTP {http}" if isinstance(http, int) and not 200 <= http < 300 else "error de lectura"
+        code = ""
+        if source.get("status") != "ok":
+            if isinstance(failed, int):
+                code = f" ({failure} en la página {failed})"
+            elif isinstance(http, int) and not 200 <= http < 300:
+                code = f" (HTTP {http})"
         # Cuántos registros de la ventana devolvió: con lectura parcial es un mínimo.
         seen = source.get("observed")
         window = ""
         if isinstance(seen, int) and source.get("status") in ("ok", "partial"):
             window = f" · {'al menos ' if source.get('status') == 'partial' else ''}{seen} en la ventana"
+        if source.get("truncated") and isinstance(source.get("published"), int):
+            # La ventana se leyó entera; el inventario de URL se detuvo en el límite de páginas de la API o en una
+            # página que falló.
+            if isinstance(failed, int):
+                window += f" · inventario incompleto: {source['published']} URL ({failure} en la página {failed})"
+            else:
+                window += f" · inventario limitado a {source['published']} URL"
         lines.append(f"WP REST API ({kind} por fecha de modificación) · {_status_word(source.get('status'))}"
                      f"{code}{window}")
     # Una fuente que no se llegó a consultar no se presenta como consultada: se dice el motivo guardado.

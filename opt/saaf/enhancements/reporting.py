@@ -1,8 +1,11 @@
 # =============================================================
 # SAAF Pro — enhancements/reporting.py
 # Construye el reporte final (punto 8): resumen cuantitativo + grupos +
-# enlaces externos + historial + pendientes + analisis global de IA, y lo
-# renderiza como texto, HTML (correo) y tarjeta adaptable (Teams).
+# enlaces externos + historial + pendientes, y lo renderiza como texto,
+# HTML (correo) y mensaje de Teams. El análisis global (report["analysis"])
+# se sigue generando, porque la IA puede elevar el estado del sitio y su
+# nota de error se muestra, pero su texto ya no se presenta: repetía lo
+# que dicen el resumen, los grupos y los enlaces externos.
 #
 # Las URLs de RECURSOS externos se muestran "desarmadas" (hxxps://dominio[.]com)
 # en correo y Teams para que nadie haga clic por accidente en spam/malware.
@@ -19,6 +22,7 @@ from database import to_local_str
 from . import history as hist
 from . import links as lk
 from . import review_report
+from .review_report import disarm_text
 from . import taxonomy as tx
 from .items import page_path, res_key
 from .review_facts import EXAMPLE_HOSTS, host_in as _host_in
@@ -237,7 +241,7 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
             "auto_fixed": sum(1 for m in members if m.get("rem_status") == "APPLIED"),
             "pending": sum(1 for m in members if m.get("rem_status") == "PENDING_AUTHORIZATION"),
             "dry_run": sum(1 for m in members if m.get("rem_status") == "DRY_RUN"),
-            "failed": sum(1 for m in members if m.get("rem_status") == "FAILED"),
+            "failed": sum(1 for m in members if m.get("rem_status") in ("FAILED", "EDITED_UNVERIFIED", "STILL_PRESENT")),
             "terms": [t for t, _ in term_count.most_common(6)],
             "hosts": [h for h, _ in host_count.most_common(4)],
             "code_notes": code_notes[:3],
@@ -277,7 +281,7 @@ def build_facts(site: dict, audit: dict, items: list, link_rows: list, link_summ
         "new": n(lambda i: i.get("lifecycle") == hist.NEW),
         "reopened": n(lambda i: i.get("lifecycle") == hist.REOPENED),
         "dry_run": n(lambda i: i.get("rem_status") == "DRY_RUN"),
-        "failed": n(lambda i: i.get("rem_status") == "FAILED"),
+        "failed": n(lambda i: i.get("rem_status") in ("FAILED", "EDITED_UNVERIFIED", "STILL_PRESENT")),
         "legit_resources": link_summary.get("legit", 0) + len(legit_items),
         "unverified": hist_result.get("unverified", 0),
     }
@@ -430,7 +434,7 @@ def _legacy_ext_sentence(facts):
 
 
 def _ext_sentence(facts, analysis_text=""):
-    """Frase de «Enlaces externos» del informe v2. Vacía si el análisis general ya la dice con las mismas cifras."""
+    """Frase de «Enlaces externos» del informe v2. Vacía si analysis_text ya la dice con las mismas cifras."""
     e = facts["external_links"]
     if not e["total"]:
         return ""
@@ -495,30 +499,206 @@ def _indicators(s: dict, first: bool = False) -> list:
     return [(lab, value(k)) for k, lab in SUMMARY_LINES] + [(lab, value(k)) for k, lab in EXTRA_LINES if s.get(k)]
 
 
-def _analysis_text(f: dict, an: dict) -> str:
-    """Texto del análisis general con los dominios externos desarmados (también en reportes ya guardados)."""
-    return defang_hosts(an.get("text") or "", f)
-
-
 def _legacy_status(g) -> str:
     """'Nuevo 2' (formato del reporte v1)."""
     return ", ".join(f"{hist.STATE_LABEL.get(k, k)} {v}" for k, v in (g.get("statuses") or {}).items() if k)
 
 
+def _site_text(text, f) -> str:
+    """Texto del sitio (el de un enlace, un término, un título): URL y dominios sueltos desarmados, salvo los propios
+    y los example.*."""
+    return _HOST_TOKEN.sub(lambda m: safe_host(m.group(1), f), defang_hosts(str(text or ""), f))
+
+
+BROKEN_SHOWN = 10  # enlaces rotos que se listan en el correo (el resto, en el dashboard)
+ACTION_WORDS = {"APPLIED": "sustituido", "DRY_RUN": "simulado", "PENDING_AUTHORIZATION": "pendiente de autorización",
+                "FAILED": "no se pudo sustituir", "EDITED_UNVERIFIED": "editado, pendiente de verificación",
+                "STILL_PRESENT": "el enlace roto sigue presente", "EXPIRED": "ya no aplica", "REJECTED": "rechazado",
+                "REVERTED": "revertido"}
+
+
+def _broken_target(row: dict, f: dict) -> str:
+    """El destino roto: la ruta si es del sitio, la URL desarmada si es externo. Las URL que lleve dentro (una
+    redirección en la query, por ejemplo) también salen desarmadas."""
+    return _bt(page_path(row.get("url")) if row.get("internal") else defang(row.get("url")), f)
+
+
+def _bt(text, f) -> str:
+    """Texto del sitio en «Enlaces rotos»: _site_text y, además, todo http(s)://, www., //host o correo que quede,
+    en cualquier posición (GFM y Teams enlazan también tras «_»)."""
+    return disarm_text(_site_text(text, f))
+
+
+def _site_path(url, f) -> str:
+    """Una página del sitio (la que contiene el enlace, el sustituto) para el texto, con sus URL desarmadas."""
+    return _bt(page_path(url) if str(url or "").startswith(("http://", "https://")) else url, f)
+
+
+def _broken_summary(b: dict) -> str:
+    """Frase inicial de «Enlaces rotos»: qué se revisó y cuántos están rotos."""
+    if b.get("status") == "unavailable":
+        return "No se pudo completar la comprobación de enlaces rotos en esta auditoría."
+    n = b.get("broken_count") or 0
+    head = (f"Revisé {_count(b.get('links') or 0, 'enlace', 'enlaces')} hacia "
+            f"{_count(b.get('destinations') or 0, 'destino', 'destinos')} en "
+            f"{_count(b.get('pages') or 0, 'página', 'páginas')}")
+    partial = b.get("status") == "partial" or b.get("pages_incomplete")
+    if not n:
+        s = head + (": no encontré ninguno roto, pero la comprobación no fue completa." if partial else
+                    ": ninguno está roto.")
+    else:
+        kinds = [x for x in (_count(b.get("internal_count") or 0, "interno", "internos") if b.get("internal_count") else "",
+                             _count(b.get("external_count") or 0, "externo", "externos") if b.get("external_count") else "") if x]
+        s = (head + f": {n} {'no existe' if n == 1 else 'no existen'}"
+             + (f" ({' y '.join(kinds)})" if kinds else "") + ".")
+    if b.get("unverified"):
+        s += f" Sin poder comprobar: {b['unverified']} (el servidor no respondió o no permite la consulta)."
+    s += _skipped_sentence(b)
+    if b.get("pages_incomplete"):
+        s += (f" En {_count(b['pages_incomplete'], 'página', 'páginas')} no pude leer todos los enlaces "
+              "(demasiados, o sin tiempo).")
+    if b.get("omitted"):
+        s += (f" No se piden {b['omitted']} (enlaces de acción del sitio, como iniciar sesión o añadir al carrito, "
+              "o direcciones no públicas).")
+    return s
+
+
+def _skipped_sentence(b: dict) -> str:
+    """Destinos que no se observaron: por el presupuesto de peticiones o de tiempo, o porque su servidor pidió
+    esperar o dejó de responder. Los reportes anteriores solo tienen el total."""
+    if not b.get("skipped"):
+        return ""
+    by = b.get("skipped_by") if isinstance(b.get("skipped_by"), dict) else {}
+    budget = (by.get("budget") or 0) + (by.get("deadline") or 0)
+    stopped = by.get("stopped") or 0
+    if not by or budget + stopped != b["skipped"]:
+        return f" Fuera del presupuesto de esta auditoría: {b['skipped']}."
+    parts = []
+    if budget:
+        parts.append(f" Fuera del presupuesto de esta auditoría: {budget}.")
+    if stopped:
+        parts.append(f" Sin comprobar porque su servidor pidió esperar o dejó de responder: {stopped}.")
+    return "".join(parts)
+
+
+def _broken_action_text(a: dict, f: dict) -> str:
+    word = ACTION_WORDS.get(a.get("status"), a.get("status") or "")
+    repl = f" por {_site_path(a['replacement'], f)}" if a.get("replacement") else ""
+    where = f" en {_site_path(a['page'], f)}" if a.get("page") else ""
+    return f"{word}{repl}{where}"
+
+
+def _broken_rows_text(b: dict, f: dict) -> list:
+    """Una línea por enlace roto, con dónde está, su texto y el sustituto propuesto o aplicado."""
+    L = []
+    for row in (b.get("broken") or [])[:BROKEN_SHOWN]:
+        why = f"HTTP {row['http']}" if row.get("http") else (row.get("reason") or "no responde")
+        pages = [_site_path(p, f) for p in row.get("pages") or []]
+        more = (row.get("page_count") or len(pages)) - len(pages[:3])
+        where = ", ".join(pages[:3]) + (f" y {more} más" if more > 0 else "")
+        line = f"   • {_broken_target(row, f)} ({_bt(why, f)}) — en {where or 'una página'}"
+        if row.get("anchors"):
+            line += " · texto «" + _bt(str(row["anchors"][0])[:80], f) + "»"
+        if row.get("hidden_only"):
+            line += " · oculto"
+        L.append(line)
+        sug = row.get("suggestion")
+        if sug and sug.get("url"):
+            L.append(f"     Sugerencia: {_site_path(sug['url'], f)} ({sug.get('score', 0)}%: "
+                     f"{_bt(sug.get('reason'), f)})")
+        elif row.get("theme_only"):
+            L.append("     Está en el menú, la cabecera o el pie del tema: corregirlo a mano en WordPress.")
+        elif row.get("internal") and not row.get("hidden_only"):
+            L.append("     Sin una página parecida clara en el sitio: revisar a mano.")
+        for a in row.get("actions") or []:
+            L.append("     Corrección: " + _broken_action_text(a, f))
+    rest = (b.get("broken_count") or 0) - min(len(b.get("broken") or []), BROKEN_SHOWN)
+    if rest > 0:
+        L.append(f"   • … y {rest} más (ver el dashboard)")
+    return L
+
+
+def _broken_text(f: dict) -> list:
+    b = f.get("broken_links")
+    if not b:
+        return []
+    L = ["", "ENLACES ROTOS", "-" * 40, _broken_summary(b)]
+    return L + _broken_rows_text(b, f)
+
+
+def _broken_html(f: dict) -> str:
+    b = f.get("broken_links")
+    if not b:
+        return ""
+    items = ""
+    for row in (b.get("broken") or [])[:BROKEN_SHOWN]:
+        why = f"HTTP {row['http']}" if row.get("http") else (row.get("reason") or "no responde")
+        pages = [_site_path(p, f) for p in row.get("pages") or []]
+        more = (row.get("page_count") or len(pages)) - len(pages[:3])
+        where = ", ".join(f"<code>{_e(p)}</code>" for p in pages[:3]) + (f" y {_e(more)} más" if more > 0 else "")
+        sub = []
+        if row.get("anchors"):
+            sub.append("Texto: «" + _e(_bt(str(row["anchors"][0])[:80], f)) + "»")
+        sug = row.get("suggestion")
+        if sug and sug.get("url"):
+            sub.append(f"Sugerencia: <code>{_e(_site_path(sug['url'], f))}</code> ({_e(sug.get('score', 0))}%: "
+                       f"{_e(_bt(sug.get('reason'), f))})")
+        elif row.get("theme_only"):
+            sub.append("Está en el menú, la cabecera o el pie del tema: corregirlo a mano en WordPress.")
+        elif row.get("internal") and not row.get("hidden_only"):
+            sub.append("Sin una página parecida clara en el sitio: revisar a mano.")
+        sub += ["Corrección: " + _e(_broken_action_text(a, f)) for a in row.get("actions") or []]
+        if row.get("hidden_only"):
+            sub.append("Oculto con CSS en todas sus copias.")
+        items += (f'<li style="margin:4px 0"><code>{_e(_broken_target(row, f))}</code> ({_e(_bt(why, f))}) — en '
+                  f'{where or "una página"}' + ("".join(f'<br><span style="color:#64748B;font-size:12px">{x}</span>'
+                                                         for x in sub)) + "</li>")
+    rest = (b.get("broken_count") or 0) - min(len(b.get("broken") or []), BROKEN_SHOWN)
+    if rest > 0:
+        items += f"<li>… y {_e(rest)} más (ver el dashboard)</li>"
+    return (f'<h3 style="margin:22px 0 6px">Enlaces rotos</h3><p>{_e(_broken_summary(b))}</p>'
+            + (f'<ul style="font-size:13px">{items}</ul>' if items else ""))
+
+
+def _broken_teams(f: dict) -> list:
+    """Teams: la frase de la comprobación y hasta tres enlaces rotos."""
+    b = f.get("broken_links")
+    if not b or (b.get("status") not in ("unavailable", "partial") and not b.get("broken_count")
+                 and not b.get("pages_incomplete")):
+        return []
+    L = ["", "Enlaces rotos", _broken_summary(b)]
+    clip = lambda text: text if len(text) <= TEAMS_RESOURCE_CHARS else text[:TEAMS_RESOURCE_CHARS - 1] + "…"  # noqa: E731
+    for row in (b.get("broken") or [])[:3]:
+        why = f"HTTP {row['http']}" if row.get("http") else (row.get("reason") or "no responde")
+        sug = row.get("suggestion") or {}
+        L.append(f"• {clip(_broken_target(row, f))} ({clip(_bt(why, f))})"
+                 + (f" → sugerencia {clip(_site_path(sug['url'], f))}" if sug.get("url") else ""))
+    if b.get("pending"):
+        L.append(f"⏳ {_count(b['pending'], 'sustitución pendiente', 'sustituciones pendientes')} de autorización.")
+    return L
+
+
+def _group_notes(g: dict, f: dict) -> list:
+    """Términos y huellas de código de un grupo. Antes solo los citaba el análisis general."""
+    out = []
+    if g.get("terms"):
+        out.append("   Términos encontrados: " + _site_text(", ".join(str(t) for t in g["terms"][:8]), f))
+    for note in (g.get("code_notes") or [])[:3]:
+        out.append("   Código: " + _site_text(note, f))
+    if g.get("same_pattern"):
+        out.append("   Comparten los mismos indicadores en varias páginas: probablemente una sola inyección.")
+    return out
+
+
 def _technical_text(f: dict, an: dict, narrative: bool = True) -> list:
-    """Contenido tradicional: resumen, análisis general, grupos, enlaces externos y pendientes.
+    """Contenido tradicional: resumen, grupos, enlaces externos y pendientes.
 
     narrative=False (reporte v1) conserva su formato; solo cambian el desarme de dominios y las etiquetas."""
     s = f["summary"]
     first = narrative and shown_first(f)
-    text = _analysis_text(f, an)
     L = ["", "RESUMEN", "-" * 40]
     for lab, value in _indicators(s, first):
         L.append(f"  {lab}: {value}")
-    L += ["", "ANÁLISIS GENERAL" + (" (IA)" if an.get("ai_used") else " (automático)"), "-" * 40, text]
-    if an.get("relationships"):
-        L.append("")
-        L += [f"  • {defang_hosts(r, f)}" for r in an["relationships"]]
     if f["groups"]:
         L += ["", "PROBLEMAS AGRUPADOS", "-" * 40]
         for i, g in enumerate(f["groups"], 1):
@@ -533,17 +713,19 @@ def _technical_text(f: dict, an: dict, narrative: bool = True) -> list:
                          f"confianza {g['confidence']}% · {g['severity']}")
             if st:
                 L.append(f"   Estado: {st}")
+            L += _group_notes(g, f)
             for e in g["examples"]:
                 res = f" → {defang(e['resource'])}" if e["resource"] else ""
                 act = {"APPLIED": " [corregido]", "PENDING_AUTHORIZATION": " [pendiente de autorización]",
-                       "DRY_RUN": " [simulado]", "FAILED": " [corrección fallida]"}.get(e["action"], "")
+                       "DRY_RUN": " [simulado]", "FAILED": " [corrección fallida]",
+                       "EDITED_UNVERIFIED": " [edición pendiente de verificación]",
+                       "STILL_PRESENT": " [el enlace sigue presente]"}.get(e["action"], "")
                 nav = f" (navega a {defang(e['landing'])})" if e.get("landing") else ""
                 L.append(f"   • {e['page']}{nav}{res} ({e['confidence']}%){act}")
-    ext = _ext_sentence(f, text) if narrative else _legacy_ext_sentence(f)
+    ext = _ext_sentence(f) if narrative else _legacy_ext_sentence(f)
     review_list = f["external_links"]["review_list"] if f["external_links"]["total"] else []
     unv = (f["external_links"].get("unverified_list") or []) if f["external_links"]["total"] else []
     if ext or (narrative and (review_list or unv)):
-        # Sin repetir la frase con las cifras si el análisis general ya la dice.
         L += ["", "ENLACES EXTERNOS", "-" * 40] + ([ext] if ext else [])
         for r in review_list:
             L.append(f"   • {defang(r['host'])} — {defang_hosts(r['reason'], f)}")
@@ -553,6 +735,7 @@ def _technical_text(f: dict, an: dict, narrative: bool = True) -> list:
                 L.append(f"   • {defang(r['host'])} — {r['links']} enlace(s)")
             if f["external_links"].get("unverified", 0) > 5:
                 L.append(f"   • … y {f['external_links']['unverified'] - 5} más (ver el dashboard)")
+    L += _broken_text(f)
     if f["pending"]:
         L += ["", "PENDIENTES DE AUTORIZACIÓN", "-" * 40]
         for p in f["pending"]:
@@ -639,13 +822,12 @@ def _review_html(report: dict) -> str:
 
 
 def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
-    """Contenido tradicional del correo: indicadores, análisis general, grupos, enlaces y pendientes.
+    """Contenido tradicional del correo: indicadores, grupos, enlaces y pendientes.
 
     aligned=True (informe v2) muestra los mismos indicadores y avisos que el texto: los adicionales que no son
     cero y «(ver el dashboard)»; el reporte v1 conserva su formato."""
     s = f["summary"]
     first = aligned and shown_first(f)
-    text = _analysis_text(f, an)
     if aligned:
         tiles_html = '<div style="margin:0 -3px">' + "".join(
             f'<div style="display:inline-block;vertical-align:top;margin:3px;padding:10px 14px;min-width:96px;'
@@ -674,6 +856,8 @@ def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
         st = _e(_statuses_text(g, first) if aligned else _legacy_status(g))
         # Sin estado no queda un <br><span> vacío bajo el rótulo.
         state = f'<br><span style="color:#64748B;font-size:12px">{st}</span>' if st else ""
+        state += "".join(f'<br><span style="color:#64748B;font-size:12px">{_e(note.strip())}</span>'
+                         for note in _group_notes(g, f))
         rows += (
             f'<tr><td style="padding:8px;border-bottom:1px solid #E2E8F0;vertical-align:top">'
             f'<b>{_e(g["label"])}</b>{state}</td>'
@@ -688,7 +872,7 @@ def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
         '<th style="padding:8px">Problema</th><th style="padding:8px">Elementos</th><th style="padding:8px">Confianza</th>'
         f'<th style="padding:8px">Ejemplos</th></tr>{rows}</table>'
     ) if rows else ""
-    ext = _ext_sentence(f, text) if aligned else _legacy_ext_sentence(f)
+    ext = _ext_sentence(f) if aligned else _legacy_ext_sentence(f)
     ext_html = ""
     review_list = f["external_links"]["review_list"] if f["external_links"]["total"] else []
     unv = (f["external_links"].get("unverified_list") or []) if f["external_links"]["total"] else []
@@ -713,12 +897,9 @@ def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
         pend_html = (f'<h3 style="margin:22px 0 6px">⏳ Pendientes de autorización</h3><ul>{li}</ul>'
                      f'<p style="font-size:12px;color:#64748B">Autoriza o rechaza desde el dashboard (🧠 Auditoría IA)'
                      + (f': {_e(dash)}' if dash else '.') + '</p>')
-    rel = "".join(f"<li>{_e(defang_hosts(r, f))}</li>" for r in an.get("relationships", []))
     note = f'<p style="font-size:12px;color:#94A3B8">Nota: {_e(an["error_human"])}</p>' if an.get("error_human") else ""
     return f"""{tiles_html}
-<h3 style="margin:22px 0 6px">Análisis general {'(IA)' if an.get('ai_used') else '(automático)'}</h3>
-<p style="line-height:1.5">{_e(text)}</p>{('<ul>' + rel + '</ul>') if rel else ''}
-{groups_html}{ext_html}{pend_html}{note}"""
+{groups_html}{ext_html}{_broken_html(f)}{pend_html}{note}"""
 
 
 # ------------------------------------------------------------------
@@ -726,7 +907,7 @@ def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
 # ------------------------------------------------------------------
 def teams_lines(report: dict) -> list:
     """Lineas del mensaje que se escribe en el chat de Teams (se envia con teams_browser)."""
-    f, an = report["facts"], report["analysis"]
+    f = report["facts"]
     if f.get("review"):
         return _review_teams_lines(report)
     s = f["summary"]
@@ -734,7 +915,6 @@ def teams_lines(report: dict) -> list:
          f"{STATE_LABEL[f['site_state']]} · Auditoría #{f['audit']['id']} · {_when(f)}", ""]
     for k, lab in SUMMARY_LINES:
         L.append(f"• {lab}: {s[k]}")
-    L += ["", "Análisis general" + (" (IA)" if an.get("ai_used") else ""), _analysis_text(f, an)[:1400]]
     if f["groups"]:
         L += ["", "Problemas agrupados"]
         for g in f["groups"][:8]:
@@ -743,6 +923,7 @@ def teams_lines(report: dict) -> list:
     ext = _legacy_ext_sentence(f)
     if ext:
         L += ["", ext]
+    L += _broken_teams(f)
     if f["pending"]:
         L += ["", f"⏳ {len(f['pending'])} elemento(s) pendientes de autorización. Revísalos en el dashboard (Auditoría IA)."]
     dash = os.environ.get("SAAF_DASHBOARD_URL", "")
@@ -788,7 +969,11 @@ def _review_teams_lines(report: dict) -> list:
     scope = [line for line in checked if line not in alerts]
     optional.append(["", "Qué revisé", *("• " + line for line in scope[:4])])
     if changes:
-        optional.append(["", changes_title, *("• " + line for line in changes[:3])])
+        selected_changes = list(changes[:3])
+        wordpress_edit = review_report.latest_wordpress_edit(f)
+        if wordpress_edit and wordpress_edit not in selected_changes:
+            selected_changes.append(wordpress_edit)
+        optional.append(["", changes_title, *("• " + line for line in selected_changes)])
     if details:
         optional.append(["", "Detalles menores (no son malware): "
                          + review_report.details_summary(review, _teams_resource)])

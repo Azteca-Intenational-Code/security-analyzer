@@ -15,7 +15,8 @@ from urllib.parse import urljoin, urlparse
 from xml.etree import ElementTree
 
 import requests
-from bs4 import BeautifulSoup
+
+from analyzer import parse_html
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +272,7 @@ def crawl_homepage(
             continue
 
         try:
-            soup = BeautifulSoup(resp.text, "html.parser")
+            soup = parse_html(resp.text)  # como la auditoría: una sección marcada no corta el rastreo
             for tag in soup.find_all("a", href=True):
                 if len(queue) >= MAX_QUEUE_SIZE:
                     break

@@ -16,9 +16,9 @@
 
 import re
 
-from bs4 import BeautifulSoup
+from analyzer import parse_html
 
-from url_utils import split_url, registrable_domain, get_host, navigation_origin
+from url_utils import browser_ref, registrable_domain, get_host, navigation_origin
 
 from . import taxonomy as tx
 from .items import res_key
@@ -38,19 +38,28 @@ TRUSTED_DOMAINS = {
     "yelp.com", "bbb.org", "trustpilot.com", "angi.com", "houzz.com", "nextdoor.com",
     "schema.org", "w3.org", "mozilla.org", "creativecommons.org",
 }
-_GOV_EDU_RE = re.compile(r"(^|\.)(gov|edu|mil|gob|gouv|int)(\.[a-z]{2})?$")
 
 
 def _is_trusted(reg: str) -> bool:
-    return reg in TRUSTED_DOMAINS or bool(_GOV_EDU_RE.search(reg))
+    """Plataforma conocida u organismo de gobierno, educativo o internacional (risk_signals.institutional_domain,
+    sobre el host: el dominio registrable conserva su sufijo .gov, .gob.mx, gc.ca…). La lista de spam se comprueba
+    aparte (hard_bad)."""
+    from risk_signals import institutional_domain
+
+    return reg in TRUSTED_DOMAINS or institutional_domain(reg)
 
 
-def extract_external_links(html_results: list, site_url: str, old_domains=None) -> dict:
+def extract_external_links(html_results: list, site_url: str, old_domains=None, niche: str = "") -> dict:
     """
     {dominio_registrable: info} con los enlaces <a href> a dominios ajenos al sitio.
     No toma en cuenta los dominios antiguos del sitio (los cubre otro detector).
+    hidden_count cuenta los enlaces ocultos que el núcleo trata como posible spam: no los de un organismo público
+    (risk_signals.institutional_exempt) ni los de una guía relacionada con el tema de la página
+    (analyzer._related_guide), que analyzer.detect_hidden_span_links deja en INFO.
     """
-    from analyzer import _is_hidden_or_ancestor_hidden  # import perezoso
+    from analyzer import (_is_hidden_or_ancestor_hidden, _link_texts, _page_topic, _related_guide, doc_key,
+                          document_base)
+    from risk_signals import institutional_exempt
 
     site_reg = registrable_domain(get_host(site_url))
     old = {registrable_domain(d.strip().lower()) for d in (old_domains or []) if d and d.strip()}
@@ -65,17 +74,17 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None) 
         doc_reg = registrable_domain(get_host(page)) if not navigation_origin(res, site_url) else ""
         own = {r for r in (site_reg, doc_reg) if r}
         try:
-            soup = BeautifulSoup(html, "html.parser")
+            soup = parse_html(html)
         except Exception:
             continue
+        document = res.get("document_url") or page
+        base = document_base(soup, document)
+        current = doc_key(document)
+        topic = None
         for a in soup.find_all("a", href=True):
-            href = (a.get("href") or "").strip()
-            if not href.startswith(("http://", "https://", "//")):
-                continue
-            if href.startswith("//"):
-                href = "https:" + href
+            href, _ = browser_ref(a.get("href"), base)
             host = get_host(href)
-            if not host:
+            if not host or doc_key(href) == current:
                 continue
             reg = registrable_domain(host)
             if not reg or reg in own or reg in old:
@@ -95,7 +104,12 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None) 
                 info["anchors"].append(text)
             try:
                 if _is_hidden_or_ancestor_hidden(a):
-                    info["hidden_count"] += 1
+                    texts = [_link_texts(a)]
+                    if not institutional_exempt(href, texts, hidden=True):
+                        if topic is None:
+                            topic = _page_topic(soup, niche)
+                        if not _related_guide(href, href, texts, topic):
+                            info["hidden_count"] += 1
             except Exception:
                 pass
     return out
@@ -141,9 +155,13 @@ def heuristic_verdicts(domains: dict, niche: str = "", spam_domains=None, site_u
                 bits.append("indicadores: " + ", ".join(sorted(terms)[:4]))
             bits += [s.label for s in strong[:2]]
             reason = "; ".join(bits) or "señales de riesgo"
-        elif info["hidden_count"] and not trusted:
+        elif info["hidden_count"] and reg not in TRUSTED_DOMAINS:
+            # hidden_count solo cuenta los ocultos que el núcleo trata como posible spam: a un organismo público,
+            # ocultos con palabras de spam o con una redirección abierta (SEO parásito en un organismo comprometido)
             verdict, p = "review", 0.6
-            reason = f"{info['hidden_count']} enlace(s) oculto(s) con CSS hacia un dominio no reconocido"
+            reason = (f"{info['hidden_count']} enlace(s) oculto(s) con CSS con palabras de spam o una redirección"
+                      if trusted else
+                      f"{info['hidden_count']} enlace(s) oculto(s) con CSS hacia un dominio no reconocido")
         elif trusted:
             p = 0.9
             reason = "dominio institucional o plataforma conocida"

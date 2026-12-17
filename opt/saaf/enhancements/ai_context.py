@@ -250,6 +250,10 @@ def classify_with_ai(site: dict, site_cfg: dict, expected_langs: list, items: li
         for m in c["_members"]:
             if conf is not None:
                 itm.combine_with_ai(m, cat, conf)
+            # Veto, nunca autorización: una página que la IA considera legítima no va sola a la papelera
+            # (remediation.decide). Vale para cualquier tipo; «legit» (abajo) solo para los elegibles.
+            if legit:
+                m["ai_legit_vote"] = True
             # "legitimo" solo para tipos elegibles, sin senales fuertes ni dominio spam
             if legit and m["threat_type"] in itm.LEGIT_ELIGIBLE_TYPES and not m.get("corroborated") \
                     and (conf or 0) >= 70:

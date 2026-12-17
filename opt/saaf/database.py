@@ -954,6 +954,23 @@ def request_cancel_audits(site_id=None, cycle_log_id=None, audit_id=None) -> int
     return n
 
 
+def touch_cycle_queue(audit_id) -> int:
+    """
+    Latido de las auditorias en cola (PENDING) del ciclo de `audit_id` mientras esa auditoria, ya cerrada, sigue
+    en su postproceso (IA, correcciones, enlaces rotos, reportes). Sin el, el vigilante podria cerrar la cola
+    por inactividad. No toca las que tienen la cancelacion pedida. Devuelve cuantas actualizo.
+    """
+    with get_conn() as conn:
+        row = conn.execute("SELECT cycle_log_id FROM audits WHERE id=?", (audit_id,)).fetchone()
+        if not row or row["cycle_log_id"] is None:
+            return 0
+        cur = conn.execute(
+            "UPDATE audits SET last_activity_at=? WHERE cycle_log_id=? AND status='PENDING' AND cancel_requested=0",
+            (_now_iso(), row["cycle_log_id"]),
+        )
+        return cur.rowcount
+
+
 def reap_stale_audits(stale_minutes=None, dead_grace_seconds=None, now=None) -> list:
     """
     Vigilante: cierra auditorias que quedaron PENDING/RUNNING pero ya no se

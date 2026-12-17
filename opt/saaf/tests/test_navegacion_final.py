@@ -226,6 +226,7 @@ def test_db(monkeypatch, tmp_path):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "nav.db")
     monkeypatch.setattr(store, "DB_PATH", db.DB_PATH)
     monkeypatch.delenv("SAAF_ENHANCEMENTS", raising=False)
+    monkeypatch.setenv("SAAF_LINK_CHECK", "0")  # la comprobación de enlaces haría peticiones reales
     store.reset_cache()
     db.init_db()
     config.set_global(ai_enabled=False)

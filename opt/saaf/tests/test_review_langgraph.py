@@ -2,12 +2,14 @@
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import html
 import json
 import os
 from pathlib import Path
 import re
 import sys
-from urllib.parse import urlsplit
+import time
+from urllib.parse import quote, urlsplit
 
 import pytest
 import requests
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import database as db
 from enhancements import ai_context, config, distribution, pipeline, reporting, review_graph, review_sources, store
-from enhancements import review_facts, review_report
+from enhancements import review_facts, review_report, wp_links
 
 BASE = "https://campaign.example.test"
 NOW = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
@@ -130,6 +132,14 @@ def link(href, label="", *, hidden="", region="main", post_link=False):
             "region": region, "post_link": post_link}
 
 
+def plain(url):
+    """La URL sin el parámetro anti-caché de las capturas de verificación (wp_links.VERIFY_PARAM)."""
+    head, sep, fragment = url.partition("#")
+    path, question, query = head.partition("?")
+    kept = [part for part in query.split("&") if part and not part.startswith("saaf_verify=")]
+    return path + ("?" + "&".join(kept) if kept else "") + sep + fragment
+
+
 class Campaign:
     def __init__(self):
         self.second = False
@@ -216,6 +226,8 @@ def test_db(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "DB_PATH", db.DB_PATH)
     monkeypatch.setenv("SAAF_LOG_DIR", str(tmp_path))
     monkeypatch.delenv("SAAF_ENHANCEMENTS", raising=False)
+    # La comprobación de enlaces rotos hace peticiones reales: las pruebas que la usan la simulan.
+    monkeypatch.setenv("SAAF_LINK_CHECK", "0")
     store.reset_cache()
     db.init_db()
     config.set_global(ai_enabled=False)
@@ -341,7 +353,7 @@ def test_example_coverage_diff_and_channels(monkeypatch, test_db):
     html = reporting.render_html(report)
     marks = [VERDICT, "<h3", ">Qué revisé</h3>", ">Cambios respecto a la revisión anterior (4 de diciembre)</h3>",
              ">Detalles menores (no son malware)</h3>", ">Acciones en WordPress</h3>", ">Fuentes</h3>",
-             ">Detalle técnico</h3>", "Análisis general"]
+             ">Detalle técnico</h3>"]
     assert [html.index(mark) for mark in marks] == sorted(html.index(mark) for mark in marks)
     assert "<li style=\"margin:3px 0\">Páginas: las 74 de page-sitemap. Todas cargaron, algunas después de reintentar.</li>" in html
     assert "#16A34A" in html.split(VERDICT)[0]
@@ -437,6 +449,3261 @@ def test_second_priority_capture_is_also_evidence(monkeypatch, test_db):
     assert snapshot["security"][0]["attempt"] == 2
     assert snapshot["security"][0]["hidden"] == "display"
     assert all(r["outcome"] == "deferred" and not r["attempts"] for r in snapshot["observations"][2:])
+
+
+@pytest.mark.parametrize("outcome", ["verified", "still_present", "unavailable", "widget", "dry_run"])
+def test_confirmed_destination_to_wordpress_and_report(monkeypatch, test_db, outcome):
+    from enhancements import remediation as rem
+
+    campaign = Campaign()
+    o, sid = _enable(monkeypatch, campaign)
+    page, resource = BASE + "/fence-service/", "https://blocked.invalid/Ref?q=1"
+    db.add_spam_domain("blocked.invalid")
+    cfg = config.get_site_config(sid)
+    cfg["review"]["max_urls"] = 2
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=outcome == "dry_run")
+    config.set_site_config(sid, cfg)
+    good = '<a href="https:/blocked.invalid/Ref?q=1">Interno</a>'
+    children = '<strong>Servicios</strong><img src="/foto.jpg">'
+    anchor = f'<a href="{resource}">{children}</a>'
+    original = "<!-- wp:paragraph -->" + good + anchor + "<!-- /wp:paragraph -->"
+
+    class Client:
+        content = good if outcome == "widget" else original
+        writes = 0
+
+        def resolve(self, url, hint):
+            assert url == page
+            return {"rest_base": "pages", "id": 42, "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            assert post == 42
+            self.content = value
+            self.writes += 1
+
+    wp = Client()
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    captures = 0
+
+    def scrape(url, **kwargs):
+        nonlocal captures
+        fresh, url = url != plain(url), plain(url)
+        if url != page:
+            return campaign.scrape(url, **kwargs)
+        captures += 1
+        # Las dos capturas de la auditoría no llevan el parámetro anti-caché; las de la corrección, sí.
+        assert fresh == (captures >= 3)
+        result = campaign.scrape(url, **kwargs)
+        if captures == 2:
+            # Solo la segunda prioridad presenta el enlace: debe pasar por el núcleo y las exclusiones.
+            result["review"]["links"] = [link(resource, "Servicios", region="footer")]
+        if captures >= 3:
+            if wp.writes and outcome == "unavailable":
+                return render_mock(page, missing=True)
+            extra = anchor if outcome == "widget" or (wp.writes and outcome == "still_present") else ""
+            result["html"] = "<main>" + wp.content + extra + "</main>"
+            if outcome == "verified":
+                result["html"] = '<body class="page-id-42">' + wp.content + extra + "</body>"
+                result["review"]["zones"]["main"] = False
+            result["review"].update(base_uri=page, links_complete=True,
+                                    links=[link(BASE + "/blocked.invalid/Ref?q=1")] +
+                                          ([link(resource)] if anchor in result["html"] else []))
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    result = o.audit_site({"id": sid, "name": "Fences test", "url": BASE})
+    actions = rem.audit_actions(sid, result["audit_id"])
+    assert len(actions) == 1, (result["status"], actions)
+    action = actions[0]
+    facts = pipeline.get_report(audit_id=result["audit_id"])["report"]["facts"]
+    assert facts["remediation"]["actions"] == actions
+    narrative = " ".join(review_report.action_lines(facts, lambda u: u.replace("https", "hxxps")))
+    label = {"verified": "eliminado y verificado", "still_present": "sigue presente",
+             "unavailable": "pendiente de verificación", "widget": "widget", "dry_run": "simulada"}
+    assert label[outcome] in narrative
+    expected = {"verified": rem.APPLIED, "still_present": rem.STILL_PRESENT, "unavailable": rem.EDITED_UNVERIFIED,
+                "widget": rem.FAILED, "dry_run": rem.DRY_RUN}
+    assert action["status"] == expected[outcome], action
+    assert action["verified_render"] == (outcome == "verified")
+    assert wp.writes == int(outcome in ("verified", "still_present", "unavailable"))
+    if wp.writes:
+        cleaned = original.replace(anchor, children)
+        assert wp.content == cleaned and action["revertible"]
+        rid = rem.list_remediations(site_id=sid)[0]["id"]
+        wp.content += "edición humana"
+        assert not rem.revert(rid)["ok"] and wp.content.endswith("edición humana")
+        wp.content = cleaned
+        assert rem.revert(rid)["ok"] and wp.content == original
+
+
+def test_editor_preserves_exact_destinations_and_markup():
+    from enhancements.wordpress import strip_links
+    from enhancements import links
+
+    page = BASE + "/article/"
+    resource = "https://blocked.invalid/A?q=1&b=2"
+    others = ['https:/blocked.invalid/A?q=1&amp;b=2', resource.lower(), resource + "0",
+              resource.replace("/A", ":8080/A"), resource.replace("/A", "/A/path"), resource + "#part"]
+    keep = "".join(f'<a href="{x}">OK</a>' for x in others)
+    markup = '<a title=">" href=//blocked.invalid/A?q=1&amp;b=2><em>nombre</em></a>'
+    inert = f"<!-- {markup} --><script>const sample='{markup}';</script><template>{markup}</template>"
+    assert strip_links(keep + inert + markup, resource, page) == (keep + inert + "<em>nombre</em>", 1)
+    with pytest.raises(ValueError):
+        strip_links(f'<a href="{resource}">abierto', resource, page)
+    dom = '<base href="https://blocked.invalid/"><div hidden><a href="A">Uno</a></div>'
+    inventory = links.extract_external_links([{"html": dom, "url": page}], BASE)
+    assert inventory["blocked.invalid"]["hidden_count"] == 1
+
+
+def test_elementor_edits_owned_widgets_and_preserves_the_rest():
+    from enhancements import elementor_links
+
+    page = BASE + "/services/"
+    target = "https://blocked.invalid/Ref?q=1"
+    nodes = [{"id": "container", "elType": "container", "settings": {}, "elements": [
+        {"id": "button", "elType": "widget", "widgetType": "button",
+         "settings": {"link": {"url": target, "is_external": "on"}, "text": "Services"}},
+        {"id": "text", "elType": "widget", "widgetType": "text-editor",
+         "settings": {"editor": f'<p><a href="{target}"><strong>Keep</strong></a></p>'}},
+        {"id": "another", "elType": "widget", "widgetType": "image",
+         "settings": {"image": {"url": target}, "link": {"url": target}}},
+    ]}]
+    raw = json.dumps(nodes)
+    new, count = elementor_links.remove_links(raw, {"button", "text"}, target, page)
+    expected = nodes[0]["elements"]
+    expected[0]["settings"]["link"]["url"] = ""
+    expected[1]["settings"]["editor"] = "<p><strong>Keep</strong></p>"
+    assert count == 2 and json.loads(new) == nodes
+    nodes[0]["elements"][0]["settings"].update(link={"url": target}, __dynamic__={"link": "dynamic"})
+    with pytest.raises(ValueError, match="dinámico"):
+        elementor_links.remove_links(json.dumps(nodes), {"button"}, target, page)
+    with pytest.raises(ValueError, match="varios documentos"):
+        elementor_links.owner([{"document": 1, "widget": "button"}, {"document": 2, "widget": "button"}])
+    # Copias ocultas y visibles: en cada widget, cada copia que el marcado oculta tiene que ser una que Chromium ve
+    # oculta en él, en el mismo orden (una regla del tema puede anular el atributo hidden).
+    key = wp_links.destination(target, page)
+    hidden_copy = f'<p>T <a href="{target}" hidden>casino</a></p>'
+    nodes = [{"id": "html", "elType": "widget", "widgetType": "html", "settings": {"html": hidden_copy * 2}},
+             {"id": "button", "elType": "widget", "widgetType": "button", "settings": {"link": {"url": target}}}]
+    for seen in ([True, False], [False, True], [True], [True, True, False]):
+        with pytest.raises(ValueError, match="no se sabe cuáles ve"):
+            elementor_links.remove_destinations(json.dumps(nodes), {"html", "button"}, {key: None}, page,
+                                                {"html": {key: seen}, "button": {key: [False]}})
+    new, count = elementor_links.remove_destinations(json.dumps(nodes), {"html", "button"}, {key: None}, page,
+                                                     {"html": {key: [True, True]}, "button": {key: [False]}})
+    assert count == 3 and json.loads(new)[0]["settings"]["html"] == "<p>T </p>" * 2, new
+
+
+@pytest.mark.parametrize("document_id", [42, 85])
+def test_elementor_remediation_edits_the_observed_document_and_reverts(monkeypatch, test_db, document_id):
+    import hashlib
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    sid = db.upsert_site("Elementor", BASE)
+    aid = db.start_audit(sid)
+    page, target = BASE + "/fences/", "https://blocked.invalid/Ref"
+    initial = json.dumps([{"id": "abc123", "elType": "widget", "widgetType": "button",
+                           "settings": {"text": "Servicios", "link": {"url": target}}}])
+
+    class Client:
+        base = BASE
+        content = initial
+        writes = 0
+
+        def resolve(self, url, hint):
+            assert url == page
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_elementor(self, doc):
+            assert doc == document_id
+            return {"id": doc, "type": "page" if doc == 42 else "elementor_library", "content": self.content}
+
+        def set_elementor(self, doc, expected, content):
+            assert doc == document_id
+            if expected != hashlib.sha256(self.content.encode()).hexdigest():
+                raise rem.WPError("El documento cambió.", 409)
+            self.content = content
+            self.writes += 1
+
+    wp = Client()
+
+    def scrape(url, *, detailed):
+        assert plain(url) == page and url != page and detailed
+        result = render_mock(url, links=[link("/contacto/")])
+        result["review"].update(base_uri=page, links_complete=True)
+        if wp.content == initial:
+            result["review"]["links"].append({**link(target), "elementor": {"document": document_id, "widget": "abc123"}})
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a: wp)
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    dry = rem.run_action(wp, BASE, "remove_link", page, target, dry_run=True)
+    assert dry["status"] == rem.DRY_RUN and wp.writes == 0
+    result = rem.run_action(wp, BASE, "remove_link", page, target)
+    assert result["status"] == rem.APPLIED and result["wp_id"] == document_id
+    assert wp.writes == 1
+    assert rem.run_action(wp, BASE, "remove_link", page, target)["status"] == rem.EXPIRED
+    assert wp.writes == 1
+    item = {"fingerprint": "test-widget", "page_url": page, "resource_url": target}
+    store.ensure_schema()
+    with db.get_conn() as conn:
+        rid = rem._insert(conn, sid, aid, item, "remove_link", rem.APPLIED, "auto", 70, result["message"], result)
+    assert rem.audit_actions(sid, aid)[0]["elementor_document"] == document_id
+    cleaned = wp.content
+    wp.content += " "
+    assert not rem.revert(rid)["ok"]
+    wp.content = cleaned
+    assert rem.revert(rid)["ok"] and wp.content == initial and wp.writes == 2
+    # Otra edición entre la escritura y la relectura: el conector guarda el documento tal cual, así que la
+    # diferencia no es un filtro de WordPress y la reversión no la sobrescribe.
+    write = Client.set_elementor
+
+    def write_then_edit(self, doc, expected, content):
+        write(self, doc, expected, content)
+        self.content = content.replace("Servicios", "Servicios editados")
+
+    monkeypatch.setattr(Client, "set_elementor", write_then_edit)
+    result = rem.run_action(wp, BASE, "remove_link", page, target)
+    assert result["status"] == rem.EDITED_UNVERIFIED
+    with db.get_conn() as conn:
+        rid = rem._insert(conn, sid, aid, {**item, "fingerprint": "test-widget-2"}, "remove_link", result["status"],
+                          "auto", 70, result["message"], result)
+    monkeypatch.setattr(Client, "set_elementor", write)
+    edited = wp.content
+    assert "Servicios editados" in edited and not rem.revert(rid)["ok"] and wp.content == edited
+
+
+def test_core_identifies_visible_and_hidden_links_by_destination():
+    from analyzer import analyze_html
+    from enhancements import items
+    from severity import classify_threats
+
+    page = BASE + "/article/"
+    body = ('<a href="https://sub.blocked.invalid/Ref?q=1">Servicios</a>'
+            '<span hidden><a href="https://sub.blocked.invalid:8443/Ref?q=2">Más</a></span>'
+            '<a href="https://notblocked.invalid/">Servicios</a>')
+    threats = analyze_html([{"url": page, "html": body}], {"url": BASE, "name": "Prueba"}, ["blocked.invalid"])
+    rows = items.from_threats(classify_threats(threats, "general"))
+    confirmed = [items.classify_item(it, spam_domains=["blocked.invalid"]) for it in rows
+                 if it["threat_type"] == "hidden_spam_link"]
+    assert [(it["hidden"], it["confirmed_destination"]) for it in confirmed] == [(False, True), (True, True)]
+    assert len({items.fingerprint(it) for it in confirmed}) == 2
+
+
+def test_text_only_alert_requires_review_and_shared_widget_is_grouped():
+    from enhancements import remediation as rem
+    from enhancements import items
+    row = {"source": "threat", "threat_type": "hidden_spam_link", "resource_url": "https://unknown.invalid/",
+           "page_url": BASE + "/a/", "severity": "CRITICAL", "description": "Casino", "snippet": "Casino"}
+    items.classify_item(row, spam_domains=["blocked.invalid"])
+    cfg = {"wp": {"auto_fix": True, "allowed_actions": ["remove_link"]}}
+    assert rem.decide(row, cfg, {"max_auto_actions": 10, "min_auth_confidence": 0}, 0, 0)["mode"] == "authorization"
+    evidence = [{"resource": "https://blocked.invalid/A", "region": "footer", "probable_link": True,
+                 "elementor_document": 31, "widget": "footer42", "page": BASE + path} for path in ("/a/", "/b/", "/a/")]
+    review = {"shared_links": review_report._shared_links(evidence)}
+    lines = review_report.action_lines({"review": review}, lambda url: url.replace("https", "hxxps"))
+    assert any("footer42" in line and "2 páginas" in line and "/a/" in line and "/b/" in line for line in lines)
+    assert any("documento Elementor #31" in line for line in lines)
+
+
+def test_probable_links_in_posts_require_two_indicators_and_campaign_permission():
+    from enhancements import items, remediation as rem
+
+    page = BASE + "/blog/una-entrada/"
+    def classify(destination):
+        return items.classify_item({"threat_type": "hidden_spam_link", "page_url": page,
+                                   "resource_url": destination, "severity": "CRITICAL",
+                                   "snippet": "<a>Casino</a>", "hidden": True})
+
+    cfg = {"wp": {"auto_fix": True, "allowed_actions": ["remove_link"], "auto_fix_probable_links": True}}
+    glob = {"min_auth_confidence": 0, "max_auto_actions": 10}
+    probable = classify("https://public-site.porn/search/porno/")
+    assert probable["probable_destination"] and not probable["confirmed_destination"]
+    assert rem.decide(probable, cfg, glob, 70, 0)["mode"] == "auto"
+    assert rem.action_for(probable) == "remove_link"
+    assert rem.decide({**probable, "remediation_attempts": 2}, cfg, glob, 70, 0)["mode"] == "authorization"
+    assert rem.decide(classify("https://example.porn/about/"), cfg, glob, 70, 0)["mode"] == "authorization"
+    assert rem.decide(classify("https://example.invalid/casino/"), cfg, glob, 70, 0)["mode"] == "authorization"
+    cfg["ai"] = {"trusted_services": ["public-site.porn"]}
+    assert rem.decide(probable, cfg, glob, 70, 0)["mode"] == "authorization"
+    cfg["ai"] = {}
+    cfg["wp"]["auto_fix_probable_links"] = False
+    assert rem.decide(probable, cfg, glob, 70, 0)["mode"] == "authorization"
+
+
+def test_existing_remediation_table_keeps_rows_during_upgrade(test_db):
+    site_id = db.upsert_site("Campaña", BASE)
+    store.ensure_schema()
+    with db.get_conn() as conn:
+        conn.execute("ALTER TABLE enh_remediations DROP COLUMN written_sha256")
+        conn.execute("INSERT INTO enh_remediations(site_id,fingerprint,created_at,updated_at,action,status) "
+                     "VALUES(?,?,?,?,?,?)", (site_id, "legacy", "2026", "2026", "remove_link", "REJECTED"))
+    store.reset_cache()
+    store.ensure_schema()
+    with db.get_conn() as conn:
+        previous = conn.execute("SELECT status,written_sha256 FROM enh_remediations WHERE fingerprint='legacy'").fetchone()
+        assert tuple(previous) == ("REJECTED", None)
+
+
+# ------------------------------------------------------------------
+# Correcciones de la revisión del 15-dic-2026: retirada de enlaces, huellas, inventario y presupuesto de Teams
+# ------------------------------------------------------------------
+def test_core_registers_a_link_once_when_chromium_serializes_its_href():
+    from analyzer import analyze_html
+
+    page = BASE + "/fence-service/"
+    html = ('<main><a href="https://Blocked.invalid:443">Servicios</a>'
+            '<a href="https://bücher.blocked.invalid/Pfad">Más</a></main>')
+    chromium = [{"url": "https://blocked.invalid/", "hidden": ""},
+                {"url": "https://xn--bcher-kva.blocked.invalid/Pfad", "hidden": ""},
+                {"url": "https://blocked.invalid/insertado-por-js", "hidden": "display"}]
+    threats = analyze_html([{"url": page, "html": html, "review_links": chromium}],
+                           {"url": BASE, "name": "Prueba"}, ["blocked.invalid"])
+    links = sorted(t.resource_url for t in threats if t.threat_type == "hidden_spam_link")
+    # Los dos del HTML una sola vez, con el href del HTML; el que solo vio Chromium, añadido.
+    assert links == ["https://Blocked.invalid:443", "https://blocked.invalid/insertado-por-js",
+                     "https://bücher.blocked.invalid/Pfad"]
+
+
+def test_confirmed_link_keeps_its_historical_fingerprint_unless_port_or_credentials_differ():
+    from enhancements import items
+
+    page = BASE + "/fence-service/"
+
+    def fingerprint(resource):
+        return items.fingerprint({"threat_type": "hidden_spam_link", "page_url": page, "resource_url": resource,
+                                  "confirmed_destination": True})
+
+    legacy = "hidden_spam_link|https://campaign.example.test/fence-service|blocked.invalid/ref"
+    # La huella de antes del despliegue se conserva: historial, intentos y solicitudes pendientes siguen.
+    assert fingerprint("https://blocked.invalid/Ref") == legacy
+    assert fingerprint("https://blocked.invalid:443/Ref/#x") == fingerprint("https://www.blocked.invalid/Ref") == legacy
+    # Un token que cambia en cada carga no crea un hallazgo nuevo en cada auditoría.
+    assert fingerprint("https://blocked.invalid/Ref?t=111") == fingerprint("https://blocked.invalid/Ref?t=222") == legacy
+    assert len({legacy, fingerprint("https://blocked.invalid:8443/Ref"), fingerprint("https://u@blocked.invalid/Ref")}) == 3
+    # Chromium no navega a un puerto no válido: no se funde con el destino real.
+    assert len({legacy, fingerprint("https://blocked.invalid:99999/Ref"), fingerprint("https://blocked.invalid:8_0/Ref")}) == 2
+    # La sigma mayúscula del host pasa a σ, no a la ς final de str.lower(), como en Chromium.
+    for written in ("https://ΣΑΣ-x.invalid/x", "https://x.ΣΑΣ/x"):
+        assert wp_links.destination(written, page) == wp_links.destination(written.replace("ΣΑΣ", "σασ"), page)
+    # Chromium no muestra un usuario ni una clave vacíos: «https://@host» es el mismo destino.
+    assert fingerprint("https://@blocked.invalid/Ref") == legacy
+    assert fingerprint("https://u:@blocked.invalid/Ref") == fingerprint("https://u@blocked.invalid/Ref") != legacy
+    assert wp_links.destination("https://@blocked.invalid/Ref", page) == wp_links.destination(
+        "https://blocked.invalid/Ref", page)
+    # La regla de alta probabilidad agrupa igual: un puerto distinto es otro hallazgo, como en la retirada.
+    probable = {"threat_type": "hidden_spam_link", "page_url": page, "probable_destination": True}
+    assert (items.fingerprint({**probable, "resource_url": "https://site.porn/search/porno/"})
+            != items.fingerprint({**probable, "resource_url": "https://site.porn:8443/search/porno/"}))
+    # El href del HTML y la URL que informa Chromium (punycode, % en la ruta) son el mismo grupo.
+    for written, serialized in (("https://bücher.invalid/Casino?a=1", "https://xn--bcher-kva.invalid/casino?a=2"),
+                                ("https://blocked.invalid/apuestas-españa", "https://blocked.invalid/apuestas-espa%C3%B1a"),
+                                ("https://blocked.invalid/a b/", "https://blocked.invalid/a%20b"),
+                                ("https://www.blocked.invalid/Ref.?a=1", "https://blocked.invalid/ref."),
+                                ("https://blocked.invalid/%41b", "https://blocked.invalid/Ab"),
+                                ("https://blocked.invalid./x", "https://blocked.invalid/x"),
+                                ("https://blocked.invalid//x//y", "https://blocked.invalid/x/y")):
+        assert items.destination_group(written, page) == items.destination_group(serialized, page)
+    assert items.destination_group("https://blocked.invalid/a%2Fb", page) != items.destination_group(
+        "https://blocked.invalid/a/b", page)
+
+
+def test_hidden_spam_link_is_removed_with_its_text_and_empty_hidden_wrappers():
+    from enhancements.wordpress import strip_links
+
+    page, spam = BASE + "/article/", "https://blocked.invalid/casino"
+    hidden_block = f'<div style="display:none"><a href="{spam}">casino online bonos</a></div>'
+    visible = f'<p>Ver <a href="{spam}"><strong>Servicios</strong></a></p>'
+    raw = "<!-- wp:html -->" + hidden_block + "<!-- /wp:html -->" + visible
+    kept = "<p>Ver <strong>Servicios</strong></p>"
+    assert strip_links(raw, spam, page, hidden=True) == ("<!-- wp:html --><!-- /wp:html -->" + kept, 2)
+    # Sin la confirmación de Chromium, se conserva el contenido de todos los vínculos.
+    assert strip_links(raw, spam, page) == ('<!-- wp:html --><div style="display:none">casino online bonos</div>'
+                                            "<!-- /wp:html -->" + kept, 2)
+    assert strip_links(f'<div hidden>Texto <a href="{spam}">x</a></div>', spam, page, hidden=True) == (
+        "<div hidden>Texto </div>", 1)
+    nested = (f'<section><div style="position:absolute;left:-9999px"><span style="font-size:0px"> '
+              f'<a href="{spam}">x</a> </span></div></section>')
+    assert strip_links(nested, spam, page, hidden=True) == ("<section></section>", 1)
+    # Un estilo que no oculta no cuenta, y un contenedor sin cierre no se puede delimitar.
+    shown = f'<p style="line-height:0;opacity:0.5"><a href="{spam}">Texto</a></p>'
+    assert strip_links(shown, spam, page, hidden=True) == ('<p style="line-height:0;opacity:0.5">Texto</p>', 1)
+    assert strip_links(f'<div style="display:none"><a href="{spam}">a</a>', spam, page, hidden=True) == (
+        '<div style="display:none">', 1)
+    # Un subárbol completo entre <a> y </a>, también con un comentario simple, </br> o párrafos sin cierre: el
+    # vínculo se retira entero.
+    whole = {
+        f'<p>Hola <a href="{spam}" style="display:none">casino online<!-- x --></a> Contacto.</p>':
+            "<p>Hola  Contacto.</p>",
+        f'<p>Hola <a href="{spam}" style="display:none">casino online bonos</br></a> Contacto.</p>':
+            "<p>Hola  Contacto.</p>",
+        f'<div>Intro <a href="{spam}" style="display:none"><p>casino online<p>bonos gratis</p></a> Contacto</div>':
+            "<div>Intro  Contacto</div>",
+        f'<p><a href="{spam}" style="display:none"><b>casino</b></a> Contacto</p>': "<p> Contacto</p>",
+        # Un elemento corriente (span) que queda abierto dentro lo cierra el navegador en </a>.
+        f'<p><a href="{spam}" hidden><span hidden>casino</a> Escríbanos.</p>': "<p> Escríbanos.</p>",
+        f'<p>Hola <span style="display:none"><a href="{spam}">casino<span style="display:none">online</a></span> '
+        "Llámenos al 555-0100.</p>": "<p>Hola  Llámenos al 555-0100.</p>",
+        # Comentarios con guiones o etiquetas, svg bien formado, DOCTYPE, <image> y un bloque tras un párrafo que
+        # el navegador ya cerró fuera del vínculo.
+        f'<p>Hola <a href="{spam}" style="display:none">casino<!-- google-ads --><!-- <b> --></a> Fin.</p>':
+            "<p>Hola  Fin.</p>",
+        f'<p>Hola <a href="{spam}" style="display:none"><svg class="icon" viewBox="0 0 1 1"><title>Casino</title>'
+        '<path d="M0 0"/></svg> casino</a> Fin.</p>': "<p>Hola  Fin.</p>",
+        f'<p>Hola <a href="{spam}" style="display:none">casino<!DOCTYPE html><image src="x.png"></a> Fin.</p>':
+            "<p>Hola  Fin.</p>",
+        f'<p>Intro<div>Bloque</div><div style="display:none"><a href="{spam}"><div>casino</div></a></div>':
+            "<p>Intro<div>Bloque</div>",
+        f'<ul><li>Uno <div style="display:none"><a href="{spam}"><ul><li>casino</li></ul></a></div></li></ul>':
+            "<ul><li>Uno </li></ul>",
+    }
+    for before, after in whole.items():
+        assert strip_links(before, spam, page, hidden=True) == (after, 1), before
+    # Marcado mal anidado: el árbol del navegador no coincide con las etiquetas. Ni el corte entero ni quitar las
+    # etiquetas muestran lo mismo (se perdería contenido legítimo o quedaría el spam a la vista): revisión manual.
+    contact = '<a href="/contacto/">Contacto</a>'
+    misnested = [
+        f'<!-- wp:html --><div style="display:none"><a href="{spam}">casino online</div></a><!-- /wp:html -->'
+        "<p>Bienvenidos</p>",
+        f'<p>Texto <span style="display:none"><a href="{spam}">casino</span></a> visible y legítimo.</p>',
+        f'<div hidden><a href="{spam}">casino</em></a></div>',
+        f'<div hidden><a href="{spam}"><p>casino</a></div>',
+        f'<div hidden><a href="{spam}">casino<!-- wp:paragraph --></a></div>',
+        f'<p>Bienvenidos. <a href="{spam}" style="display:none">casino online bonos</p></a> {contact}',
+        f'<p style="display:none"><a href="{spam}">casino<table><tr><td>Horario: lunes a viernes</td></tr></table>'
+        f"</a></p><p>{contact}</p>",
+        f'<table><a href="{spam}" hidden>casino<tr><td>Precio legítimo</td></tr></a></table>',
+        f'<div style="display:none"><a href="{spam}">casino<svg></div><table><tr><td>Legítimo</td></tr></table>'
+        "</svg></a></div>",
+        f'<div style="display:none"><a href="{spam}">casino<![CDATA[ > </div><p>Legítimo</p><!--]]>--></a></div>',
+        f'<div style="display:none"><a href="{spam}">casino<div/></a></div><p hidden>Ya oculto</p>',
+        f'<ul><li style="display:none"><a href="{spam}">casino<li>Legítimo</a></ul>',
+        f'<ul><li style="display:none"><a href="{spam}">casino<li>Legítimo</li></a></ul>',
+        f'<p style="display:none"><a href="{spam}">casino<div>Horario legítimo</div></a></p>',
+        f'<p><a href="{spam}" style="display:none"><b>casino</a> resto</p>',
+        # Python y el navegador leen distinto un comentario, un script o un elemento de texto.
+        f'<p>Hola <a href="{spam}" hidden>casino<!-- x -- ></a> casino online bonos --> gratis</a> Fin.</p>',
+        f'<p>Hola <a href="{spam}" hidden>casino<script>x</script foo></a> Llámenos al 555-0100. <script></script>'
+        "</a> Fin.</p>",
+        f'<p>Hola <a href="{spam}" style="display:none">casino<script><!--<script></script></a> casino online '
+        "bonos --></script></a> Fin.</p>",
+        f'<div style="display:none"><a href="{spam}">casino<textarea><!--</textarea></a></div><p>Legítimo</p>'
+        "<!-- --></textarea></a></div>",
+        f'<div style="display:none"><a href="{spam}">casino<iframe><script></iframe></a></div><p>Legítimo</p>'
+        "<script></script></iframe></a></div>",
+        # Un cierre que no atraviesa un bloque y un vínculo dentro de un objeto.
+        f'<div><a href="{spam}" class="oculto"><span style="display:none">casino<div>x</span><div></div></a> '
+        f"Llámenos al 555-0100. {contact}</div>",
+        f'<p><a href="{spam}" hidden>casino<object></a>Legítimo</object></a></p>',
+    ]
+    for before in misnested:
+        with pytest.raises(ValueError, match="mal anidado"):
+            strip_links(before, spam, page, hidden=True)
+    # Un vínculo visible mal anidado solo pierde sus etiquetas, salvo que eso cambie lo que se ve fuera de él:
+    # un elemento corriente que queda abierto dentro (el navegador lo cierra en </a>), un cierre que el navegador
+    # ignora o <plaintext>. Un bloque o un elemento de formato abiertos dentro siguen abiertos también para el
+    # navegador.
+    contact = '<a href="/contacto/">Contacto</a>'
+    assert strip_links(f'<p>Texto <span><a href="{spam}">casino</span></a> visible.</p>', spam, page) == (
+        "<p>Texto <span>casino</span> visible.</p>", 1)
+    assert strip_links(f'<p><a href="{spam}"><b>casino</a> resto</p>', spam, page) == ("<p><b>casino resto</p>", 1)
+    assert strip_links(f'<p><a href="{spam}">casino<svg><g></g></svg></a> Llámenos.</p>', spam, page) == (
+        "<p>casino<svg><g></g></svg> Llámenos.</p>", 1)
+    assert strip_links(f'<div><a href="{spam}"><p>casino</a> Llámenos. {contact}</div>', spam, page) == (
+        f"<div><p>casino Llámenos. {contact}</div>", 1)
+    for before in (f'<p><a href="{spam}">casino<span hidden>online</a> Llámenos.</p>',
+                   f'<p><a href="{spam}">casino<plaintext></plaintext></a> Llámenos.</p>',
+                   f'<p>Texto <b><a href="{spam}">casino</b><span hidden>online</a> Llámenos. {contact}</p>',
+                   f'<div><a href="{spam}">casino <span style="display:none">bonos<div>x</span></div></a> Llámenos. '
+                   f"{contact}</div>"):
+        with pytest.raises(ValueError, match="mal anidado"):
+            strip_links(before, spam, page)
+    # Varios destinos en una pasada, cada uno con lo que vio Chromium.
+    other = "https://blocked.invalid/casino?ref=2"
+    both = f'<div hidden><a href="{spam}">a</a></div><div hidden><a href="{other}">b</a></div>'
+    targets = {wp_links.destination(spam, page): True, wp_links.destination(other, page): False}
+    assert wp_links.unwrap_destinations(both, targets, page) == ("<div hidden>b</div>", 2)
+
+
+# Casos del árbol del navegador (WHATWG) que el editor modela. Salen del corpus contrastado con Chrome 159 o se
+# escribieron para cada rama: «mal anidado» y «ambiguas» son revisión manual. Las tres ediciones se comprobaron en
+# Chrome (conservan el texto de fuera y no muestran lo oculto).
+@pytest.mark.parametrize("raw, hidden, expected", [
+    # CDATA fuera de svg: Python y el navegador lo cierran en sitios distintos; lo que sigue va a revisión
+    ('<p><![CDATA[ x > y ]]> Texto <a href="https://blocked.invalid/casino" style="display:none">casino</a> Llámenos.</p>',
+     True, 'mal anidado'),
+    # la misma divergencia dentro de un vínculo visible
+    ('<p><a href="https://blocked.invalid/casino">casino<![CDATA[ x > y ]]></a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # «--!>» cierra el comentario en el navegador, no en Python
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">casino<!--x--!></a></div><p>Llámenos.</p><!--y--></a><p>Fin.</p>',
+     True, 'mal anidado'),
+    # un <button> cierra el <button> abierto
+    ('<button><a href="https://blocked.invalid/casino" hidden>casino<button>x</button></a> Llámenos.</button>',
+     True, 'mal anidado'),
+    # una plantilla con un comentario dentro
+    ('<template><p>Hola<!-- x --></template><p>Texto <a href="https://blocked.invalid/casino" style="display:none">casino</a> Llámenos.</p>',
+     True, 'mal anidado'),
+    # un cierre dentro de un svg que no está abierto en él: el navegador sale del svg
+    ('<p>Texto <a href="https://blocked.invalid/casino">casino<svg></strong></svg></a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # un <div> dentro de un svg: el navegador sale del svg
+    ('<p><a href="https://blocked.invalid/casino">casino<svg><div>online</svg></a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # </p> dentro de un svg
+    ('<p><a href="https://blocked.invalid/casino">casino<svg></p></svg></a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # un cierre que el navegador ignora
+    ('<p>Texto <a href="https://blocked.invalid/casino">casino</h2></a> Llámenos.</p>',
+     True, 'mal anidado'),
+    # un bloque abierto dentro de un elemento de formato que se cierra (adopción)
+    ('<div>Texto <a href="https://blocked.invalid/casino"><em>casino<div>online</em></a> Llámenos.</div>',
+     True, 'mal anidado'),
+    # un cierre de formato fuera de ámbito, en una tabla
+    ('<table><tr><td><a href="https://blocked.invalid/casino">casino</strong></a> Llámenos.</td></tr></table>',
+     True, 'mal anidado'),
+    # un <object> abierto dentro del vínculo
+    ('<p>Texto <a href="https://blocked.invalid/casino">casino<object>online</a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # «</script/>» cierra el script en el navegador; Python sigue leyendo texto
+    ('<p>Hola <a href="https://blocked.invalid/casino" hidden>casino<script>x</script/></a> Llámenos al 555-0100. <script></script></a> Fin.</p>',
+     False, 'mal anidado'),
+    # una etiqueta que Python lee como texto (NUL en el nombre)
+    ('<p>Texto <a href="https://blocked.invalid/casino">casino<b\x00>online</a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # «<!-->» es un comentario vacío para el navegador
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">casino<!--></a></div><p>Llámenos.</p><!-- x --></a>',
+     True, 'mal anidado'),
+    # «<a/>» abre un vínculo en el navegador
+    ('<p><a href="https://blocked.invalid/casino"/>casino</a> Llámenos.</p>',
+     False, 'ambiguas'),
+    # atributos de <body>: el navegador los aplica al documento entero
+    ('<body class="x"><p>Texto <a href="https://blocked.invalid/casino">casino</a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # un encabezado cierra el encabezado en curso: el vínculo sigue siendo un subárbol completo
+    ('<div style="display:none"><a href="https://blocked.invalid/casino"><h2>casino<h3>online</h3></a></div><p>Llámenos.</p>',
+     True, '<p>Llámenos.</p>'),
+    # un <textarea> sin cierre
+    ('<p><a href="https://blocked.invalid/casino">casino<textarea>online</a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # HTML dentro de foreignObject
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">casino<svg><foreignObject><section>online</foreignObject></svg></a></div><p>Llámenos.</p>',
+     True, 'mal anidado'),
+    # marcado dentro de un <script> de svg
+    ('<svg><script><g></script></svg><p>Texto <a href="https://blocked.invalid/casino">casino</a> Llámenos.</p>',
+     False, 'mal anidado'),
+    # </p> dentro de un <button> no cierra el párrafo de fuera
+    ('<p>Texto <button>Pedir</p></button> y <a href="https://blocked.invalid/casino">casino<div>online</div></a></p>',
+     True, 'mal anidado'),
+    # </li> dentro de una lista anidada no cierra el elemento de fuera
+    ('<li>Texto<ul><a href="https://blocked.invalid/casino"><span>casino</li>online</a></ul></li>',
+     False, 'mal anidado'),
+    # el navegador cierra el texto donde Python no llega
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">casino<textarea><!-- </textarea>',
+     True, 'mal anidado'),
+    # «</ a>» es un comentario para el navegador: el vínculo oculto sigue hasta </a>
+    ('<p><a href="https://blocked.invalid/casino" style="display:none">casino</ a> online</a> Llámenos.</p>',
+     True, '<p> Llámenos.</p>'),
+    # «</ span>» tampoco cierra el contenedor oculto
+    ('<p><span style="display:none">x</ span><a href="https://blocked.invalid/casino">casino</a></span> Llámenos.</p>',
+     True, '<p><span style="display:none">x</ span></span> Llámenos.</p>'),
+])
+def test_editor_follows_the_browser_tree(raw, hidden, expected):
+    page = BASE + "/fence-service/"
+    if expected in ("mal anidado", "ambiguas"):
+        with pytest.raises(ValueError, match=expected):
+            wp_links.unwrap_links(raw, "https://blocked.invalid/casino", page, hidden=hidden)
+    else:
+        assert wp_links.unwrap_links(raw, "https://blocked.invalid/casino", page, hidden=hidden) == (expected, 1)
+
+
+# Quinta ronda: lectura de etiquetas como el navegador (WHATWG), ocultación que el marcado no explica, copias
+# visibles y ocultas del mismo destino y contenedores que no se retiran. Las ediciones se comprobaron en Chrome.
+@pytest.mark.parametrize("raw, hidden, expected, count", [
+    # «==» antes de un valor entrecomillado: Python termina la etiqueta después que el navegador
+    ('<p>T1x0 <a href="https://blocked.invalid/casino" style="display:none">T1x1<span title=="x>T1x2</a>T1x3">T1x4</span></a> T1x5</p>',
+     True, 'mal anidado', 0),
+    # atributos separados por espacios de Unicode: el navegador ve un solo title, sin href
+    ('<p>T2x0 <a href="https://blocked.invalid/casino" style="display:none">T2x1</a> <a title=x\xa0href="https://blocked.invalid/casino"\xa0style=display:none>T2x2</a> T2x3</p>',
+     True, '<p>T2x0  <a title=x\xa0href="https://blocked.invalid/casino"\xa0style=display:none>T2x2</a> T2x3</p>', 1),
+    # un href sin comillas seguido de NBSP: para el navegador es otra URL
+    ('<p>T2x0 <a href=https://blocked.invalid/casino\xa0style=display:none>T2x2</a> <a href="https://blocked.invalid/casino" style="display:none">T2x1</a> T2x3</p>',
+     True, '<p>T2x0 <a href=https://blocked.invalid/casino\xa0style=display:none>T2x2</a>  T2x3</p>', 1),
+    # «</div\xa0>» no cierra el contenedor para el navegador
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">T3x1</a></div\xa0>T3x2</div><p>T3x3</p>',
+     True, '<div style="display:none"></div\xa0>T3x2</div><p>T3x3</p>', 1),
+    # «</a\xa0>» no cierra el vínculo para el navegador
+    ('<p>T4x0 <a href="https://blocked.invalid/casino" style="display:none">T4x1</a\xa0> T4x2</p><p>T4x3</p>',
+     True, 'ambiguas', 0),
+    # «</a\x00>» tampoco
+    ('<p>T4x0 <a href="https://blocked.invalid/casino" style="display:none">T4x1</a\x00> T4x2</p><p>T4x3</p>',
+     True, 'ambiguas', 0),
+    # un cierre con «>» entre comillas: el navegador termina la etiqueta después
+    ('<p>T5x0 <a href="https://blocked.invalid/casino" style="display:none">T5x1</a x=">T5x2"> T5x3</p>',
+     True, '<p>T5x0  T5x3</p>', 1),
+    # el mismo cierre en un vínculo visible
+    ('<p>T6x0 <a href="https://blocked.invalid/casino">T6x1</a x=">T6x2"> T6x3</p>',
+     False, '<p>T6x0 T6x1 T6x3</p>', 1),
+    # el mismo cierre en el contenedor oculto
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">T7x1</a></div x=">T7x2"><p>T7x3</p>',
+     True, '<p>T7x3</p>', 1),
+    # una clase del tema oculta el propio vínculo: quitar sus etiquetas lo dejaría a la vista
+    ('<style>.oc{display:none}</style><p>T21x0 <a class="oc" href="https://blocked.invalid/casino">T21x1</a> T21x2</p>',
+     True, 'no muestra por qué', 0),
+    # opacity:0%
+    ('<p>T22x0 <a href="https://blocked.invalid/casino" style="opacity:0%">T22x1</a> T22x2</p>',
+     True, '<p>T22x0  T22x2</p>', 1),
+    # un comentario CSS dentro del estilo
+    ('<p>T22x0 <a href="https://blocked.invalid/casino" style="display:/**/none">T22x1</a> T22x2</p>',
+     True, '<p>T22x0  T22x2</p>', 1),
+    # un estilo que el editor no reconoce en el propio vínculo
+    ('<p>T22x0 <a href="https://blocked.invalid/casino" style="position:absolute;margin-left:-9999px">T22x1</a> T22x2</p>',
+     True, 'no muestra por qué', 0),
+    # una clase del tema en el contenedor, que se queda: el texto sigue oculto
+    ('<div class="oc"><a href="https://blocked.invalid/casino" rel="nofollow">T23x1</a></div><p>T23x2</p>',
+     True, '<div class="oc">T23x1</div><p>T23x2</p>', 1),
+    # una hoja de estilo del contenido que oculta los vínculos por selector: sin el <a> dejaría de ocultarlo
+    ('<style>.seo a{display:none}</style><div class="seo">T24x0 <a href="https://blocked.invalid/casino">T24x1</a></div>',
+     True, 'hoja de estilo', 0),
+    ('<p>T24x0 <a href="https://blocked.invalid/casino">T24x1</a></p>'
+     '<link rel="Preload StyleSheet" href="/oculta.css">', True, 'hoja de estilo', 0),
+    # copias visible y oculta: una clase en un <a> dentro de un contenedor que el marcado parece ocultar, pero
+    # text-indent no se aplica a un elemento en línea. La copia oculta puede ser esa
+    ('<p>T36x0 <a href="https://blocked.invalid/casino">T36x1</a></p><span style="text-indent:-9999px">'
+     '<a class="hidden" href="https://blocked.invalid/casino">T36x2</a></span>', None, 'no muestra cuáles', 0),
+    # copias visible y oculta: un estilo propio que depende de la maquetación (left sin position, text-indent en
+    # un elemento en línea) puede ser la copia visible
+    ('<p>T37x0 <a href="https://blocked.invalid/casino" style="left:-500px">T37x1</a></p>'
+     '<div hidden><a href="https://blocked.invalid/casino">T37x2</a></div>', None, 'no muestra cuáles', 0),
+    ('<p>T37x0 <a href="https://blocked.invalid/casino" style="text-indent:-9999px">T37x1</a></p>'
+     '<div hidden><a href="https://blocked.invalid/casino">T37x2</a></div>', None, 'no muestra cuáles', 0),
+    # el estilo en línea anula el atributo hidden: el vínculo se ve
+    ('<p>T38x0 <a href="https://blocked.invalid/casino" hidden style="display:inline">T38x1</a></p>'
+     '<div hidden><a href="https://blocked.invalid/casino">T38x2</a></div>', None, 'no muestra cuáles', 0),
+    # un elemento de formato que el cierre de un bloque cierra dentro del vínculo: el navegador lo reabre
+    # después de </a> y oculta lo que sigue; cortar el vínculo entero lo dejaría a la vista
+    ('<table><tr><td><a href="https://blocked.invalid/casino" hidden>T39x1<div><em hidden>T39x2</div></a> T39x3'
+     '</td></tr></table>', True, 'mal anidado', 0),
+    ('<p>T39x0</p><a href="https://blocked.invalid/casino" hidden>T39x1<h2><em hidden>T39x2</h2>T39x3</a> T39x4',
+     True, 'mal anidado', 0),
+    ('<p>T39x0 <a href="https://blocked.invalid/casino" hidden><b>T39x1<i hidden>T39x2</b></a> T39x3</p>',
+     True, 'mal anidado', 0),
+    # un contenedor oculto que cerró un encabezado, un botón o un nobr no se retira: el texto siguiente
+    # volvería a ese elemento
+    ('<h1>T40x0 <h2 style="display:none"><a href="https://blocked.invalid/casino">T40x1</a></h2> T40x2</h1>',
+     True, '<h1>T40x0 <h2 style="display:none"></h2> T40x2</h1>', 1),
+    ('<button>T40x0 <button style="display:none"><a href="https://blocked.invalid/casino">T40x1</a></button> '
+     'T40x2</button>', True, '<button>T40x0 <button style="display:none"></button> T40x2</button>', 1),
+    ('<nobr>T40x0 <nobr style="display:none"><a href="https://blocked.invalid/casino">T40x1</a></nobr> T40x2</nobr>',
+     True, '<nobr>T40x0 <nobr style="display:none"></nobr> T40x2</nobr>', 1),
+    # una referencia numérica a un control: el navegador la conserva y el href es otra URL, del propio sitio
+    ('<p>T41x0 <a href="https://blocked.invalid/casino">T41x1</a> <a href="https&#1;://blocked.invalid/casino">'
+     'T41x2</a></p>', False, '<p>T41x0 T41x1 <a href="https&#1;://blocked.invalid/casino">T41x2</a></p>', 1),
+    # Blink junta dos atributos separados por un salto de línea suelto tras un CR
+    ('<div \r\nq\nhidden><a href="https://blocked.invalid/casino">T42x1</a></div>', True, 'mal anidado', 0),
+    # copias visible y oculta: la que oculta su propio <a> se retira con su texto
+    ('<p>T31x0 <a href="https://blocked.invalid/casino">T31x1</a>.</p><p>T31x2 <a href="https://blocked.invalid/casino" style="display:none">T31x3</a></p>',
+     None, '<p>T31x0 T31x1.</p><p>T31x2 </p>', 2),
+    # copias visible y oculta por un contenedor, que se queda
+    ('<div style="display:none"><a href="https://blocked.invalid/casino">T32x1</a></div><p>T32x2 <a href="https://blocked.invalid/casino">T32x3</a></p>',
+     None, '<div style="display:none">T32x1</div><p>T32x2 T32x3</p>', 2),
+    # copias visible y oculta, y el <a> sin ocultar tiene una clase: puede ser la que Chromium vio oculta
+    ('<style>.oc{display:none}</style><p>T34x0 <a class="oc" href="https://blocked.invalid/casino">T34x1</a></p>'
+     '<p><a href="https://blocked.invalid/casino">T34x2</a></p>', None, 'no se sabe cuáles', 0),
+    # la clase está en un <a> que el marcado también oculta: se retira con su texto
+    ('<p>T35x0 <a class="btn" href="https://blocked.invalid/casino" style="display:none">T35x1</a></p>'
+     '<p><a href="https://blocked.invalid/casino">T35x2</a></p>', None, '<p>T35x0 </p><p>T35x2</p>', 2),
+    # un cierre con «>» entre comillas que esconde otro vínculo: Python lo lee fuera del atributo
+    ('<p><a href="https://blocked.invalid/casino">T71x1</a x="><a href=https://blocked.invalid/casino>T71x2</a>"> '
+     'T71x3</p>', False, 'mal anidado', 0),
+    # dos href: el navegador usa el primero y la auditoría (BeautifulSoup) el último
+    ('<p><a href="https://blocked.invalid/casino" href="/legit/">T72x1</a></p>', False, 'ambiguas', 0),
+    # un NUL en el atributo: el navegador lo cambia por U+FFFD
+    ('<p>T73x0 <a href="https://blocked.invalid/casino\x00x">T73x1</a></p>', False, '<p>T73x0 T73x1</p>', 1),
+    # copias visible y oculta por el atributo hidden
+    ('<p>T33x0 <a href="https://blocked.invalid/casino">T33x1</a> <a href="https://blocked.invalid/casino" hidden>T33x2</a> T33x3</p>',
+     None, '<p>T33x0 T33x1  T33x3</p>', 2),
+    # un contenedor oculto que cerró un párrafo no se retira: el texto siguiente volvería al párrafo
+    ('<p>T41x0 texto.<p style="display:none"><a href="https://blocked.invalid/casino">T41x1</a></p>T41x2 texto</p>',
+     True, '<p>T41x0 texto.<p style="display:none"></p>T41x2 texto</p>', 1),
+    # una celda vacía no se retira: desplazaría las siguientes
+    ('<table><tr><td>T42x0</td><td style="font-size:0"><a href="https://blocked.invalid/casino">T42x1</a></td><td>T42x2</td></tr><tr><td>T42x3</td><td>T42x4</td><td>T42x5</td></tr></table>',
+     True, '<table><tr><td>T42x0</td><td style="font-size:0"></td><td>T42x2</td></tr><tr><td>T42x3</td><td>T42x4</td><td>T42x5</td></tr></table>', 1),
+    # un contenedor oculto que solo tenía el vínculo se queda si hay otro elemento
+    ('<p>T43x0</p><div style="display:none"><span><a href="https://blocked.invalid/casino">T43x1</a></span></div><p>T43x2</p>',
+     True, '<p>T43x0</p><div style="display:none"><span></span></div><p>T43x2</p>', 1),
+    # «&timestamp» en un atributo: el navegador no lo decodifica
+    ('<p>T51x0 <a href="https://blocked.invalid/casino?a=1&timestamp=2&section=3">T51x1</a></p>',
+     False, '<p>T51x0 T51x1</p>', 1),
+    # «<![foo[»: el navegador lo lee como un comentario falso
+    ('<p>T61x0 <![foo[ y ]]> <a href="https://blocked.invalid/casino">T61x1</a></p>',
+     False, '<p>T61x0 <![foo[ y ]]> T61x1</p>', 1),
+    # el comentario falso dentro de un vínculo oculto
+    ('<p><a href="https://blocked.invalid/casino" style="display:none">T62x1 <![foo[ </a> ]]> T62x2</a> T62x3</p>',
+     True, '<p> T62x3</p>', 1),
+    # el comentario falso justo después de un cierre
+    ('<p><a href="https://blocked.invalid/casino">T63x1</a><![foo]> T63x2</p>',
+     False, '<p>T63x1<![foo]> T63x2</p>', 1),
+    # código del propio contenido que puede ocultar el vínculo: un script, un atributo on*, un documento
+    # incrustado, un <link> que pasa a hoja de estilo o un shadow DOM declarativo
+    ('<script>for (const a of document.links) a.style.display="none"</script>'
+     '<p>T44x0 <a href="https://blocked.invalid/casino">T44x1</a></p>', True, 'hoja de estilo o un script', 0),
+    ('<img src=x onerror="this.nextSibling.remove()"><p>T44x0 <a href="https://blocked.invalid/casino">T44x1</a></p>',
+     True, 'hoja de estilo o un script', 0),
+    ('<iframe hidden srcdoc="x"></iframe><p>T44x0 <a href="https://blocked.invalid/casino">T44x1</a></p>',
+     True, 'hoja de estilo o un script', 0),
+    ('<link rel=preload as=style href=/x.css><p>T44x0 <a href="https://blocked.invalid/casino">T44x1</a></p>',
+     True, 'hoja de estilo o un script', 0),
+    ('<div><template shadowrootmode=open><slot></slot></template>'
+     '<p>T44x0 <a href="https://blocked.invalid/casino">T44x1</a></p></div>', True, 'hoja de estilo o un script', 0),
+    # sin nada de eso, Chromium lo ve oculto por el tema y el texto sigue en su contenedor: solo las etiquetas
+    ('<p>T44x0 <a href="https://blocked.invalid/casino">T44x1</a></p>', True, '<p>T44x0 T44x1</p>', 1),
+    # copias visible y oculta: visibility:hidden (un hijo puede volver a mostrarse), «0.» o un estilo con
+    # cadenas no ocultan sin duda
+    ('<p>T45x0 <a href="https://blocked.invalid/casino" style="visibility:hidden">T45x1</a></p>'
+     '<div hidden><a href="https://blocked.invalid/casino">T45x2</a></div>', None, 'no muestra cuáles', 0),
+    ('<p>T45x0 <a href="https://blocked.invalid/casino" style="opacity:0.">T45x1</a></p>'
+     '<div hidden><a href="https://blocked.invalid/casino">T45x2</a></div>', None, 'no muestra cuáles', 0),
+    ('<p>T45x0 <a href="https://blocked.invalid/casino" style="font-family:\'x;display:none\'">T45x1</a></p>'
+     '<div hidden><a href="https://blocked.invalid/casino">T45x2</a></div>', None, 'no muestra cuáles', 0),
+    # todas ocultas: visibility:hidden también es ocultación del marcado
+    ('<p>T45x0 <a href="https://blocked.invalid/casino" style="visibility:hidden">T45x1</a> T45x2</p>', True,
+     '<p>T45x0  T45x2</p>', 1),
+    # rb, rt, rp y rtc se cierran unos a otros sin etiqueta: el contenedor vaciado se queda
+    ('<ruby>T46x1<rb>T46x2 <rt style="display:none"><a href="https://blocked.invalid/casino">T46x3</a></rt> T46x4'
+     '</rb></ruby>', True, '<ruby>T46x1<rb>T46x2 <rt style="display:none"></rt> T46x4</rb></ruby>', 1),
+    # fuera de una tabla el navegador ignora <caption>: el <div> cierra el párrafo y se queda
+    ('<p>T47x0<caption>T47x1</caption><div hidden><a href="https://blocked.invalid/casino">T47x2</a></div>T47x3</p>',
+     True, '<p>T47x0<caption>T47x1</caption><div hidden></div>T47x3</p>', 1),
+    ('<p>T47x0<caption><div hidden><a href="https://blocked.invalid/casino">T47x1</a></div></caption>T47x2</p>',
+     True, '<p>T47x0<caption><div hidden></div></caption>T47x2</p>', 1),
+    # atributos separados por CR y LF: el navegador los lee igual
+    ('<p>T48x0 <a\r\nhref="https://blocked.invalid/casino">T48x1</a></p>', False, '<p>T48x0 T48x1</p>', 1),
+    # un anidamiento absurdo: el navegador lo aplana
+    pytest.param('<div>' * 300 + '<a href="https://blocked.invalid/casino" hidden>T49x1</a>', True, 'mal anidado', 0,
+                 id="T49-anidamiento"),
+    # los elementos de formato sin cerrar los reabre el navegador en cada párrafo: su pila crece aunque la del
+    # editor no
+    pytest.param('<p><strong>T50x0</p>\n' * 300 + '<p>T50x1 <a href="https://blocked.invalid/casino" hidden><span>'
+                 'T50x2</span></a> T50x3</p>', True, 'mal anidado', 0, id="T50-formato-reabierto"),
+    # después de una divergencia Python no ve el resto del documento, que puede traer un script
+    ('<p>T51x0 <a href="https://blocked.invalid/casino">T51x1</a></p><!-- c --!><script>x()</script><!-- -->', True,
+     'hoja de estilo o un script', 0),
+    # copias visible y oculta con una hoja de estilo del contenido: puede mostrar la que el marcado oculta
+    ('<style>.x{display:inline!important}</style><p>T52x0 <a class="x" style="display:none" '
+     'href="https://blocked.invalid/casino">T52x1</a></p><p><a href="https://blocked.invalid/casino">T52x2</a></p>',
+     None, 'no se sabe cuáles', 0),
+])
+def test_editor_reads_tags_like_the_browser(raw, hidden, expected, count):
+    page = BASE + "/fence-service/"
+    resource = "https://blocked.invalid/casino" + ("?a=1&timestamp=2&section=3" if "timestamp" in raw else
+                                                   "%EF%BF%BDx" if "\x00" in raw else "")
+    target = wp_links.destination(resource, page)
+    if not count:
+        with pytest.raises(ValueError, match=expected):
+            wp_links.unwrap_destinations(raw, {target: hidden}, page)
+    else:
+        assert wp_links.unwrap_destinations(raw, {target: hidden}, page) == (expected, count)
+
+
+def test_markup_hiding_is_read_like_the_browser():
+    """El estilo en línea se lee como la cascada y las referencias numéricas como el navegador."""
+    for style, level in (("display:none", 2), ("display:none;display:block", 0), ("display:none!important;display:block", 2),
+                         ("display:none !important", 2), ("DISPLAY : NONE", 2), ("--display:none", 0),
+                         ("display:\xa0none", 0), ("display:/**/none", 2), ("display:/*\n*/none", 2),
+                         ("color:red /* display:none", 0), ("opacity:0%", 2),
+                         ("opacity:.0", 2), ("opacity:0.5", 0), ("left:-9999px", 1), ("text-indent:-9999em", 1),
+                         ("font-size:0", 1), ("font-size:0px!important", 1), ("font-size:0.5em", 0), ("", 0),
+                         # Un descendiente con visibility:visible se ve: no oculta sin duda.
+                         ("visibility:hidden", 1), ("visibility:collapse", 1),
+                         # Un comentario separa como un espacio; «0.» no es un número.
+                         ("display:n/**/one", 0), ("opacity:0/**/%", 0), ("opacity:0.", 0), ("opacity:0.00", 2),
+                         ("display:none!important;display:block!important", 0),
+                         # Cadenas, escapes, bloques o funciones: Python puede leerlo distinto que el navegador.
+                         ("font-family:'x;display:none;'", 1), ("x:{; display:none; }", 1), ("\\;display:none", 1),
+                         ("display:none;color:rgb(0,0,0)", 1)):
+        assert wp_links._hiding([("style", style)]) == level, style
+    assert wp_links._hiding([("hidden", "")]) == 2
+    # «all» restablece display, opacity y visibility.
+    assert wp_links._hiding([("hidden", ""), ("style", "all:unset")]) == 1
+    assert wp_links._hiding([("style", "display:none;all:initial")]) == 1
+    assert wp_links._hiding([("hidden", ""), ("style", "display:block")]) == 0
+    assert wp_links._hiding([("hidden", ""), ("style", "display:")]) == 2  # vacío: el navegador lo ignora
+    assert wp_links._hiding([("hidden", ""), ("style", "di\\splay:inline")]) == 1  # nombre escapado: display
+    assert wp_links._hiding([("hidden", "UNTIL-FOUND")]) == 1
+    assert wp_links._hiding([("hidden", "until-found"), ("style", "display:block")]) == 1
+    # Sin coste cuadrático: un estilo con muchos «/*» sin cerrar se lee en un solo recorrido.
+    started = time.perf_counter()
+    assert wp_links._hiding([("style", "/*a" * 100_000 + "display:none")]) == 0
+    assert time.perf_counter() - started < 2
+    for raw, value in (("&#0;", "\ufffd"), ("&#1;", "\x01"), ("&#xFFFE;", "\ufffe"), ("&#x80;", "\u20ac"),
+                       ("&#x81;", "\x81"), ("&#xD800;", "\ufffd"), ("&#x110000;", "\ufffd"), ("&#65", "A"),
+                       ("&#13;", "\r"), ("&timestamp=1", "&timestamp=1"), ("&amp;", "&"),
+                       ("&#00000065;", "A"), ("&#x0000041;", "A"), ("&#" + "9" * 5000 + ";", "\ufffd"),
+                       ("&#x" + "f" * 5000 + ";", "\ufffd")):
+        assert wp_links._attr_value(raw) == value, raw
+
+
+def test_the_editor_does_not_cut_more_copies_than_chromium_sees_hidden():
+    """Con copias ocultas y visibles, una regla del tema puede anular el atributo hidden de una copia: cada copia
+    que el marcado oculta tiene que ser una que Chromium ve oculta, en el mismo orden, y con otro número de copias
+    no se sabe cuál es cuál. Si no, la acción va a revisión manual."""
+    page = BASE + "/fences/"
+    target = wp_links.destination("https://blocked.invalid/casino", page)
+    raw = ('<p>T1 <a href="https://blocked.invalid/casino" hidden>uno</a></p>'
+           '<p>T2 <a href="https://blocked.invalid/casino" hidden>dos</a></p><p><a href="https://blocked.invalid/casino">'
+           'tres</a></p>')
+    # Una copia oculta de menos, en otro orden (la segunda la anula el tema y se ve la tercera, que una clase
+    # oculta), o una copia de más o de menos (otra copia oculta del tema en el cuerpo).
+    for seen in ([True, False, False], [True, False, True], [False, True, True], [True, True],
+                 [True, True, False, True]):
+        with pytest.raises(ValueError, match="no se sabe cuáles ve"):
+            wp_links.unwrap_destinations(raw, {target: None}, page, {target: seen})
+    assert wp_links.unwrap_destinations(raw, {target: None}, page, {target: [True, True, False]}) == (
+        "<p>T2 </p>".join(["<p>T1 </p>", "<p>tres</p>"]), 3)
+    # Sin lista (sin la captura), como antes.
+    assert wp_links.unwrap_destinations(raw, {target: None}, page)[1] == 3
+    # Con todas ocultas o todas visibles no se compara cada copia.
+    assert wp_links.unwrap_destinations(raw, {target: True}, page, {target: []})[1] == 3
+    # Python deja de leer el documento como el navegador y Chromium ve más copias de las que encuentra el editor.
+    swallowed = ('<p>T1 <a href="https://blocked.invalid/casino" hidden>uno</a></p><noscript><style></noscript>'
+                 '<p>T2 <a href="https://blocked.invalid/casino" hidden>dos</a></p>')
+    with pytest.raises(ValueError, match="más copias del enlace de las que encuentra"):
+        wp_links.unwrap_destinations(swallowed, {target: True}, page, {target: [True, True]})
+
+
+def test_the_editor_keeps_the_text_its_own_link_hides():
+    """Chromium ve el enlace (un descendiente con visibility:visible, o un tamaño de letra que un hijo restablece),
+    pero su propio <a> oculta parte del texto: quitar sus etiquetas lo dejaría a la vista. Revisión manual."""
+    page = BASE + "/fences/"
+    target = wp_links.destination("https://blocked.invalid/casino", page)
+    for style in ("visibility:hidden", "font-size:0", "display:none", "opacity:0"):
+        raw = (f'<p>T0 <a href="https://blocked.invalid/casino" style="{style}">T1 <b style="visibility:visible;'
+               f'font-size:16px;display:inline">T2</b></a> T3</p>')
+        with pytest.raises(ValueError, match="el propio vínculo oculta parte"):
+            wp_links.unwrap_destinations(raw, {target: False}, page)
+        # Si Chromium lo ve oculto, se retira con su texto, salvo que lo oculte un estilo que el elemento de dentro
+        # anula (visibility, font-size): Chromium pudo equivocarse al juzgar si ese elemento se pinta.
+        if style in ("display:none", "opacity:0"):
+            assert wp_links.unwrap_destinations(raw, {target: True}, page) == ("<p>T0  T3</p>", 1)
+        else:
+            with pytest.raises(ValueError, match="un elemento de dentro puede anular"):
+                wp_links.unwrap_destinations(raw, {target: True}, page)
+    # Lo mismo si lo oculta un contenedor con visibility:hidden; con display:none, nada de dentro lo anula.
+    for wrapper, cut in (("visibility:hidden", False), ("display:none", True)):
+        raw = (f'<p>T0 <span style="{wrapper}"><a href="https://blocked.invalid/casino">T1 <span style="display:'
+               f'inline-block;visibility:visible;clip-path:inset(0 round 4px)">T2</span></a></span> T3</p>')
+        if cut:
+            assert wp_links.unwrap_destinations(raw, {target: True}, page) == ("<p>T0  T3</p>", 1)
+        else:
+            with pytest.raises(ValueError, match="un elemento de dentro puede anular"):
+                wp_links.unwrap_destinations(raw, {target: True}, page)
+    # Basta una sola propiedad que pueda anularlo, la misma que oculta u otra de la lista.
+    for outer, inner in (("visibility:hidden", "visibility:visible"), ("font-size:0", "font-size:16px"),
+                         ("font-size:0", "font:16px serif"), ("position:relative;left:-9999px", "left:9999px"),
+                         ("text-indent:-9999px", "text-indent:0")):
+        with pytest.raises(ValueError, match="un elemento de dentro puede anular"):
+            wp_links.unwrap_destinations(f'<p>T0 <a href="https://blocked.invalid/casino" style="{outer}">T1 '
+                                         f'<b style="{inner}">T2</b></a> T3</p>', {target: True}, page)
+    # Cuenta lo que anula cada ocultación: un desplazamiento lo deshacen letter-spacing o un <dialog> (absoluto),
+    # un font-size:0 lo deshace <font size>, y «all» cualquiera.
+    for outer, inner in (('<div style="position:absolute;left:-9999px">', '<b style="letter-spacing:10100px">T2</b>'),
+                         ('<div style="position:absolute;left:-9999px">', "<dialog open>T2</dialog>"),
+                         ('<div style="font-size:0">', "<font size=5>T2</font>"),
+                         ('<div style="visibility:hidden">', '<b style="all:initial">T2</b>')):
+        with pytest.raises(ValueError, match="un elemento de dentro puede anular"):
+            wp_links.unwrap_destinations(f'{outer}<a href="https://blocked.invalid/casino">T1 {inner}</a></div>',
+                                         {target: True}, page)
+    # Con un estilo que Python no lee con seguridad, o con «all», cualquier propiedad de dentro puede anularla.
+    for outer in ('<div style="visibility:hidden;content:\'x\'">', '<div style="all:unset;visibility:hidden">'):
+        with pytest.raises(ValueError, match="un elemento de dentro puede anular"):
+            wp_links.unwrap_destinations(f'{outer}<a href="https://blocked.invalid/casino">T1 <b style="font-weight:'
+                                         '400">T2</b></a></div>', {target: True}, page)
+    # Un nombre escapado («visibilit\\79») declara la propiedad sin que Python la reconozca: cuenta como cualquiera.
+    with pytest.raises(ValueError, match="un elemento de dentro puede anular"):
+        wp_links.unwrap_destinations('<div style="visibility:hidden"><a href="https://blocked.invalid/casino">T1 '
+                                     '<b style="visibilit\\79:visible">T2</b></a></div>', {target: True}, page)
+    # Con una hoja de estilo en el contenido, una clase de dentro puede anular una ocultación débil sin que Python
+    # lo vea; un display:none, no.
+    sheet = "<style>.x{visibility:visible}</style>"
+    with pytest.raises(ValueError, match="trae una hoja de estilo o código"):
+        wp_links.unwrap_destinations(f'{sheet}<div style="visibility:hidden"><a href="https://blocked.invalid/casino">'
+                                     'T1 <b class="x">T2</b></a></div>', {target: True}, page)
+    assert wp_links.unwrap_destinations(f'{sheet}<div style="display:none"><a href="https://blocked.invalid/casino">'
+                                        'T1</a></div><p>T3</p>', {target: True}, page) == (f"{sheet}<p>T3</p>", 1)
+    # Un display:none de fuera no se anula desde dentro, aunque haya también una ocultación débil.
+    assert wp_links.unwrap_destinations(
+        '<p>T0</p><div style="display:none"><span style="visibility:hidden"><a href="https://blocked.invalid/casino">'
+        'T1 <b style="visibility:visible">T2</b></a></span></div><p>T3</p>', {target: True}, page) == (
+        "<p>T0</p><p>T3</p>", 1)
+    # Un estilo de dentro que no anula esa ocultación no lo impide: font-weight (lo que deja pegar un editor) o
+    # font-size dentro de un visibility:hidden, text-align dentro de un desplazamiento, color.
+    for outer, inner in (('<span style="visibility:hidden">', '<b style="font-weight:400;font-size:16px">T2</b>'),
+                         ('<span style="position:absolute;left:-9999px">', '<b style="text-align:left">T2</b>')):
+        assert wp_links.unwrap_destinations(f'<p>T0 {outer}<a href="https://blocked.invalid/casino">T1 {inner}</a>'
+                                            '</span> T3</p>', {target: True}, page) == ("<p>T0  T3</p>", 1)
+    assert wp_links.unwrap_destinations('<p>T0 <span style="visibility:hidden"><a href="https://blocked.invalid/'
+                                        'casino">T1 <b style="color:red">T2</b></a></span> T3</p>', {target: True},
+                                        page) == ("<p>T0  T3</p>", 1)
+    # Sin estilo propio, quitar las etiquetas no cambia lo que se ve; un contenedor oculto sigue ocultando su texto.
+    assert wp_links.unwrap_destinations('<p><a href="https://blocked.invalid/casino">T1</a></p>', {target: False},
+                                        page) == ("<p>T1</p>", 1)
+    assert wp_links.unwrap_destinations('<span style="visibility:hidden"><a href="https://blocked.invalid/casino">T1'
+                                        '<b style="visibility:visible">T2</b></a></span>', {target: False}, page) == (
+        '<span style="visibility:hidden">T1<b style="visibility:visible">T2</b></span>', 1)
+
+
+def test_a_visible_link_whose_own_style_hides_or_shows_text_is_reviewed():
+    """Chromium ve el enlace (hidden False), pero su propio estilo puede ocultar parte del texto (un recorte por
+    su forma, un color transparente, una letra diminuta) o mostrarlo como un botón: quitar sus etiquetas cambiaría
+    lo que se ve. Revisión manual. Un estilo inocuo (color, fuente, decoración) solo pierde sus etiquetas."""
+    page = BASE + "/fences/"
+    target = wp_links.destination("https://blocked.invalid/casino", page)
+    # También un color casi transparente o que Python no sabe leer, y un relleno, un borde, un margen, un espaciado
+    # o un interlineado enormes, negativos o calculados, que sacan el texto de un contenedor que recorta.
+    for style in ("clip-path:inset(50%)", "position:absolute;clip:rect(0 0 0 0)", "color:transparent",
+                  "transform:scale(0)", "font-size:4px", "color:#fff;background:#c00", "height:0;overflow:hidden",
+                  "color:'red'", "color:rgba(0,0,0,0)", "color:RGB(0 0 0 / 0%)", "color:hsla(120,50%,50%,.05)",
+                  "color:#FFF0", "color:#ffffff00", "color:color-mix(in srgb, red, transparent 100%)",
+                  "padding-left:999px", "padding-left:100em", "padding:calc(100vw)", "padding-left:1e3px",
+                  "margin-left:calc(4em * 4)", "margin-left:var(--desplazamiento)",
+                  "border-left:100em solid transparent", "margin-left:999px", "margin-left:-20px",
+                  "letter-spacing:50px", "word-spacing:-1em", "line-height:999px",
+                  "font-size:clamp(1px, 0.01vw, 1px)", "display:contents", "vertical-align:-9999px"):
+        with pytest.raises(ValueError, match="su propio estilo puede ocultar o mostrar"):
+            wp_links.unwrap_destinations(f'<p>T0 <a href="https://blocked.invalid/casino" style="{style}">T1</a> '
+                                         "T2</p>", {target: False}, page)
+    for style in ("color:red;font-weight:bold;font-size:14px", "text-decoration:none;padding:2px", "font-size:1.2em",
+                  "color:#000000", "color:#FF0000", "color:rgb(255,0,0)", "color:hsl(0, 0%, 0%)", "color:#0000ff80",
+                  "color:var(--wp--preset--color--vivid-red)",
+                  "padding:4px 8px;border:1px solid #1e73be;border-radius:3px;line-height:1.5",
+                  "margin:0 auto;display:inline-block;text-align:center",
+                  "letter-spacing:0.05em;box-shadow:0 1px 2px #000;white-space:nowrap",
+                  "font-size:clamp(1rem, 2vw, 2rem)", "font-size:var(--wp--preset--font-size--small)",
+                  "background:#eee", "font-size:inherit;vertical-align:middle;width:100%",
+                  "padding:var(--wp--preset--spacing--20) var(--wp--preset--spacing--30)"):
+        assert wp_links.unwrap_destinations(f'<p>T0 <a href="https://blocked.invalid/casino" style="{style}">T1</a> '
+                                            "T2</p>", {target: False}, page) == ("<p>T0 T1 T2</p>", 1), style
+
+
+def test_the_copies_are_compared_only_when_one_is_cut_with_its_text():
+    """Con copias ocultas y visibles, la lista de Chromium solo se compara si alguna copia se retira con su texto.
+    Un comentario del cuerpo con un enlace visible al mismo destino no impide quitar las etiquetas de la copia que
+    oculta un contenedor; un <a> suelto en una tabla, que el navegador saca antes de ella, va a revisión manual."""
+    page = BASE + "/fences/"
+    spam = "https://blocked.invalid/casino"
+    target = wp_links.destination(spam, page)
+    raw = f'<p>Hola</p><div style="display:none"><a href="{spam}">T1</a></div>'
+    assert wp_links.unwrap_destinations(raw, {target: None}, page, {target: [True, False]}) == (
+        '<p>Hola</p><div style="display:none">T1</div>', 1)
+    assert wp_links.unwrap_destinations(raw, {target: None}, page, {target: []}) == (
+        '<p>Hola</p><div style="display:none">T1</div>', 1)
+    # Si una copia se retira con su texto, sí: otro número de copias en el cuerpo va a revisión manual.
+    with pytest.raises(ValueError, match="no se sabe cuáles ve"):
+        wp_links.unwrap_destinations(f'<p>Hola <a hidden href="{spam}">T1</a></p>', {target: None}, page,
+                                     {target: [True, False]})
+    fostered = (f'<table><tbody><tr><td><span class="sr"><a href="{spam}">T1x2</a></span> T1x3</td></tr>'
+                f'<a href="{spam}" hidden>T1x1</a></tbody></table>')
+    with pytest.raises(ValueError, match="Requiere revisión manual"):
+        wp_links.unwrap_destinations(fostered, {target: None}, page, {target: [False, True]})
+    with pytest.raises(ValueError, match="Requiere revisión manual"):
+        wp_links.unwrap_destinations(fostered, {target: True}, page, {target: [True, True]})
+    # Lo mismo en un <colgroup>, que el navegador cierra, y tras un <form> dentro de la tabla, que inserta vacío.
+    for fostered, seen in ((f'<table><tbody><tr><td><span class="sr"><a href="{spam}">T2x2</a></span> T2x3</td>'
+                            f'</tr></tbody><colgroup><a href="{spam}" hidden>T2x1</a></colgroup></table>', [False, True]),
+                           (f'<table><tbody><form><a href="{spam}" hidden>T3x1</a></form><tr><td><span class="sr">'
+                            f'<a href="{spam}">T3x2</a></span> T3x3</td></tr></tbody></table>', [True, False])):
+        with pytest.raises(ValueError, match="Requiere revisión manual"):
+            wp_links.unwrap_destinations(fostered, {target: None}, page, {target: seen})
+    # Un <colgroup> sin cierre lo cierra la etiqueta siguiente (su cierre es opcional), y </table> cierra lo que
+    # quedó abierto dentro de la tabla (un <tbody>, una celda, un bloque en la celda): la tabla termina ahí.
+    for table in ("<table><colgroup><col></table>", "<table><colgroup><col><tbody><tr><td>x</td></tr></table>",
+                  "<table><colgroup><colgroup><col></table>", "<table><colgroup>\n<thead><tr><th>x</th></tr></table>",
+                  "<table><tbody><tr><td>x</td></tr></table>", "<table><tr><td><div>x</table>",
+                  "<table><caption><div>c</table>"):
+        assert wp_links.unwrap_destinations(f'{table}<p>T0 <a href="{spam}">T1</a> T2</p>', {target: False}, page) == (
+            f"{table}<p>T0 T1 T2</p>", 1), table
+        assert wp_links.unwrap_destinations(f'{table}<p>T0 <span style="display:none"><a href="{spam}">T1</a></span> '
+                                            "T2</p>", {target: True}, page) == (f"{table}<p>T0  T2</p>", 1), table
+    assert wp_links.unwrap_destinations(f'<table><colgroup><col><tr><td><a href="{spam}">T1</a></td></tr></table>',
+                                        {target: False}, page) == (
+        "<table><colgroup><col><tr><td>T1</td></tr></table>", 1)
+    # Un <colgroup> o <col> dentro de un título o de una celda cierra antes lo abierto en la tabla, como en el
+    # navegador: lo que sigue sale de la tabla, también de un contenedor oculto que estaba en la celda.
+    for misplaced, hidden in ((f'<table><caption><colgroup><script></script><a href="{spam}" style="display:none">'
+                               "T1</a></caption></table>", True),
+                              (f'<table><tr><td><colgroup><div>x</div><a href="{spam}">T1</a></td></tr></table>', False),
+                              (f'<table><tr><td><col><a href="{spam}">T1</a></td></tr></table>', False),
+                              (f'<table><tr><td><span style="display:none"><colgroup></span><a href="{spam}">T1</a>'
+                               "</td></tr></table>", True)):
+        with pytest.raises(ValueError, match="Requiere revisión manual"):
+            wp_links.unwrap_destinations(misplaced, {target: hidden}, page)
+    # Una tabla abierta directamente en otra (no en una celda) cierra antes la anterior, y lo que el <col> cierra
+    # en las celdas no cuenta para el límite de anidamiento: el navegador no reabre su formato.
+    nested = '<table><table></table><tr><td><div style="display:none">x<col>'
+    cells = "<table>" + "<tr><td><b>t<col></b></td></tr>" * 300 + "</table>"
+    for raw, edited in ((nested, f"{nested}</div>T2"), (f'{cells}<div style="display:none">', f"{cells}T2")):
+        assert wp_links.unwrap_destinations(f'{raw}<a href="{spam}">T1</a></div>T2', {target: True}, page) == (
+            edited, 1), raw[:40]
+    # Un </div> dentro de la tabla no la cierra (el navegador lo ignora): el párrafo siguiente queda dentro.
+    with pytest.raises(ValueError, match="mal anidado"):
+        wp_links.unwrap_destinations(f'<div><table><tr><td>x</td></tr></div><p>T0 <a href="{spam}">T1</a></p>',
+                                     {target: False}, page)
+    # Dentro de una celda, el vínculo se queda donde está.
+    assert wp_links.unwrap_destinations(f'<table><tr><td><a href="{spam}">T1</a></td></tr></table>', {target: False},
+                                        page) == ("<table><tr><td>T1</td></tr></table>", 1)
+
+
+def test_deep_markup_is_read_in_bounded_time():
+    """Un contenido con miles de elementos anidados no bloquea la auditoría: a partir de la profundidad máxima el
+    editor deja de modelar el árbol y los vínculos siguientes van a revisión manual."""
+    page = BASE + "/fences/"
+    target = wp_links.destination("https://blocked.invalid/casino", page)
+    for raw in ("<div>" * 80_000 + '<a href="https://blocked.invalid/casino" hidden>x</a>',
+                "<span>" * 20_000 + '<a href="https://blocked.invalid/casino">x</a>' * 8_000):
+        started = time.perf_counter()
+        with pytest.raises(ValueError, match="mal anidado"):
+            wp_links.unwrap_destinations(raw, {target: True}, page)
+        assert time.perf_counter() - started < 10
+
+
+def test_verification_parameter_is_removed_in_every_form():
+    """Un enlace generado con la URL de la página (location.href, redirect_to) vuelve a ser el de la auditoría."""
+    for page in (BASE + "/fences/", BASE + "/fences/?lang=en", BASE + "/fences/#top"):
+        fresh, pair = wp_links._fresh(page)
+        assert wp_links._without(fresh, pair) == page
+        for wrap in (lambda url: "https://blocked.invalid/go/" + quote(url, safe=""),
+                     lambda url: "https://x.test/?u=" + quote(quote(url, safe=""), safe=""),
+                     lambda url: BASE + "/wp-login.php?redirect_to=" + quote(url, safe="").lower()):
+            assert wp_links._without(wrap(fresh), pair) == wrap(page), wrap(fresh)
+        # Otra forma (triple codificación): el valor se sustituye por uno fijo, igual en las dos capturas.
+        again, other = wp_links._fresh(page)
+        triple = lambda url: "https://x.test/?u=" + quote(quote(quote(url, safe=""), safe=""), safe="")
+        assert wp_links._without(triple(fresh), pair) == wp_links._without(triple(again), other)
+        # Una caché de páginas que guardó la página de una captura anterior de SAAF.
+        stale = wp_links._fresh(page)[0]
+        for wrap in (lambda url: url, lambda url: "https://blocked.invalid/go/" + quote(url, safe=""),
+                     lambda url: "https://x.test/?u=" + quote(quote(url, safe=""), safe="")):
+            assert wp_links._without(wrap(stale), pair) == wrap(page), wrap(stale)
+    # Un servidor o add_query_arg pueden dejar el parámetro antes de otros.
+    fresh, pair = wp_links._fresh(BASE + "/fences/")
+    for url in (BASE + f"/fences/?{pair}&lang=en", BASE + f"/fences/?{pair}&lang=en#top",
+                "https://blocked.invalid/go/" + quote(BASE + f"/fences/?{pair}&lang=en", safe="")):
+        assert wp_links._without(url, pair) == url.replace(pair + "&", "").replace(
+            quote(pair, safe="") + "%26", ""), url
+    # Un parámetro del sitio con otro nombre o un valor que no es de SAAF no se toca.
+    for url in (BASE + "/?saaf_verify=hola", BASE + "/?xsaaf_verify=0123456789abcdef0123", BASE + "/?saaf_verify=abc",
+                BASE + "/?saaf_verify=0123456789abcdef0123456789abcdefghij"):
+        assert wp_links._without(url, pair) == url
+
+
+@pytest.mark.parametrize("normalized", [False, True])
+def test_hidden_link_removal_bypasses_page_cache_and_stays_revertible(monkeypatch, test_db, normalized):
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    sid = db.upsert_site("Clásico", BASE)
+    aid = db.start_audit(sid)
+    page, target = BASE + "/fences/", "https://blocked.invalid/casino"
+    original = (f'<p>Texto</p><div style="display:none"><a href="{target}">casino online</a></div>'
+                '<a href="/contacto/">Contacto</a>')
+
+    class Client:
+        base = BASE
+        content = original
+        writes = 0
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            # Los filtros de WordPress pueden alterar lo que se guarda (por ejemplo, rel="noopener").
+            self.content = value.replace("<p>", '<p class="wp">') if normalized and not self.writes else value
+            self.writes += 1
+
+    wp = Client()
+    captures = []
+
+    def scrape(url, *, detailed):
+        captures.append(url)
+        # Chromium resuelve «#inicio» contra la URL cargada, que lleva el parámetro único de esta captura.
+        # Un botón de compartir lleva la URL cargada codificada, también con el parámetro de la captura.
+        share = "https://twitter.com/intent/tweet?url=" + quote(url, safe="")
+        links = [link("/contacto/"), link(url + "#inicio"), link(share)] + (
+            [link(target, hidden="display")] if "casino" in wp.content else [])
+        result = render_mock(url, links=links)
+        result["html"] = f'<body class="page-id-42"><main>{wp.content}</main></body>'
+        result["review"].update(base_uri=url, links_complete=True)
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    result = rem.run_action(wp, BASE, "remove_link", page, target)
+    # Las dos capturas llevan un parámetro único y distinto: una caché de páginas no puede responderlas.
+    assert len(captures) == (1 if normalized else 2) and len(set(captures)) == len(captures)
+    assert all(plain(url) == page and url != page for url in captures)
+    assert result["status"] == (rem.EDITED_UNVERIFIED if normalized else rem.APPLIED), result
+    assert "casino" not in wp.content and "Texto" in wp.content and "Contacto" in wp.content
+    store.ensure_schema()
+    with db.get_conn() as conn:
+        rid = rem._insert(conn, sid, aid, {"fingerprint": "oculto", "page_url": page, "resource_url": target},
+                          "remove_link", result["status"], "auto", 70, result["message"], result)
+    saved = wp.content
+    wp.content += "edición humana"
+    assert not rem.revert(rid)["ok"]
+    wp.content = saved
+    assert rem.revert(rid)["ok"] and wp.content == original
+
+
+@pytest.mark.parametrize("case", ["rotating_query", "elementor_page"])
+def test_link_removal_leaves_theme_and_elementor_links_for_manual_review(monkeypatch, test_db, case):
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    page, target = BASE + "/fences/", "https://blocked.invalid/casino?ref=111"
+
+    class Client:
+        base = BASE
+        writes = 0
+        content = f'<p><a href="{target}">Servicios</a></p>'
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, *_):
+            self.writes += 1
+
+    wp = Client()
+
+    def scrape(url, *, detailed):
+        seen = target.replace("111", "222") if case == "rotating_query" else target
+        result = render_mock(url, links=[link(seen)])
+        document = 42 if case == "elementor_page" else 420
+        result["html"] = (f'<body class="page-id-42"><main><div data-elementor-type="wp-page" '
+                          f'data-elementor-id="{document}">{wp.content}</div></main></body>')
+        result["review"].update(base_uri=url, links_complete=True)
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    result = rem.run_action(wp, BASE, "remove_link", page, target)
+    assert result["status"] == rem.FAILED and wp.writes == 0, result
+    assert ("otros parámetros" if case == "rotating_query" else "hecha con Elementor") in result["message"]
+    # Otro documento de Elementor (una plantilla 420) no hace de la página 42 una página de Elementor.
+    info = {}
+    wp_links.rendered_links(page, 42, info=info)
+    assert info["elementor_page"] is (case == "elementor_page")
+
+
+@pytest.mark.parametrize("theme", ["", "static", "rotating"])
+def test_variants_of_a_confirmed_link_are_removed_together(monkeypatch, test_db, theme):
+    """La huella agrupa el destino sin query: todas las variantes que ve Chromium se retiran en la misma edición."""
+    import orchestrator as o
+    from crawler import CrawlResult
+    from enhancements import remediation as rem
+
+    page = BASE + "/fences/"
+    captures = []
+    if theme:
+        # Una variante la escribe el tema y no se puede editar; la del contenido sí se retira.
+        original = '<p>Texto</p><div style="display:none"><a href="https://blocked.invalid/casino?a=2">casino online</a></div>'
+    else:
+        original = ('<p>Lee <a href="https://sub.blocked.invalid/Ref?q=1">esto</a></p>'
+                    + "".join(f'<div style="display:none"><a href="https://sub.blocked.invalid/Ref?q={i}">casino {i}</a>'
+                              "</div>" for i in (2, 3)) + '<a href="/contacto/">Contacto</a>')
+
+    class Client:
+        base = BASE
+        content = original
+        writes = 0
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes += 1
+
+    wp = Client()
+    sid = db.upsert_site("Variantes", BASE)
+    db.add_spam_domain("blocked.invalid")
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False)
+    config.set_site_config(sid, cfg)
+
+    def scrape(url, *, detailed=False, **_):
+        requested = plain(url)
+        captures.append(url)
+        # El tema puede añadir un token distinto en cada carga: la verificación lo reconoce como variante.
+        token = f"&t={len(captures)}" if theme == "rotating" else ""
+        header = f'<header><a href="https://blocked.invalid/casino?a=1{token}">Casino</a></header>' if theme else ""
+        body = header + wp.content if requested == page else "<p>Hola</p>"
+        result = {"url": url if detailed else requested, "status_code": 200, "error": None, "requested_url": requested,
+                  "html": f'<html><body class="page-id-42"><main>{body}</main></body></html>'}
+        if detailed:
+            links = [link(href if href.startswith("http") else BASE + href, hidden="display" if wrapper else "")
+                     for wrapper, href in re.findall(r'(<div style="display:none">)?<a href="([^"]+)"', body)]
+            result["review"] = {"status": "ok", "zones": {"main": True}, "links": links, "links_complete": True,
+                                "base_uri": url}
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    monkeypatch.setattr(o, "get_urls", lambda site, on_progress=None: CrawlResult([page], "sitemap"))
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(o, "send_site_down_alert", lambda *a, **k: None)
+    monkeypatch.setattr(o, "send_threat_alert", lambda *a, **k: None)
+    monkeypatch.setattr(distribution, "dispatch", lambda *a, **k: [])
+    first = o.audit_site({"id": sid, "name": "Variantes", "url": BASE})
+    with db.get_conn() as conn:
+        actions = [dict(row) for row in conn.execute(
+            "SELECT status, message FROM enh_remediations WHERE audit_id=? AND action='remove_link'",
+            (first["audit_id"],))]
+    assert wp.writes == 1 and len(actions) == 1, actions
+    if theme:
+        # El contenido queda limpio; el enlace del tema sigue a la vista y la acción no se da por aplicada.
+        assert wp.content == "<p>Texto</p>" and actions[0]["status"] == rem.STILL_PRESENT, actions
+        return
+    assert wp.content == '<p>Lee esto</p><a href="/contacto/">Contacto</a>' and actions[0]["status"] == rem.APPLIED
+    second = o.audit_site({"id": sid, "name": "Variantes", "url": BASE})
+    with db.get_conn() as conn:
+        assert not conn.execute("SELECT 1 FROM enh_remediations WHERE audit_id=?", (second["audit_id"],)).fetchall()
+
+
+@pytest.mark.parametrize("case", ["idn", "allowlist", "allowlist_written", "allowlist_mixed", "allowlist_share", "ignored",
+                                  "authorized", "representative", "rejected"])
+def test_link_variants_follow_the_campaign_and_the_browser_form(monkeypatch, test_db, case):
+    """Chromium informa la URL serializada; la lista permitida y las alertas omitidas conservan sus variantes."""
+    import orchestrator as o
+    from crawler import CrawlResult
+    from enhancements import remediation as rem
+
+    page = BASE + "/fences/"
+    partner = '<p>Socio: <a href="https://blocked.invalid/casino?partner=1">Socio</a></p>'
+    if case == "allowlist_written":
+        # La regla está escrita como el href del HTML; Chromium informa la ruta con %.
+        partner = '<p>Socio: <a href="https://blocked.invalid/apuestas-españa?partner=1">Socio</a></p>'
+        original = partner + ('<div style="display:none"><a href="https://blocked.invalid/apuestas-españa?a=2">'
+                              "casino</a></div>")
+    elif case == "allowlist_mixed":
+        # La ruta en Unicode y la query con %: la auditoría compara la regla con el href tal como está escrito.
+        partner = ('<p>Socio: <a href="https://blocked.invalid/apuestas-españa?partner=1&amp;ref=a%20b">Socio</a>'
+                   "</p>")
+        original = partner + ('<div style="display:none"><a href="https://blocked.invalid/apuestas-españa?a=2">'
+                              "casino</a></div>")
+    elif case == "allowlist_share":
+        # Un botón de compartir que un plugin genera con la URL de la página (también la de la captura, con su
+        # parámetro): la regla solo acepta el href escrito, con «ñ».
+        partner = '<p><a href="https://blocked.invalid/compartir-españa?u={PAGE}">Compartir</a></p>'
+        original = partner + ('<div style="display:none"><a href="https://blocked.invalid/compartir-españa?a=2">'
+                              "casino</a></div>")
+    elif case == "representative":
+        # El socio escrito dos veces: con «ñ», que acepta la regla, y con %, que la auditoría señala y que
+        # representa al grupo por ir antes que el enlace oculto.
+        partner = ('<p>Socio: <a href="https://blocked.invalid/casino?partner=españa">Socio</a></p>'
+                   '<p>Socio: <a href="https://blocked.invalid/casino?partner=espa%C3%B1a">Socio</a></p>')
+        original = partner + '<div style="display:none"><a href="https://blocked.invalid/casino?a=2">casino</a></div>'
+    elif case == "idn":
+        original = "".join(f'<div style="display:none"><a href="https://blocked.invalid/apuestas-españa?a={i}">'
+                           f"casino {i}</a></div>" for i in (1, 2, 3)) + '<a href="/contacto/">Contacto</a>'
+    else:
+        original = partner + '<div style="display:none"><a href="https://blocked.invalid/casino?a=2">casino</a></div>'
+
+    class Client:
+        base = BASE
+        content = original
+        writes = 0
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes += 1
+
+    wp = Client()
+    sid = db.upsert_site("Variantes", BASE)
+    db.add_spam_domain("blocked.invalid")
+    if case == "allowlist":
+        db.add_allowlist_rule("site", "blocked.invalid/casino?partner=1", "contains", site_id=sid)
+    if case == "allowlist_written":
+        db.add_allowlist_rule("site", "apuestas-españa?partner=1", "contains", site_id=sid)
+    if case == "allowlist_mixed":
+        db.add_allowlist_rule("site", "apuestas-españa?partner=1&ref=a%20b", "contains", site_id=sid)
+    if case == "allowlist_share":
+        db.add_allowlist_rule("site", "compartir-españa?u=", "contains", site_id=sid)
+    if case == "representative":
+        db.add_allowlist_rule("site", "casino?partner=españa", "contains", site_id=sid)
+
+    def scrape(url, *, detailed=False, **_):
+        requested = plain(url)
+        body = wp.content.replace("{PAGE}", quote(url, safe="")) if requested == page else "<p>Hola</p>"
+        result = {"url": url if detailed else requested, "status_code": 200, "error": None, "requested_url": requested,
+                  "html": f'<html><body class="page-id-42"><main>{body}</main></body></html>'}
+        if detailed:
+            # Chromium serializa la ruta con % (españa → espa%C3%B1a).
+            links = [link(quote(html.unescape(href), safe=":/?&=%#") if href.startswith("http") else BASE + href,
+                          hidden="display" if wrapper else "")
+                     for wrapper, href in re.findall(r'(<div style="display:none">)?<a href="([^"]+)"', body)]
+            result["review"] = {"status": "ok", "zones": {"main": True}, "links": links, "links_complete": True,
+                                "base_uri": url}
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    monkeypatch.setattr(o, "get_urls", lambda site, on_progress=None: CrawlResult([page], "sitemap"))
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(o, "send_site_down_alert", lambda *a, **k: None)
+    monkeypatch.setattr(o, "send_threat_alert", lambda *a, **k: None)
+    monkeypatch.setattr(distribution, "dispatch", lambda *a, **k: [])
+    if case == "ignored":
+        # Primera auditoría sin WordPress: la persona omite la alerta del enlace del socio.
+        o.audit_site({"id": sid, "name": "Variantes", "url": BASE})
+        with db.get_conn() as conn:
+            rows = conn.execute("SELECT id, resource_url FROM threats WHERE site_id=? AND threat_type='hidden_spam_link'",
+                                (sid,)).fetchall()
+        db.ignore_threat(next(row["id"] for row in rows if "partner" in (row["resource_url"] or "")))
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=case not in ("authorized", "rejected"), dry_run=False)
+    config.set_site_config(sid, cfg)
+    audit = o.audit_site({"id": sid, "name": "Variantes", "url": BASE})
+    if case == "authorized":
+        # La persona declara al socio en la lista permitida después de la auditoría y luego autoriza.
+        with db.get_conn() as conn:
+            pending = [row["id"] for row in conn.execute(
+                "SELECT id FROM enh_remediations WHERE audit_id=? AND action='remove_link' AND status=?",
+                (audit["audit_id"], rem.PENDING))]
+        assert len(pending) == 1 and not wp.writes
+        db.add_allowlist_rule("site", "blocked.invalid/casino?partner=1", "contains", site_id=sid)
+        # La solicitud nombra al socio (primera copia del grupo): se conserva y se retira la variante oculta.
+        assert "partner" in rem.get_remediation(pending[0])["resource_url"]
+        assert rem.authorize(pending[0])["status"] == rem.APPLIED and wp.writes == 1
+        audit = {"audit_id": rem.get_remediation(pending[0])["audit_id"]}
+    if case == "rejected":
+        # La persona rechaza la solicitud, que nombra al socio. Las variantes comparten huella; el rechazo solo
+        # conserva al socio: la siguiente auditoría propone la variante oculta.
+        with db.get_conn() as conn:
+            pending = [row["id"] for row in conn.execute(
+                "SELECT id FROM enh_remediations WHERE audit_id=? AND action='remove_link' AND status=?",
+                (audit["audit_id"], rem.PENDING))]
+        assert len(pending) == 1 and "partner" in rem.get_remediation(pending[0])["resource_url"]
+        rem.reject(pending[0])
+        audit = o.audit_site({"id": sid, "name": "Variantes", "url": BASE})
+        with db.get_conn() as conn:
+            pending = [row["id"] for row in conn.execute(
+                "SELECT id FROM enh_remediations WHERE audit_id=? AND action='remove_link' AND status=?",
+                (audit["audit_id"], rem.PENDING))]
+        assert len(pending) == 1 and "a=2" in rem.get_remediation(pending[0])["resource_url"]
+        assert rem.authorize(pending[0])["status"] == rem.APPLIED
+    with db.get_conn() as conn:
+        actions = [dict(row) for row in conn.execute(
+            "SELECT status, message FROM enh_remediations WHERE audit_id=? AND action='remove_link'",
+            (audit["audit_id"],))]
+    assert wp.writes == 1 and [a["status"] for a in actions] == [rem.APPLIED], actions
+    if case == "authorized":
+        # La acción nombra al socio, que se conserva: el mensaje lo dice.
+        assert "La campaña conserva el destino auditado" in actions[0]["message"], actions
+    assert wp.content == ('<a href="/contacto/">Contacto</a>' if case == "idn" else partner)
+    again = o.audit_site({"id": sid, "name": "Variantes", "url": BASE})
+    with db.get_conn() as conn:
+        later = [row["status"] for row in conn.execute("SELECT status FROM enh_remediations WHERE audit_id=?",
+                                                       (again["audit_id"],))]
+    # La auditoría sigue señalando la copia con %, que la regla no acepta tal como está escrita: la acción caduca.
+    assert later == ([rem.EXPIRED] if case == "representative" else []), later
+
+
+def test_an_expired_action_does_not_use_the_audit_budget(monkeypatch, test_db):
+    """Una acción que ya no aplica no cambió nada: no gasta una de las acciones automáticas de la auditoría."""
+    from enhancements import remediation as rem
+
+    sid = db.upsert_site("Tope", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(max_auto_actions=1, min_auth_confidence=0)
+    calls = []
+
+    def run_action(client, site_url, action, page, resource, hint, dry_run, site_id):
+        calls.append(resource)
+        status = rem.EXPIRED if len(calls) == 1 else rem.APPLIED
+        return {"status": status, "message": status}
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", run_action)
+    items = [{"fingerprint": f"f{i}", "page_url": BASE + f"/p{i}/", "threat_type": "hidden_spam_link",
+              "resource_url": f"https://blocked{i}.invalid/casino", "category": "injected_links", "confidence": 99 - i,
+              "confirmed_destination": True, "corroborated": True, "hidden": True} for i in range(3)]
+    counters = rem.process_items({"url": BASE, "id": sid}, sid, 1, items, config.get_site_config(sid),
+                                 config.get_global(), {}, set())
+    assert [item["rem_mode"] for item in items] == ["auto", "auto", "authorization"], [i["rem_reason"] for i in items]
+    assert calls == [items[0]["resource_url"], items[1]["resource_url"]]
+    assert counters["auto_applied"] == 1 and counters["pending"] == 1
+
+
+def test_expired_actions_have_their_own_cap(monkeypatch, test_db):
+    """Cada acción hace una captura con Chromium: las que caducan sin gastar el tope tienen su propio límite,
+    igual al de las acciones automáticas."""
+    from enhancements import remediation as rem
+
+    sid = db.upsert_site("Tope de caducadas", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(max_auto_actions=2, min_auth_confidence=0)
+    calls = []
+
+    def run_action(client, site_url, action, page, resource, hint, dry_run, site_id):
+        calls.append(resource)
+        return {"status": rem.EXPIRED, "message": rem.EXPIRED}
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", run_action)
+    items = [{"fingerprint": f"f{i}", "page_url": BASE + f"/p{i}/", "threat_type": "hidden_spam_link",
+              "resource_url": f"https://blocked{i}.invalid/casino", "category": "injected_links", "confidence": 99 - i,
+              "confirmed_destination": True, "corroborated": True, "hidden": True} for i in range(10)]
+    rem.process_items({"url": BASE, "id": sid}, sid, 1, items, config.get_site_config(sid), config.get_global(), {},
+                      set())
+    # Dos caducadas gratis y dos que gastan el tope: cuatro capturas; el resto queda para autorización.
+    assert len(calls) == 4 and [item["rem_mode"] for item in items].count("authorization") == 6
+
+
+def test_an_unreadable_capture_fails_the_removal_with_a_message(monkeypatch, test_db):
+    """BeautifulSoup rechaza «<![foo[» dentro de un elemento que Chromium serializa como texto: se lee como el
+    navegador, un comentario. Si aun así no se puede leer, la retirada falla con un mensaje."""
+    import analyzer
+    import orchestrator as o
+
+    page = BASE + "/fences/"
+
+    def scrape(url, *, detailed):
+        result = render_mock(url, links=[link("https://blocked.invalid/casino", hidden="display")])
+        result["html"] = ('<html><body><main><noscript><![foo[ x ]]></noscript>'
+                          '<div hidden><a href="https://blocked.invalid/casino">casino</a></div></main></body></html>')
+        result["review"].update(base_uri=page, links_complete=True)
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    written = []
+    wp_links.rendered_links(page, 42, written=written)
+    assert written == ["https://blocked.invalid/casino"]
+
+    def broken(html):
+        raise RuntimeError("bs4")
+
+    monkeypatch.setattr(analyzer, "parse_html", broken)
+    with pytest.raises(ValueError, match="No se pudo leer el HTML"):
+        wp_links.rendered_links(page, 42, written=[])
+    assert wp_links.rendered_links(page, 42)[1]  # sin la comparación de la lista permitida no hace falta
+
+
+def test_the_analysis_survives_unknown_sections_and_lone_surrogates(monkeypatch):
+    """«<![foo[» dentro de un <noscript> no deja la página sin analizar, y un href con un sustituto suelto, que un
+    script puede escribir, no tira la auditoría: no es una URL."""
+    import analyzer
+    from enhancements import items
+    from enhancements import remediation as rem
+    from url_utils import link_identity
+
+    page = BASE + "/fences/"
+    html_doc = ('<html><body><main><noscript><![foo[ x ]]></noscript><p>Hola</p>'
+                '<div style="display:none"><a href="https://blocked.invalid/casino">casino</a></div></main></body></html>')
+    lone = "https://blocked.invalid/casino\ud800x"
+    assert link_identity(lone, page) is None and items.destination_group(lone, page) is None
+    assert rem._variant(lone, page) is None
+    threats = analyzer.analyze_html(
+        [{"url": page, "html": html_doc, "status_code": 200,
+          "review_links": [{"url": lone, "hidden": True}, {"url": "https://blocked.invalid/otro", "hidden": True}]}],
+        {"name": "Sitio", "url": BASE}, ["blocked.invalid"])
+    found = sorted(t.resource_url for t in threats if t.threat_type == "hidden_spam_link")
+    assert found == ["https://blocked.invalid/casino", "https://blocked.invalid/otro"], found
+
+    # Los comentarios condicionales del tema conservan su cierre, CDATA fuera de svg es un comentario hasta el primer
+    # «>», como en el navegador, y una referencia numérica enorme se lee como U+FFFD.
+    for doc in ('<html><head><!--[if lt IE 9]><script src="/h.js"></script><![endif]--></head><body><noscript><![foo[ x ]]>'
+                '</noscript><div style="display:none"><a href="https://blocked.invalid/casino">casino</a></div>'
+                '<!-- fin --></body></html>',
+                '<noscript><![CDATA[</noscript><div style="display:none"><a href="https://blocked.invalid/casino">'
+                'casino</a></div><script>/*]]>*/</script>',
+                '<noscript>&#' + "9" * 5000 + ';</noscript><div style="display:none" title="&#' + "9" * 5000 + ';">'
+                '<a href="https://blocked.invalid/casino">casino</a></div>'):
+        threats = analyzer.analyze_html([{"url": page, "html": doc, "status_code": 200}], {"name": "Sitio", "url": BASE},
+                                        ["blocked.invalid"])
+        assert [t.resource_url for t in threats if t.threat_type == "hidden_spam_link"] == [
+            "https://blocked.invalid/casino"], doc[:60]
+    assert analyzer.parse_html("<p>&#000000065;&#x41;</p>").get_text() == "AA"
+    assert link_identity("https://" + "9" * 5000 + "/x", page) is None
+    # Si BeautifulSoup no puede leer la página, los enlaces de la captura se analizan igual.
+    monkeypatch.setattr(analyzer, "parse_html", lambda html: (_ for _ in ()).throw(ValueError("bs4")))
+    threats = analyzer.analyze_html([{"url": page, "html": html_doc, "status_code": 200,
+                                      "review_links": [{"url": "https://blocked.invalid/otro", "hidden": True}]}],
+                                    {"name": "Sitio", "url": BASE}, ["blocked.invalid"])
+    assert [t.resource_url for t in threats] == ["https://blocked.invalid/otro"]
+    monkeypatch.undo()
+
+    # Un fallo de los enlaces de la captura queda en el log: los hallazgos del HTML siguen.
+    def broken(*args):
+        raise RuntimeError("captura")
+
+    monkeypatch.setattr(analyzer, "_captured_links", broken)
+    threats = analyzer.analyze_html([{"url": page, "html": html_doc, "status_code": 200}], {"name": "Sitio", "url": BASE},
+                                    ["blocked.invalid"])
+    assert [t.resource_url for t in threats if t.threat_type == "hidden_spam_link"] == ["https://blocked.invalid/casino"]
+
+
+@pytest.mark.parametrize("case", ["token", "same_names", "group", "no_query", "legacy", "legacy_other_group",
+                                  "other_fingerprint", "no_identity", "decided"])
+def test_a_rejection_follows_the_variants_the_audit_sees(monkeypatch, test_db, case):
+    """Una retirada rechazada conserva su variante y las que solo cambian los valores de sus parámetros (un token
+    que cambia en cada carga). Otra variante, con otros parámetros, se propone solo con autorización. Cuenta también
+    un rechazo guardado con la huella histórica, si es del mismo grupo, o con otra huella para la misma página y el
+    mismo recurso. Si todas las variantes están conservadas, no se propone nada."""
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    page = BASE + "/fences/"
+    sid = db.upsert_site("Rechazos", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(min_auth_confidence=0)
+    resource = {"token": "https://blocked.invalid/casino?t=4", "group": "https://blocked.invalid/casino?b=2",
+                "no_query": "https://blocked.invalid/casino", "legacy": "https://blocked.invalid:8080/casino?a=2",
+                "legacy_other_group": "https://blocked.invalid:8080/casino?a=1",
+                "no_identity": "https://blocked.invalid:99999/casino"}.get(case, "https://blocked.invalid/casino?a=2")
+    item = {"page_url": page, "threat_type": "hidden_spam_link", "resource_url": resource, "category": "injected_links",
+            "confidence": 99, "confirmed_destination": True, "corroborated": True, "hidden": True}
+    item["fingerprint"] = itm.fingerprint(item)
+    # Lo que rechazó la persona: otra variante (otro token, otra query) o la misma escrita de otra forma.
+    rejected = {"token": "https://blocked.invalid/casino?t=2", "legacy": "http://blocked.invalid:8080/casino?a=2",
+                "other_fingerprint": resource}.get(case, "https://blocked.invalid/casino?a=1")
+    # El enlace sin puerto tiene la huella histórica del que lo lleva: es otro grupo.
+    fingerprint = {"legacy": rem._legacy_fingerprint(item), "legacy_other_group": rem._legacy_fingerprint(item),
+                   "other_fingerprint": "hidden_spam_link|huella-anterior"}.get(case, item["fingerprint"])
+    assert case not in ("legacy", "legacy_other_group") or fingerprint != item["fingerprint"]
+    with db.get_conn() as conn:
+        if case != "decided":
+            conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                         "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                         (sid, fingerprint, store.now_iso(), store.now_iso(), page, rejected, rem.REJECTED))
+    if case == "decided":
+        # La persona omitió la alerta de esta variante: la representa porque todas las del grupo se conservan.
+        db.add_threat(db.start_audit(sid), sid, "hidden_spam_link", "HIGH", "oculto", url_found=page, ignored=True,
+                      resource_url=resource)
+    calls = []
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", lambda *a, **k: calls.append(a) or {"status": rem.APPLIED, "message": ""})
+    rem.process_items({"url": BASE, "id": sid}, sid, 7, [item], config.get_site_config(sid), config.get_global(), {},
+                      set())
+    with db.get_conn() as conn:
+        rows = [dict(row) for row in conn.execute("SELECT status, message FROM enh_remediations WHERE audit_id=7")]
+    if case in ("group", "no_query"):
+        assert not calls and item["rem_mode"] == "authorization" and "rechazó otra variante" in item["rem_reason"]
+        assert [row["status"] for row in rows] == [rem.PENDING]
+    elif case == "legacy_other_group":
+        assert calls and item["rem_status"] == rem.APPLIED, (item, rows)
+    elif case == "decided":
+        assert not calls and not rows and item["rem_mode"] == "none" and "conserva todas" in item["rem_reason"]
+    else:
+        assert not calls and item["rem_status"] == rem.REJECTED and not rows, (item, rows)
+
+
+def test_a_rejected_group_is_not_removed_without_authorization(monkeypatch, test_db):
+    """La persona rechaza una retirada que habría quitado dos variantes ocultas del mismo enlace. Con la corrección
+    automática, la otra variante (con otros parámetros) solo se propone con autorización; si también se rechaza, ya
+    no se propone."""
+    import orchestrator as o
+    from crawler import CrawlResult
+    from enhancements import remediation as rem
+
+    page = BASE + "/fences/"
+    original = ('<p>Hola</p><div style="display:none"><a href="https://blocked.invalid/casino?a=1">uno</a></div>'
+                '<div style="display:none"><a href="https://blocked.invalid/casino?b=2">dos</a></div>')
+
+    class Client:
+        base = BASE
+        content = original
+        writes = 0
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes += 1
+
+    wp = Client()
+    sid = db.upsert_site("Grupo rechazado", BASE)
+    db.add_spam_domain("blocked.invalid")
+
+    def scrape(url, *, detailed=False, **_):
+        requested = plain(url)
+        body = wp.content if requested == page else "<p>Hola</p>"
+        result = {"url": url if detailed else requested, "status_code": 200, "error": None, "requested_url": requested,
+                  "html": f'<html><body class="page-id-42"><main>{body}</main></body></html>'}
+        if detailed:
+            links = [link(href, hidden="display") for href in re.findall(r'<a href="([^"]+)"', body)]
+            result["review"] = {"status": "ok", "zones": {"main": True}, "links": links, "links_complete": True,
+                                "base_uri": url}
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    monkeypatch.setattr(o, "get_urls", lambda site, on_progress=None: CrawlResult([page], "sitemap"))
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(o, "send_site_down_alert", lambda *a, **k: None)
+    monkeypatch.setattr(o, "send_threat_alert", lambda *a, **k: None)
+    monkeypatch.setattr(distribution, "dispatch", lambda *a, **k: [])
+
+    def audit(auto_fix):
+        cfg = config.get_site_config(sid)
+        cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=auto_fix, dry_run=False)
+        config.set_site_config(sid, cfg)
+        audit_id = o.audit_site({"id": sid, "name": "Grupo rechazado", "url": BASE})["audit_id"]
+        with db.get_conn() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT id, status, resource_url, message FROM enh_remediations WHERE audit_id=? "
+                "AND action='remove_link'", (audit_id,))]
+
+    first = audit(False)
+    assert [row["status"] for row in first] == [rem.PENDING] and first[0]["resource_url"].endswith("?a=1")
+    assert "solo se retirará con autorización" in rem.reject(first[0]["id"])["message"]
+    second = audit(True)
+    assert [row["status"] for row in second] == [rem.PENDING] and second[0]["resource_url"].endswith("?b=2"), second
+    assert "rechazó otra variante" in second[0]["message"] and not wp.writes
+    rem.reject(second[0]["id"])
+    assert audit(True) == [] and not wp.writes and wp.content == original
+
+
+def test_actions_that_expired_before_go_last_with_their_own_cap(monkeypatch, test_db):
+    """Una retirada que ya caducó (la campaña conserva el destino) se comprueba después de las demás, de la más
+    antigua a la más reciente y con su propio tope: no gasta las acciones de la auditoría ni pasa a autorización."""
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site("Caducadas antes", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(max_auto_actions=1, min_auth_confidence=0)
+
+    def make_items():
+        return [{"fingerprint": f"f-{name}", "page_url": BASE + f"/{name}/", "threat_type": "hidden_spam_link",
+                 "resource_url": f"https://{name}.invalid{':8080' if name == 'p1' else ''}/casino",
+                 "category": "injected_links", "confidence": conf,
+                 "confirmed_destination": True, "corroborated": True, "hidden": True}
+                for name, conf in (("p0", 99), ("p1", 98), ("spam", 90))]
+
+    with db.get_conn() as conn:
+        for item in make_items()[:2]:  # p0 caducó antes que p1, que se guardó con la huella histórica (sin puerto)
+            fingerprint = item["fingerprint"] if item["fingerprint"] == "f-p0" else rem._legacy_fingerprint(item)
+            conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                         "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                         (sid, fingerprint, store.now_iso(), store.now_iso(), item["page_url"],
+                          item["resource_url"], rem.EXPIRED))
+    calls = []
+
+    def run_action(client, site_url, action, page, resource, hint, dry_run, site_id):
+        calls.append(resource.split("//")[1].split(".")[0])
+        status = rem.APPLIED if "spam" in resource else rem.EXPIRED
+        return {"status": status, "message": status}
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", run_action)
+    for audit_id, expected in ((1, ["spam", "p0"]), (2, ["spam", "p1"]), (3, ["spam", "p0"])):
+        calls.clear()
+        items = make_items()
+        counters = rem.process_items({"url": BASE, "id": sid}, sid, audit_id, items, config.get_site_config(sid),
+                                     config.get_global(), {}, set())
+        assert calls == expected, (audit_id, calls)
+        assert counters["auto_applied"] == 1 and counters["pending"] == 0
+        deferred = next(item for item in items if item["fingerprint"] == f"f-{'p1' if audit_id != 2 else 'p0'}")
+        assert deferred.get("rem_status") is None and "otra auditoría" in deferred["rem_reason"]
+
+
+def test_rechecks_beyond_the_audit_cap_ask_for_authorization(monkeypatch, test_db):
+    """Una retirada que ya caducó y vuelve a encontrar el enlace es una acción más: gasta una de las acciones
+    automáticas. Si ya no quedan, se simula y, si editaría, se pide autorización. Si vuelve a caducar, no gasta nada."""
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site("Tope de comprobaciones", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(max_auto_actions=2, min_auth_confidence=0)
+
+    def make(names, expired):
+        items = [{"fingerprint": f"f-{name}", "page_url": BASE + f"/{name}/", "threat_type": "hidden_spam_link",
+                  "resource_url": f"https://{name}.invalid/casino", "category": "injected_links",
+                  "confidence": 99 - i, "confirmed_destination": True, "corroborated": True, "hidden": True}
+                 for i, name in enumerate(names)]
+        with db.get_conn() as conn:
+            for item in items:
+                if item["fingerprint"][2:] in expired:
+                    conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                                 "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                                 (sid, item["fingerprint"], store.now_iso(), store.now_iso(), item["page_url"],
+                                  item["resource_url"], rem.EXPIRED))
+        return items
+
+    calls = []
+
+    def run_action(client, site_url, action, page, resource, hint, dry_run, site_id):
+        name = resource.split("//")[1].split(".")[0]
+        calls.append((name, dry_run))
+        status = rem.EXPIRED if name.startswith("caduca") else rem.DRY_RUN if dry_run else rem.APPLIED
+        return {"status": status, "message": status}
+
+    def run(audit_id, items):
+        calls.clear()
+        return rem.process_items({"url": BASE, "id": sid}, sid, audit_id, items, config.get_site_config(sid),
+                                 config.get_global(), {}, set())
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", run_action)
+    # Las dos nuevas gastan las dos acciones; «viejo» se simula y pide autorización; «caduca» vuelve a caducar.
+    items = make(["nuevo", "otro", "viejo", "caduca"], {"viejo", "caduca"})
+    counters = run(1, items)
+    assert calls == [("nuevo", False), ("otro", False), ("viejo", True), ("caduca", True)], calls
+    assert counters["auto_applied"] == 2 and counters["pending"] == 1, counters
+    assert "tope de 2 acciones" in items[2]["rem_message"] and items[2]["rem_status"] == rem.PENDING
+    assert items[3]["rem_status"] == rem.EXPIRED
+    # Con una acción libre, la comprobación que edita la gasta: la siguiente ya se simula.
+    items = make(["nuevo2", "viejo2", "viejo3"], {"viejo2", "viejo3"})
+    counters = run(2, items)
+    assert calls == [("nuevo2", False), ("viejo2", False), ("viejo3", True)], calls
+    assert counters["auto_applied"] == 2 and counters["pending"] == 1, counters
+
+
+def test_the_historical_fingerprint_only_counts_for_its_own_group(monkeypatch, test_db):
+    """La huella histórica no lleva puerto: también es la del enlace sin puerto. Su caducidad no aplaza la variante
+    con puerto, que nunca se intentó."""
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    page = BASE + "/fences/"
+    sid = db.upsert_site("Huella histórica", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(max_auto_actions=1, min_auth_confidence=0)
+    item = {"page_url": page, "threat_type": "hidden_spam_link", "resource_url": "https://blocked.invalid:8080/casino",
+            "category": "injected_links", "confidence": 99, "confirmed_destination": True, "corroborated": True,
+            "hidden": True}
+    item["fingerprint"] = itm.fingerprint(item)
+    other = {**item, "resource_url": "https://blocked.invalid/casino"}
+    assert itm.fingerprint(other) == rem._legacy_fingerprint(item) != item["fingerprint"]
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, target_url, "
+                     "resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                     (sid, itm.fingerprint(other), store.now_iso(), store.now_iso(), page, other["resource_url"],
+                      rem.EXPIRED))
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", lambda *a, dry_run, **k: {"status": rem.DRY_RUN if dry_run else rem.APPLIED,
+                                                                     "message": ""})
+    # Con una sola acción automática, la variante con puerto, de mayor confianza, va primero: no es una comprobación
+    # de una caducada (que iría al final y, sin acciones libres, pediría autorización).
+    later = {**item, "page_url": BASE + "/otra/", "resource_url": "https://nuevo.invalid/casino", "confidence": 90}
+    later["fingerprint"] = itm.fingerprint(later)
+    counters = rem.process_items({"url": BASE, "id": sid}, sid, 1, [later, item], config.get_site_config(sid),
+                                 config.get_global(), {}, set())
+    assert counters["auto_applied"] == 1 and item["rem_status"] == rem.APPLIED, (counters, item)
+    assert later["rem_status"] == rem.PENDING and "tope de 1" in later["rem_message"], later
+
+
+def test_a_destination_the_campaign_keeps_by_its_chromium_url(monkeypatch, test_db):
+    """La lista permitida acepta la URL que informa Chromium (punycode) y no el href escrito (Unicode): el destino
+    auditado se conserva, y si ya no aparece la acción caduca: no es un enlace inerte."""
+    import orchestrator as o
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    page = BASE + "/fences/"
+    sid = db.upsert_site("Permitida por Chromium", BASE)
+    db.add_allowlist_rule("site", "xn--bcher-kva.invalid/casino?partner=1", "contains", site_id=sid)
+
+    class Client:
+        base = BASE
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+    def scrape(url, *, detailed):
+        result = render_mock(url, links=[link("https://xn--bcher-kva.invalid/casino?partner=1", hidden="display")])
+        result["html"] = ('<html><body><main><div hidden><a href="https://bücher.invalid/casino?partner=1">casino</a>'
+                          "</div></main></body></html>")
+        result["review"].update(base_uri=page, links_complete=True)
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    kept = rem.run_action(Client(), BASE, "remove_link", page, "https://bücher.invalid/casino?partner=1", site_id=sid)
+    assert kept["status"] == rem.EXPIRED and "conserva este destino" in kept["message"], kept
+    gone = rem.run_action(Client(), BASE, "remove_link", page, "https://bücher.invalid/casino?t=7", site_id=sid)
+    assert gone["status"] == rem.EXPIRED and "ya no aparece" in gone["message"], gone
+
+
+def test_a_lone_surrogate_from_the_scraper_is_replaced(monkeypatch, tmp_path):
+    """Un script de la página puede escribir un sustituto suelto en un href: el resultado del scraper llega sin él
+    (U+FFFD), y SQLite puede guardarlo."""
+    import orchestrator as o
+
+    script = tmp_path / "scraper.js"
+    script.write_text('process.stdout.write(JSON.stringify({html: \'<a href="https://blocked.invalid/x\\ud800y">x</a>\','
+                      ' url: process.argv[2], status_code: 200, error: null, review: {links: [{url: "a\\udc00"}]}}))',
+                      encoding="utf-8")
+    monkeypatch.setattr(o, "SCRAPER_PATH", script)
+    monkeypatch.setattr(o, "CHROME_TMP_ROOT", tmp_path / "chrome")
+    result = o._run_scraper(BASE + "/")
+    assert result["html"] == '<a href="https://blocked.invalid/x\ufffdy">x</a>', result
+    assert result["review"]["links"][0]["url"] == "a\ufffd"
+    json.dumps(result, ensure_ascii=False).encode("utf-8")
+
+
+def test_the_crawler_reads_unknown_sections_like_the_browser(monkeypatch):
+    """Una sección marcada que html.parser no conoce no corta el rastreo de una portada sin sitemap."""
+    import crawler
+
+    pages = {BASE: '<p><![x</p><a href="/servicios/">Servicios</a>', BASE + "/servicios": "<p>Hola</p>"}
+
+    class Response:
+        def __init__(self, url):
+            self.status_code, self.headers, self.url = 200, {"Content-Type": "text/html"}, url
+            self.text = pages[url.rstrip("/")]
+
+    class Session:
+        def get(self, url, **kwargs):
+            return Response(url)
+
+    monkeypatch.setattr(crawler.time, "sleep", lambda *_: None)
+    found = crawler.crawl_homepage({"url": BASE + "/"}, session=Session(), max_pages=5)
+    assert [crawler._normalize_url(u) for u in found.urls] == [crawler._normalize_url(BASE + "/"),
+                                                              crawler._normalize_url(BASE + "/servicios/")], found.urls
+
+
+def _removal_harness(monkeypatch, name, body):
+    """Orquestador real con un WordPress simulado. body["raw"] es el contenido inicial y body["render"](raw, n) lo
+    que muestra la página en su captura número n. Devuelve (sid, wp, audit); audit(auto_fix) devuelve las acciones
+    de la auditoría."""
+    import orchestrator as o
+    from crawler import CrawlResult
+    from enhancements import remediation as rem
+
+    page = BASE + "/fences/"
+
+    class Client:
+        base = BASE
+        writes = []
+        content = None
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes.append(value)
+
+    wp = Client()
+    wp.content = body["raw"]
+    loads = {"n": 0}
+    sid = db.upsert_site(name, BASE)
+    db.add_spam_domain("blocked.invalid")
+
+    def scrape(url, *, detailed=False, **_):
+        requested = plain(url)
+        if requested == page:
+            loads["n"] += 1
+            shown = body["render"](wp.content, loads["n"])
+        else:
+            shown = "<p>Hola</p>"
+        result = {"url": url if detailed else requested, "status_code": 200, "error": None,
+                  "requested_url": requested,
+                  "html": f'<html><body class="page-id-42"><main>{shown}</main></body></html>'}
+        if detailed:
+            links = [link(href, hidden="display") for href in re.findall(r'<a href="([^"]+)"', shown)]
+            result["review"] = {"status": "ok", "zones": {"main": True}, "links": links, "links_complete": True,
+                                "base_uri": url}
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    monkeypatch.setattr(o, "get_urls", lambda site, on_progress=None: CrawlResult([page], "sitemap"))
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(o, "send_site_down_alert", lambda *a, **k: None)
+    monkeypatch.setattr(o, "send_threat_alert", lambda *a, **k: None)
+    monkeypatch.setattr(distribution, "dispatch", lambda *a, **k: [])
+
+    def audit(auto_fix, dry_run=False):
+        cfg = config.get_site_config(sid)
+        cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=auto_fix, dry_run=dry_run,
+                         allowed_actions=["remove_link"])
+        config.set_site_config(sid, cfg)
+        audit_id = o.audit_site({"id": sid, "name": name, "url": BASE})["audit_id"]
+        with db.get_conn() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, status, mode, resource_url, message FROM enh_remediations WHERE audit_id=? "
+                "AND action='remove_link' ORDER BY id", (audit_id,))]
+
+    return sid, wp, audit
+
+
+def _hidden(href, text="casino"):
+    return f'<div style="display:none"><a href="{href}">{text}</a></div>'
+
+
+def test_a_rejected_value_only_token_is_not_proposed_again(monkeypatch, test_db):
+    """Un cache-buster sin nombre (?1701, ?1702…) que el tema añade en cada carga: la query solo tiene un valor.
+    Tras rechazarlo, no se vuelve a proponer en cada auditoría con otro número."""
+    from enhancements import remediation as rem
+
+    body = {"raw": "<p>Hola</p>",
+            "render": lambda raw, n: raw + _hidden(f"https://blocked.invalid/casino?{1700 + n}")}
+    sid, wp, audit = _removal_harness(monkeypatch, "Token sin nombre", body)
+    rows = audit(False)
+    assert [row["status"] for row in rows] == [rem.PENDING], rows
+    rem.reject(rows[0]["id"])
+    for _ in range(3):
+        assert audit(True) == []
+    assert wp.writes == []
+    assert rem._parameters(rem._variant("https://x.invalid/a?1702", BASE)) == frozenset({""})
+    assert rem._parameters(rem._variant("https://x.invalid/a?t=2&b&c%20d=1", BASE)) == frozenset({"t", "", "c d"})
+
+
+@pytest.mark.parametrize("order", ["new_first", "same_names_first"])
+def test_a_variant_with_the_rejected_parameter_names_is_kept(monkeypatch, test_db, order):
+    """Se rechazó ?t=2. ?t=4 solo cambia el valor del parámetro: es el mismo enlace y se conserva, también al
+    autorizar la retirada de ?b=9, que tiene otros parámetros y se propone con autorización aunque ?t=4 aparezca
+    antes en la página."""
+    from enhancements import remediation as rem
+
+    t2, t4, b9 = (_hidden(f"https://blocked.invalid/casino?{query}") for query in ("t=2", "t=4", "b=9"))
+    sid, wp, audit = _removal_harness(monkeypatch, "Mismos nombres " + order,
+                                      {"raw": "<p>Hola</p>" + t2, "render": lambda raw, n: raw})
+    rows = audit(False)
+    assert [row["resource_url"] for row in rows] == ["https://blocked.invalid/casino?t=2"], rows
+    rem.reject(rows[0]["id"])
+    wp.content = "<p>Hola</p>" + t2 + (b9 + t4 if order == "new_first" else t4 + b9)
+    rows = audit(True)
+    assert [(row["status"], row["resource_url"]) for row in rows] == [
+        (rem.PENDING, "https://blocked.invalid/casino?b=9")], rows
+    assert "rechazó otra variante" in rows[0]["message"]
+    result = rem.authorize(rows[0]["id"])
+    assert result["status"] == rem.APPLIED, result
+    assert re.findall(r'href="([^"]+)"', wp.content) == ["https://blocked.invalid/casino?t=2",
+                                                          "https://blocked.invalid/casino?t=4"], wp.content
+
+
+def test_an_omitted_variant_and_a_rejected_one_propose_nothing(monkeypatch, test_db):
+    """Se omitió la alerta de http://…?b=2 y se rechazó retirar ?a=1. La página muestra https://…?b=2 (el núcleo la
+    alerta: su clave lleva el esquema) y ?a=1: la campaña conserva las dos y no se pide autorización."""
+    from enhancements import remediation as rem
+
+    sid, wp, audit = _removal_harness(monkeypatch, "Omitida y rechazada", {
+        "raw": "<p>Hola</p>" + _hidden("http://blocked.invalid/casino?b=2"), "render": lambda raw, n: raw})
+    audit(False)
+    with db.get_conn() as conn:
+        threat = conn.execute("SELECT id FROM threats WHERE threat_type='hidden_spam_link' ORDER BY id DESC").fetchone()
+    db.ignore_threat(threat[0])
+    wp.content = "<p>Hola</p>" + _hidden("https://blocked.invalid/casino?a=1")
+    rows = audit(False)
+    rem.reject(rows[0]["id"])
+    wp.content = ("<p>Hola</p>" + _hidden("https://blocked.invalid/casino?b=2")
+                  + _hidden("https://blocked.invalid/casino?a=1"))
+    assert audit(True) == []
+    assert wp.writes == []
+
+
+def test_a_dry_run_reflects_the_cap_on_rechecks(monkeypatch, test_db):
+    """En simulación, una comprobación de una retirada caducada por encima del tope pide autorización, como en la
+    ejecución real: la simulación no anuncia más retiradas automáticas que el tope."""
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site("Simulación y tope", BASE)
+    config.set_global(max_auto_actions=1, min_auth_confidence=0)
+
+    def make():
+        items = []
+        for i, name in enumerate(["nuevo", "viejo1", "viejo2"]):
+            item = {"page_url": BASE + f"/{name}/", "threat_type": "hidden_spam_link",
+                    "resource_url": f"https://{name}.invalid/casino", "category": "injected_links",
+                    "confidence": 99 - i, "confirmed_destination": True, "corroborated": True, "hidden": True}
+            item["fingerprint"] = itm.fingerprint(item)
+            items.append(item)
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM enh_remediations")
+            for item in items[1:]:
+                conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                             "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                             (sid, item["fingerprint"], store.now_iso(), store.now_iso(), item["page_url"],
+                              item["resource_url"], rem.EXPIRED))
+        return items
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", lambda *a, dry_run, **k: {
+        "status": rem.DRY_RUN if dry_run else rem.APPLIED, "message": ""})
+    outcome = {}
+    for dry_run in (True, False):
+        cfg = config.get_site_config(sid)
+        cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=dry_run, allowed_actions=["remove_link"])
+        config.set_site_config(sid, cfg)
+        items = make()
+        counters = rem.process_items({"url": BASE, "id": sid}, sid, 1, items, config.get_site_config(sid),
+                                     config.get_global(), {}, set())
+        outcome[dry_run] = (counters["dry_run"] + counters["auto_applied"], counters["pending"],
+                            [item.get("rem_mode") for item in items])
+    assert outcome[True] == outcome[False] == (1, 1, ["auto", "authorization", "auto"]), outcome
+
+
+@pytest.mark.parametrize("between", ["EXPIRED", "FAILED"])
+def test_an_open_request_is_updated_instead_of_duplicated(monkeypatch, test_db, between):
+    """Una solicitud sigue abierta mientras se intenta otra vez la misma retirada y caduca o falla: la siguiente
+    solicitud actualiza la abierta en lugar de crear otra."""
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site("Solicitud abierta", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(max_auto_actions=1, min_auth_confidence=0)
+    script = {}
+
+    def item(name, confidence):
+        found = {"page_url": BASE + f"/{name}/", "threat_type": "hidden_spam_link",
+                 "resource_url": f"https://{name}.invalid/casino", "category": "injected_links",
+                 "confidence": confidence, "confirmed_destination": True, "corroborated": True, "hidden": True}
+        found["fingerprint"] = itm.fingerprint(found)
+        return found
+
+    def run_action(client, site_url, action, page, resource, hint, dry_run, site_id):
+        status = script.get(resource.split("//")[1].split(".")[0], rem.APPLIED)
+        return {"status": rem.DRY_RUN if dry_run and status == rem.APPLIED else status, "message": status}
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", run_action)
+
+    def run(audit_id, items):
+        rem.process_items({"url": BASE, "id": sid}, sid, audit_id, items, config.get_site_config(sid),
+                          config.get_global(), {}, set())
+        with db.get_conn() as conn:
+            return [tuple(row) for row in conn.execute(
+                "SELECT audit_id, status FROM enh_remediations WHERE resource_url LIKE '%intermitente%' ORDER BY id")]
+
+    run(1, [item("x", 99), item("intermitente", 90)])  # el tope se agota: solicitud
+    script["intermitente"] = getattr(rem, between)     # se intenta y caduca o falla
+    run(2, [item("intermitente", 90)])
+    script.pop("intermitente")
+    rows = run(3, [item("z", 99), item("intermitente", 90)])
+    assert rows == [(3, rem.PENDING), (2, getattr(rem, between))], rows
+
+
+def _pages_harness(monkeypatch, name, pages):
+    """Orquestador real con varias páginas y un WordPress simulado. pages: {ruta: {"raw": contenido, "render":
+    f(raw, n) -> cuerpo de la captura número n}}. Chromium ve ocultos los enlaces dentro de un display:none.
+    Devuelve (sid, wp, audit); audit(auto_fix) devuelve el estado de la auditoría y sus acciones."""
+    import orchestrator as o
+    from crawler import CrawlResult
+    from enhancements import remediation as rem
+
+    ids = {BASE + path: 40 + i for i, path in enumerate(sorted(pages))}
+    paths = {pid: url[len(BASE):] for url, pid in ids.items()}
+
+    class Client:
+        base = BASE
+        writes = []
+
+        def resolve(self, url, hint):
+            pid = ids.get(plain(url))
+            return {"id": pid, "rest_base": "pages", "link": plain(url), "status": "publish"} if pid else None
+
+        def get_content(self, _, post):
+            return pages[paths[post]]["raw"]
+
+        def set_content(self, _, post, value):
+            pages[paths[post]]["raw"] = value
+            self.writes.append(paths[post])
+
+    wp, loads = Client(), {}
+    sid = db.upsert_site(name, BASE)
+    db.add_spam_domain("blocked.invalid")
+
+    def scrape(url, *, detailed=False, **_):
+        requested = plain(url)
+        path = requested[len(BASE):]
+        if path in pages:
+            loads[path] = loads.get(path, 0) + 1
+            body = pages[path].get("render", lambda raw, n: raw)(pages[path]["raw"], loads[path])
+        else:
+            body = "<p>Hola</p>"
+        result = {"url": url if detailed else requested, "status_code": 200, "error": None, "requested_url": requested,
+                  "html": f'<html><body class="page-id-{ids.get(requested, 1)}"><main>{body}</main></body></html>'}
+        if detailed:
+            found = re.findall(r'(<div style="display:none">)?<a href="([^"]+)"', body)
+            result["review"] = {"status": "ok", "zones": {"main": True}, "links_complete": True, "base_uri": url,
+                                "links": [link(href, hidden="display" if hid else "") for hid, href in found]}
+        return result
+
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+    monkeypatch.setattr(o, "get_urls", lambda site, on_progress=None: CrawlResult(sorted(ids), "sitemap"))
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(o, "send_site_down_alert", lambda *a, **k: None)
+    monkeypatch.setattr(o, "send_threat_alert", lambda *a, **k: None)
+    monkeypatch.setattr(distribution, "dispatch", lambda *a, **k: [])
+
+    def audit(auto_fix):
+        cfg = config.get_site_config(sid)
+        cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=auto_fix, dry_run=False, allowed_actions=["remove_link"])
+        config.set_site_config(sid, cfg)
+        audit_id = o.audit_site({"id": sid, "name": name, "url": BASE})["audit_id"]
+        with db.get_conn() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, status, resource_url, message FROM enh_remediations WHERE audit_id=? "
+                "AND action='remove_link' ORDER BY id", (audit_id,))]
+
+    return sid, wp, audit
+
+
+def _hrefs(raw):
+    return re.findall(r'href="([^"]+)"', raw)
+
+
+@pytest.mark.parametrize("kind", ["rejected_theme_token", "partner_token"])
+def test_a_link_with_a_token_per_load_does_not_leave_the_removal_unverified(monkeypatch, test_db, kind):
+    """La verificación compara los demás enlaces de la página sin los valores de su query: un enlace con un token
+    que cambia en cada carga (el del tema que una persona decidió conservar, o el de un socio) tiene otro valor en
+    la captura de verificación, y no es un enlace perdido."""
+    from enhancements import remediation as rem
+
+    if kind == "rejected_theme_token":
+        render = lambda raw, n: raw + _hidden(f"https://blocked.invalid/casino?t={n}")  # noqa: E731
+        pages = {"/p/": {"raw": "<p>P</p>", "render": render}}
+    else:
+        render = lambda raw, n: raw + f'<p><a href="https://partner.invalid/go?ts={n}">socio</a></p>'  # noqa: E731
+        pages = {"/p/": {"raw": "<p>P</p>" + _hidden("https://blocked.invalid/casino?b=9"), "render": render}}
+    sid, wp, audit = _pages_harness(monkeypatch, "Token " + kind, pages)
+    if kind == "rejected_theme_token":
+        rows = audit(False)
+        rem.reject(rows[0]["id"])
+        pages["/p/"]["raw"] += _hidden("https://blocked.invalid/casino?b=9")
+        rows = audit(True)
+        assert [(row["status"], row["resource_url"]) for row in rows] == [
+            (rem.PENDING, "https://blocked.invalid/casino?b=9")], rows
+        result = rem.authorize(rows[0]["id"])
+    else:
+        result = audit(True)[0]
+    assert result["status"] == rem.APPLIED, result
+    assert pages["/p/"]["raw"] == "<p>P</p>" and wp.writes == ["/p/"], pages
+    assert wp_links._by_names({("https", "x.invalid", 443, "", "", "/a", "ts=1&b", ""): 2}) == {
+        ("https", "x.invalid", 443, "", "", "/a", frozenset({"ts", ""}), ""): 2}
+
+
+def test_authorizing_an_older_request_keeps_a_link_rejected_by_its_shape(monkeypatch, test_db):
+    """Se rechazó retirar casino?t=4 y después se autoriza una solicitud anterior de c%61sino?t=2: el mismo grupo y
+    los mismos parámetros. Prevalece el rechazo: la acción caduca sin editar y nada se da por corregido."""
+    from enhancements import remediation as rem
+
+    pages = {"/p/": {"raw": "<p>P</p>" + "".join(_hidden(f"https://blocked.invalid/{path}") for path in (
+        "c%61sino?t=2", "casino?t=4", "casino?z=1"))}}
+    sid, wp, audit = _pages_harness(monkeypatch, "Solicitud anterior", pages)
+    before = pages["/p/"]["raw"]
+    rows = audit(False)
+    t4 = next(row for row in rows if row["resource_url"].endswith("t=4"))
+    c61 = next(row for row in rows if "c%61sino" in row["resource_url"])
+    rem.reject(t4["id"])
+    result = rem.authorize(c61["id"])
+    assert result["status"] == rem.EXPIRED and "rechazó retirar este enlace" in result["message"], result
+    assert pages["/p/"]["raw"] == before and wp.writes == []
+    with db.get_conn() as conn:
+        states = {row[0] for row in conn.execute("SELECT status FROM enh_finding_state WHERE site_id=?", (sid,))}
+    assert "REMEDIATED" not in states, states
+
+
+def test_a_request_for_a_variant_that_no_longer_appears_expires(monkeypatch, test_db):
+    """Se rechazó ?t=2 y se pidió autorización para ?b=2. Alguien quita ?b=2 a mano: la auditoría solo ve la
+    variante rechazada y la solicitud de ?b=2 caduca en lugar de quedar abierta."""
+    from enhancements import remediation as rem
+
+    pages = {"/p/": {"raw": "<p>P</p>" + _hidden("https://blocked.invalid/casino?t=2")}}
+    sid, wp, audit = _pages_harness(monkeypatch, "Solicitud obsoleta", pages)
+    rem.reject(audit(False)[0]["id"])
+    pages["/p/"]["raw"] += _hidden("https://blocked.invalid/casino?b=2")
+    assert [row["status"] for row in audit(False)] == [rem.PENDING]
+    pages["/p/"]["raw"] = "<p>P</p>" + _hidden("https://blocked.invalid/casino?t=2")
+    assert audit(True) == []
+    with db.get_conn() as conn:
+        rows = [tuple(row) for row in conn.execute(
+            "SELECT status, resource_url, message FROM enh_remediations WHERE resource_url LIKE '%b=2'")]
+    assert [(status, resource) for status, resource, _ in rows] == [
+        (rem.EXPIRED, "https://blocked.invalid/casino?b=2")] and rows[0][2].endswith("(la variante ya no aparece)"), rows
+
+
+@pytest.mark.parametrize("order", ["port_first", "rejected_first"])
+def test_an_updated_request_takes_the_current_fingerprint(monkeypatch, test_db, order):
+    """Una solicitud guardada antes del despliegue con la huella histórica (sin puerto) se actualiza con la huella
+    actual: el rechazo de otra variante sin puerto en la misma auditoría no la da por caducada, vaya antes o
+    después (la huella histórica es también la del grupo sin puerto)."""
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site("Huella histórica", BASE)
+    config.set_global(min_auth_confidence=0)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=False, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+
+    def item(resource):
+        found = {"page_url": BASE + "/p/", "threat_type": "hidden_spam_link", "resource_url": resource,
+                 "category": "injected_links", "confidence": 99, "confirmed_destination": True, "corroborated": True,
+                 "hidden": True}
+        found["fingerprint"] = itm.fingerprint(found)
+        return found
+
+    port, rejected = item("https://blocked.invalid:8080/casino?x=1"), item("https://blocked.invalid/casino?t=2")
+    now = store.now_iso()
+    with db.get_conn() as conn:
+        for fp, resource, status in ((rejected["fingerprint"], rejected["resource_url"], rem.REJECTED),
+                                     (rem._legacy_fingerprint(port), port["resource_url"], rem.PENDING)):
+            conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                         "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                         (sid, fp, now, now, BASE + "/p/", resource, status))
+    found = [port, rejected] if order == "port_first" else [rejected, port]
+    rem.process_items({"url": BASE, "id": sid, "name": "x"}, sid, 7, found, config.get_site_config(sid),
+                      config.get_global(), {}, set())
+    with db.get_conn() as conn:
+        rows = [tuple(row) for row in conn.execute(
+            "SELECT status, fingerprint FROM enh_remediations WHERE resource_url=?", (port["resource_url"],))]
+    assert port["rem_status"] == rem.PENDING and rows == [(rem.PENDING, port["fingerprint"])], rows
+
+
+def test_a_request_expires_when_the_variants_left_are_all_conserved(monkeypatch, test_db):
+    """La alerta de casino?a=1 se omitió como falso positivo en http y se pidió autorización para ?b=2. Alguien
+    quita ?b=2 a mano: el núcleo alerta de ?a=1 en https, que la campaña conserva (http y https cuentan igual), así
+    que no hay nada que retirar, y la solicitud de ?b=2 caduca en lugar de quedar abierta."""
+    from enhancements import remediation as rem
+
+    pages = {"/p/": {"raw": "<p>P</p>" + _hidden("https://blocked.invalid/casino?a=1")
+                     + _hidden("https://blocked.invalid/casino?b=2")}}
+    sid, wp, audit = _pages_harness(monkeypatch, "Variantes conservadas", pages)
+    db.add_threat(db.start_audit(sid), sid, "hidden_spam_link", "HIGH", "Enlace oculto", url_found=BASE + "/p/",
+                  ignored=True, resource_url="http://blocked.invalid/casino?a=1")
+    assert [(row["status"], row["resource_url"]) for row in audit(False)] == [
+        (rem.PENDING, "https://blocked.invalid/casino?b=2")]
+    pages["/p/"]["raw"] = "<p>P</p>" + _hidden("https://blocked.invalid/casino?a=1")
+    assert audit(True) == [] and wp.writes == []
+    with db.get_conn() as conn:
+        rows = [tuple(row) for row in conn.execute("SELECT status, message FROM enh_remediations")]
+    assert len(rows) == 1 and rows[0][0] == rem.EXPIRED and rows[0][1].endswith("(la variante ya no aparece)"), rows
+
+
+@pytest.mark.parametrize("decision", ["rejected", "omitted", "rejected_shape", "rejected_other_names", "none"])
+def test_a_shared_template_keeps_a_link_a_person_kept_on_another_page(monkeypatch, test_db, decision):
+    """Una plantilla de Elementor se muestra en /p/ y en /q/. Si en /p/ una persona rechazó retirar el enlace (o
+    una variante con sus mismos parámetros) u omitió su alerta, la retirada automática en /q/ no edita la
+    plantilla: lo quitaría también de /p/. Sin esa decisión, se edita."""
+    import hashlib
+    import orchestrator as o
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site("Plantilla compartida " + decision, BASE)
+    config.set_global(min_auth_confidence=0)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    spam = "https://blocked.invalid/casino?t=1"
+    docs = {85: json.dumps([{"id": "w1", "elType": "widget", "widgetType": "text-editor", "elements": [],
+                             "settings": {"editor": f'<p>Pie <span style="display:none"><a href="{spam}">casino'
+                                                    '</a></span></p>'}}])}
+    ids = {BASE + "/p/": 42, BASE + "/q/": 43}
+
+    class Client:
+        base = BASE
+        writes = []
+
+        def resolve(self, url, hint):
+            return {"id": ids[plain(url)], "rest_base": "pages", "link": plain(url), "status": "publish"}
+
+        def get_content(self, *_):
+            return "<p>Contenido</p>"
+
+        def get_elementor(self, document):
+            return {"id": document, "type": "elementor_library", "content": docs[document]}
+
+        def set_elementor(self, document, expected, content):
+            assert expected == hashlib.sha256(docs[document].encode()).hexdigest()
+            docs[document] = content
+            self.writes.append(document)
+
+    wp = Client()
+
+    def scrape(url, *, detailed=False, **_):
+        page = plain(url)
+        result = render_mock(page, links=[])
+        editor = json.loads(docs[85])[0]["settings"]["editor"]
+        result["html"] = (f'<html><body class="page-id-{ids[page]}"><main><p>Contenido</p></main>'
+                          f'<footer><div data-elementor-id="85">{editor}</div></footer></body></html>')
+        result["review"].update(base_uri=page, links_complete=True, links=[
+            {**link(href, hidden="display", region="footer"), "elementor": {"document": 85, "widget": "w1"}}
+            for href in re.findall(r'href="([^"]+)"', editor)])
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+
+    def item(page, resource=spam):
+        found = {"page_url": BASE + page, "threat_type": "hidden_spam_link", "resource_url": resource,
+                 "category": "injected_links", "confidence": 99, "confirmed_destination": True, "corroborated": True,
+                 "hidden": True}
+        found["fingerprint"] = itm.fingerprint(found)
+        return found
+
+    p, q = item("/p/"), item("/q/")
+    decided = {"rejected_shape": item("/p/", "https://blocked.invalid/casino?t=9"),
+               "rejected_other_names": item("/p/", "https://blocked.invalid/casino?b=9")}.get(decision, p)
+    with db.get_conn() as conn:
+        if decision in ("rejected", "rejected_shape", "rejected_other_names"):
+            conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                         "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                         (sid, decided["fingerprint"], store.now_iso(), store.now_iso(), decided["page_url"],
+                          decided["resource_url"], rem.REJECTED))
+    if decision == "omitted":
+        db.add_threat(db.start_audit(sid), sid, "hidden_spam_link", "HIGH", "Enlace oculto", url_found=p["page_url"],
+                      ignored=True, resource_url=spam)
+    rem.process_items({"url": BASE, "id": sid}, sid, 2, [q], config.get_site_config(sid), config.get_global(), {},
+                      set())
+    left = re.findall(r'href=\\?"([^"\\]+)', docs[85])
+    if decision == "none":
+        assert (q["rem_status"], left, wp.writes) == (rem.APPLIED, [], [85]), q
+    elif decision == "rejected_other_names":
+        # En /p/ una variante con otros parámetros solo se retira con autorización: tampoco desde /q/.
+        from enhancements import history
+
+        assert q["rem_status"] == rem.PENDING and "otra variante" in q["rem_message"], q
+        assert (q["rem_mode"], q["status"]) == ("authorization", history.PENDING_AUTHORIZATION), q
+        assert q["rem_message"].startswith("Requiere autorización: ") and left == [spam] and wp.writes == []
+        # La auditoría siguiente actualiza la misma solicitud.
+        rem.process_items({"url": BASE, "id": sid}, sid, 3, [item("/q/")], config.get_site_config(sid),
+                          config.get_global(), {}, set())
+        with db.get_conn() as conn:
+            requests = conn.execute("SELECT id FROM enh_remediations WHERE status=? AND target_url=?",
+                                    (rem.PENDING, q["page_url"])).fetchall()
+        assert len(requests) == 1 and wp.writes == []
+        assert rem.authorize(requests[0][0])["status"] == rem.APPLIED and wp.writes == [85]
+    else:
+        assert q["rem_status"] == rem.FAILED and "puede mostrar esta plantilla" in q["rem_message"], q
+        assert left == [spam] and wp.writes == []
+
+
+def _template_harness(monkeypatch, name, *, cap, pages=("/p/", "/q/")):
+    """Plantilla de Elementor 85 con un enlace oculto a casino?t=1, mostrada en cada página de `pages`, y /r/ con
+    un enlace oculto propio en post_content. Corrección automática con un tope de `cap` acciones."""
+    import hashlib
+    import orchestrator as o
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    sid = db.upsert_site(name, BASE)
+    config.set_global(min_auth_confidence=0, max_auto_actions=cap)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    spam = "https://blocked.invalid/casino?t=1"
+    docs = {85: json.dumps([{"id": "w1", "elType": "widget", "widgetType": "text-editor", "elements": [],
+                             "settings": {"editor": f'<p>Pie <span style="display:none"><a href="{spam}">casino'
+                                                    '</a></span></p>'}}])}
+    ids = {BASE + path: 42 + i for i, path in enumerate([*pages, "/r/"])}
+    content = {ids[BASE + "/r/"]: '<p>Hola <span style="display:none"><a href="https://other.invalid/pills">x</a>'
+                                  '</span> fin</p>'}
+
+    class Client:
+        base = BASE
+        writes = []
+
+        def resolve(self, url, hint):
+            return {"id": ids[plain(url)], "rest_base": "pages", "link": plain(url), "status": "publish"}
+
+        def get_content(self, _, post):
+            return content.get(post, "<p>Contenido</p>")
+
+        def set_content(self, _, post, value):
+            content[post] = value
+            self.writes.append(post)
+
+        def get_elementor(self, document):
+            return {"id": document, "type": "elementor_library", "content": docs[document]}
+
+        def set_elementor(self, document, expected, value):
+            assert expected == hashlib.sha256(docs[document].encode()).hexdigest()
+            docs[document] = value
+            self.writes.append(document)
+
+    wp = Client()
+
+    def scrape(url, *, detailed=False, **_):
+        page = plain(url)
+        result = render_mock(page, links=[])
+        pid = ids[page]
+        if page.endswith("/r/"):
+            body = content[pid]
+            result["html"] = f'<html><body class="page-id-{pid}"><main>{body}</main></body></html>'
+            result["review"].update(base_uri=page, links_complete=True, links=[
+                link(href, hidden="display") for href in re.findall(r'href="([^"]+)"', body)])
+            return result
+        editor = json.loads(docs[85])[0]["settings"]["editor"]
+        result["html"] = (f'<html><body class="page-id-{pid}"><main><p>Contenido</p></main>'
+                          f'<footer><div data-elementor-id="85">{editor}</div></footer></body></html>')
+        result["review"].update(base_uri=page, links_complete=True, links=[
+            {**link(href, hidden="display", region="footer"), "elementor": {"document": 85, "widget": "w1"}}
+            for href in re.findall(r'href="([^"]+)"', editor)])
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: wp)
+
+    def item(page, resource=spam, confidence=99):
+        found = {"page_url": BASE + page, "threat_type": "hidden_spam_link", "resource_url": resource,
+                 "category": "injected_links", "confidence": confidence, "confirmed_destination": True,
+                 "corroborated": True, "hidden": True}
+        found["fingerprint"] = itm.fingerprint(found)
+        return found
+
+    def reject(found):
+        with db.get_conn() as conn:
+            conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, "
+                         "target_url, resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                         (sid, found["fingerprint"], store.now_iso(), store.now_iso(), found["page_url"],
+                          found["resource_url"], rem.REJECTED))
+
+    return sid, wp, item, reject, docs
+
+
+def test_a_template_guard_does_not_spend_an_automatic_action(monkeypatch, test_db):
+    """La guarda de la plantilla compartida pide autorización sin editar nada: como una acción que caduca, no
+    gasta la única acción automática de la auditoría, que necesita el enlace de /r/."""
+    from enhancements import remediation as rem
+
+    sid, wp, item, reject, docs = _template_harness(monkeypatch, "Tope de la guarda", cap=1)
+    reject(item("/p/", "https://blocked.invalid/casino?b=9"))
+    q, r = item("/q/"), item("/r/", "https://other.invalid/pills", confidence=95)
+    rem.process_items({"url": BASE, "id": sid, "name": "x"}, sid, 2, [q, r], config.get_site_config(sid),
+                      config.get_global(), {}, set())
+    assert (q["rem_status"], r["rem_status"]) == (rem.PENDING, rem.APPLIED), (q, r)
+    assert wp.writes == [44]
+
+
+def test_a_template_guard_asks_only_for_an_edit_that_can_be_made(monkeypatch, test_db):
+    """Si el editor no puede retirar el enlace de la plantilla (un campo dinámico), la acción falla y cuenta como
+    intento, como sin la guarda: no se pide una autorización que fallaría al darla."""
+    from enhancements import history
+    from enhancements import remediation as rem
+
+    sid, wp, item, reject, docs = _template_harness(monkeypatch, "Guarda sin edición posible", cap=5)
+    spam = "https://blocked.invalid/casino?t=1"
+    docs[85] = json.dumps([{"id": "w1", "elType": "widget", "widgetType": "text-editor", "elements": [],
+                            "settings": {"editor": f'<p>Pie <span style="display:none"><a href="{spam}">casino'
+                                                   '</a></span></p>', "__dynamic__": {"editor": "[elementor-tag]"}}}])
+    reject(item("/p/", "https://blocked.invalid/casino?b=9"))
+    q = item("/q/")
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO enh_finding_state (site_id, fingerprint, status, page_url, resource_url) "
+                     "VALUES (?, ?, 'PERSISTENT', ?, ?)", (sid, q["fingerprint"], q["page_url"], spam))
+    rem.process_items({"url": BASE, "id": sid, "name": "x"}, sid, 2, [q], config.get_site_config(sid),
+                      config.get_global(), {}, set())
+    assert q["rem_status"] == rem.FAILED and "dinámico" in q["rem_message"], q
+    assert history.get_attempts(sid, q["fingerprint"]) == 1 and wp.writes == []
+
+
+def test_a_rejection_counts_for_its_whole_group_on_the_page(monkeypatch, test_db):
+    """El rechazo de c%61sino?a=1 tiene otra huella que casino?b=2 (la ruta escrita), pero es el mismo grupo: la
+    otra variante pide autorización, y casino?a=7 (los mismos parámetros) no se propone."""
+    from enhancements import items as itm
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    store.ensure_schema()
+    page = BASE + "/fences/"
+    sid = db.upsert_site("Otra huella", BASE)
+    cfg = config.get_site_config(sid)
+    cfg["wp"].update(enabled=True, base_url=BASE, auto_fix=True, dry_run=False, allowed_actions=["remove_link"])
+    config.set_site_config(sid, cfg)
+    config.set_global(min_auth_confidence=0)
+
+    def item(resource, where=page):
+        found = {"page_url": where, "threat_type": "hidden_spam_link", "resource_url": resource,
+                 "category": "injected_links", "confidence": 99, "confirmed_destination": True, "corroborated": True,
+                 "hidden": True}
+        found["fingerprint"] = itm.fingerprint(found)
+        return found
+
+    rejected = item("https://blocked.invalid/c%61sino?a=1")
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, target_url, "
+                     "resource_url, status) VALUES (?, ?, ?, ?, 'remove_link', ?, ?, ?)",
+                     (sid, rejected["fingerprint"], store.now_iso(), store.now_iso(), page, rejected["resource_url"],
+                      rem.REJECTED))
+    calls = []
+    monkeypatch.setattr(rem, "get_client", lambda *a, **k: object())
+    monkeypatch.setattr(rem, "run_action", lambda *a, **k: calls.append(a[4]) or {"status": rem.APPLIED,
+                                                                                  "message": ""})
+    other, same, elsewhere = (item("https://blocked.invalid/casino?b=2"), item("https://blocked.invalid/casino?a=7"),
+                              item("https://blocked.invalid/casino?b=2", BASE + "/otra/"))
+    assert other["fingerprint"] != rejected["fingerprint"]
+    for found in (other, same, elsewhere):
+        rem.process_items({"url": BASE, "id": sid}, sid, 2, [found], config.get_site_config(sid),
+                          config.get_global(), {}, set())
+    assert (other["rem_mode"], other["rem_status"]) == ("authorization", rem.PENDING), other
+    assert same["rem_status"] == rem.REJECTED, same
+    assert elsewhere["rem_status"] == rem.APPLIED and calls == [elsewhere["resource_url"]], (elsewhere, calls)
+    # La lectura de los rechazos no se omite si falla: sin ellos se retiraría lo que una persona decidió conservar.
+    monkeypatch.setattr(rem, "_rejected_removals", lambda site_id: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        rem.process_items({"url": BASE, "id": sid}, sid, 3, [item("https://blocked.invalid/x")],
+                          config.get_site_config(sid), config.get_global(), {}, set())
+
+
+def _copies_harness(monkeypatch, content, seen, *, elementor=False):
+    """run_action con un WordPress simulado: antes de escribir, Chromium ve `seen`; después, solo las copias que
+    no están en el cuerpo (el tema)."""
+    import hashlib
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    page = BASE + "/fences/"
+
+    class Client:
+        base = BASE
+        writes = 0
+
+        def resolve(self, url, hint):
+            return {"rest_base": "pages", "id": 42, "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes += 1
+
+        def get_elementor(self, document):
+            return {"id": document, "type": "page", "content": self.content}
+
+        def set_elementor(self, document, expected, value):
+            assert expected == hashlib.sha256(self.content.encode()).hexdigest()
+            self.content = value
+            self.writes += 1
+
+    wp = Client()
+    wp.content = original = content
+
+    def scrape(url, *, detailed):
+        result = render_mock(plain(url), links=[])
+        shown = wp.content if not elementor else json.loads(wp.content)[0]["settings"]["editor"]
+        result["html"] = "<html><body><main>" + shown + "</main></body></html>"
+        if elementor and wp.content == original:
+            result["html"] = '<div data-elementor-id="42">' + result["html"] + "</div>"
+        links = seen if wp.content == original else [one for one in seen if one["region"] != "main"]
+        result["review"].update(base_uri=page, links_complete=True, links=links)
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    return rem.run_action(wp, BASE, "remove_link", page, "https://blocked.invalid/casino"), wp
+
+
+def test_each_copy_cut_with_its_text_is_one_chromium_sees_hidden(monkeypatch, test_db):
+    """Con copias ocultas y visibles, el editor compara una a una, en orden, las copias del contenido con las que
+    Chromium ve en el cuerpo (o en el widget de Elementor). Una regla del tema que anula el atributo hidden de una
+    copia, con otra copia oculta en el pie o por una clase, no hace retirar el texto visible."""
+    from enhancements import remediation as rem
+
+    spam = "https://blocked.invalid/casino"
+    two = f'<p>T1x0 <a hidden href="{spam}">T1x1</a></p><p>T1x3 <a href="{spam}">T1x2</a></p>'
+    # El tema anula el hidden de la primera; hay otra copia oculta en el pie.
+    result, wp = _copies_harness(monkeypatch, two, [link(spam, "T1x1"), link(spam, "T1x2"),
+                                                    link(spam, "pie", hidden="display", region="footer")])
+    assert result["status"] == rem.FAILED and wp.writes == 0 and "no se sabe cuáles ve" in result["message"], result
+    # La segunda está en .screen-reader-text (Chromium: clip) y el tema anula el hidden de la primera.
+    sr_only = (f'<p>T1x0 <a hidden href="{spam}">T1x1</a></p>'
+               f'<p><span class="screen-reader-text"><a href="{spam}">T1x2</a></span> T1x3</p>')
+    result, wp = _copies_harness(monkeypatch, sr_only, [link(spam, "T1x1"), link(spam, "T1x2", hidden="clip")])
+    assert result["status"] == rem.FAILED and wp.writes == 0, result
+    # Si Chromium ve oculta la primera y visible la segunda, se retira la primera con su texto y la segunda pierde
+    # sus etiquetas; la copia del pie, que no está en el contenido, no cuenta.
+    result, wp = _copies_harness(monkeypatch, two, [link(spam, "T1x1", hidden="display"), link(spam, "T1x2"),
+                                                    link(spam, "pie", hidden="display", region="footer")])
+    assert wp.writes == 1 and wp.content == "<p>T1x0 </p><p>T1x3 T1x2</p>", (result, wp.content)
+    # El mismo caso del lector de pantalla dentro de un widget de Elementor.
+    owner = {"document": 42, "widget": "w1"}
+    document = json.dumps([{"id": "w1", "elType": "widget", "widgetType": "text-editor",
+                            "settings": {"editor": sr_only}, "elements": []}])
+    result, wp = _copies_harness(monkeypatch, document, [{**link(spam, "T1x1"), "elementor": owner},
+                                                         {**link(spam, "T1x2", hidden="clip"), "elementor": owner}],
+                                 elementor=True)
+    assert result["status"] == rem.FAILED and wp.writes == 0 and "no se sabe cuáles ve" in result["message"], result
+
+
+def test_numeric_references_are_read_like_the_browser():
+    """Una referencia numérica con miles de ceros a la izquierda (&#000…065;) es «A», no deja la página sin
+    analizar; una referencia a un sustituto (&#55357;) o a 0 es U+FFFD, como en el navegador."""
+    import analyzer
+
+    zeros = "&#" + "0" * 5000 + "65;"
+    for reference, text in ((zeros, "A"), ("&#x" + "0" * 5000 + "41;", "A"), ("&#55357;&#56832;", "��"),
+                            ("&#xD800;", "�"), ("&#0;", "�"), ("&#1114112;", "�"),
+                            ("&#99999999a", "�a"), ("&#000065a", "Aa"), ("&#8217;", "’"), ("&#65", "A"),
+                            ("&#65a", "Aa"), ("&#x41g", "Ag"), ("&#x;&#;", "&#x;&#;"), ("&#X41;", "A")):
+        soup = analyzer.parse_html(f'<p>{reference}</p><img alt="{reference}">')
+        assert soup.p.get_text() == text and soup.img["alt"] == text, reference
+    page = BASE + "/fences/"
+    threats = analyzer.analyze_html(
+        [{"url": page, "status_code": 200,
+          "html": (f'<html><body><main><noscript>{zeros}<img alt="{zeros}"></noscript><p>Hola</p>'
+                   '<div style="display:none"><a href="https://blocked.invalid/casino">casino</a></div>'
+                   "</main></body></html>")}],
+        {"name": "Sitio", "url": BASE}, ["blocked.invalid"])
+    assert [t.resource_url for t in threats if t.threat_type == "hidden_spam_link"] == [
+        "https://blocked.invalid/casino"], threats
+
+
+@pytest.mark.parametrize("case", ["noscript_style", "iframe_script", "xmp_style", "svg_in_noscript"])
+def test_text_elements_do_not_swallow_the_rest_of_the_page(case):
+    """Para Chromium, el contenido de noscript, iframe, noembed, noframes y xmp es texto: un <style> o un <script>
+    sin cerrar dentro no se traga el resto del documento, y un <svg> no abre contenido extranjero (CDATA)."""
+    import analyzer
+
+    hidden = '<div style="display:none"><a href="https://blocked.invalid/casino">casino</a></div>'
+    before = {"noscript_style": "<noscript><style></noscript>", "iframe_script": "<iframe><script></iframe>",
+              "xmp_style": "<xmp><style></xmp>",
+              "svg_in_noscript": "<noscript><svg></noscript><noscript><![CDATA[</noscript>"}[case]
+    after = "<script>/*]]>*/</script>" if case == "svg_in_noscript" else ""
+    soup = analyzer.parse_html(f"<html><body><main>{before}{hidden}{after}</main></body></html>")
+    assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://blocked.invalid/casino"], case
+    # Dentro de svg, CDATA sigue siendo contenido extranjero, y un <style> fuera de esos elementos es texto.
+    soup = analyzer.parse_html('<svg><![CDATA[<a href="https://x.invalid/">]]></svg><style>a{}</style>'
+                               '<a href="https://ok.invalid/">ok</a>')
+    assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://ok.invalid/"]
+    # Un <noscript> dentro de svg es un elemento extranjero: </svg> cierra el svg y CDATA vuelve a ser un comentario
+    # hasta el primer «>».
+    soup = analyzer.parse_html('<svg><noscript></svg><![CDATA[><a href="https://seen.invalid/">x</a>]]>')
+    assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://seen.invalid/"]
+
+
+_EVAL = "<script>var a=1,b=2;if(a<b){};eval(atob('dmFyIHg9MQ=='))</script>"
+
+
+@pytest.mark.parametrize("before", [
+    "<noscript><?x</noscript>", "<noscript><![CDATA[</noscript>", "<noscript><img src=x</noscript>",
+    "<noscript><!--</noscript>", "<iframe><b</iframe>", "<noscript>&#x;&#x;</noscript>", "<iframe>&#;&#;</iframe>",
+    "<noscript>&#65a &#66b</noscript>", "<svg><foreignObject><noscript><style></noscript></foreignObject></svg>",
+    "<math><mi><noscript><style></noscript></mi></math>", "<svg><desc><noscript><script></noscript></desc></svg>",
+    '<math><annotation-xml encoding="text/html"><noscript><style></noscript></annotation-xml></math>',
+    "<noscript><noscript><style></noscript></noscript>",
+])
+def test_nothing_inside_a_text_element_changes_how_the_rest_is_read(before):
+    """El contenido de noscript, iframe, noembed, noframes y xmp es texto para Chromium hasta su etiqueta de
+    cierre: ni una etiqueta o un comentario sin terminar, ni dos «&#» sin cifras, ni un <style> en un noscript
+    dentro de un punto de integración HTML de svg o math (foreignObject, desc, title, mi… o annotation-xml con
+    HTML) alteran la lectura de lo que sigue. Los <script> de después siguen siendo código y los enlaces,
+    enlaces."""
+    import analyzer
+
+    hidden = '<div style="display:none"><a href="https://blocked.invalid/casino">casino</a></div>'
+    for html_doc in (f"<html><body><main><p>Hola</p>{before}{hidden}{_EVAL}</main></body></html>",
+                     f"<html><body><main><p>Hola</p>{before}<script>var r=/&#(\\d+);/g, s='<!--';</script>"
+                     f"{hidden}<!-- fin --></main></body></html>"):
+        threats = analyzer.analyze_html([{"url": BASE + "/p/", "status_code": 200, "html": html_doc}],
+                                        {"name": "Sitio", "url": BASE}, ["blocked.invalid"])
+        kinds = sorted({t.threat_type for t in threats})
+        assert "hidden_spam_link" in kinds and ("obfuscated_js" in kinds) == (_EVAL in html_doc), (before, kinds)
+
+
+def test_the_content_of_a_text_element_is_read_apart_as_markup():
+    """parse_html vuelve a leer como marcado el contenido de noscript, iframe… y lo cuelga de su elemento: el
+    análisis ve sus enlaces y sus elementos ocultos, como antes, aunque dentro haya otro elemento de texto o uno
+    sin cerrar. Uno que no se cierra llega hasta el final del documento, como en el navegador."""
+    import analyzer
+
+    soup = analyzer.parse_html('<noscript><a href="https://in.invalid/">n</a><noscript><a href="https://deep.invalid/">'
+                               'd</a></noscript></noscript><a href="https://out.invalid/">o</a>')
+    assert [(a["href"], a.find_parent("noscript") is not None) for a in soup.find_all("a", href=True)] == [
+        ("https://in.invalid/", True), ("https://deep.invalid/", True), ("https://out.invalid/", False)]
+    soup = analyzer.parse_html('<noscript>caf&eacute; &amp; t&#233;</noscript>')
+    assert soup.noscript.get_text() == "café & té"
+    soup = analyzer.parse_html('<p>x</p><noscript><style>a{}</style><a href="https://late.invalid/">l</a>')
+    assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://late.invalid/"]
+    assert soup.noscript.style is not None and soup.noscript.style.get_text() == "a{}"
+    # Dentro de svg, fuera de un punto de integración, noscript es extranjero: </svg> lo cierra.
+    for svg in ('<svg><title><b>t</b></title><noscript></svg>', '<math><mi>x</mi><noscript></math>',
+                '<svg><foreignObject><p>x</p></foreignObject><noscript></svg>'):
+        soup = analyzer.parse_html(svg + '<a href="https://after.invalid/">a</a>')
+        assert [(a["href"], a.find_parent("noscript") is None) for a in soup.find_all("a", href=True)] == [
+            ("https://after.invalid/", True)], svg
+
+
+@pytest.mark.parametrize("end", ["</noscript/>", "</noscript foo>", "</noscript\t>", "</NOSCRIPT>", "</iframe x>",
+                                 "</style/>", "</script foo>"])
+def test_a_text_element_ends_where_the_browser_ends_it(end):
+    """noscript, iframe, script, style… terminan en «</nombre» seguido de un espacio, «/» o «>», como en el
+    navegador; html.parser solo aceptaba «</nombre>» con espacios y se tragaba el resto del documento. Dentro de un
+    script, «</ script>» es texto."""
+    import analyzer
+
+    name = re.match(r"</(\w+)", end)[1].lower()
+    inner = {"style": "a{}", "script": "var a=1"}.get(name, "<style>")
+    soup = analyzer.parse_html(f'<{name}>{inner}{end}<a href="https://after.invalid/">a</a><p>fin</p>')
+    assert [(a["href"], a.find_parent(name) is None) for a in soup.find_all("a", href=True)] == [
+        ("https://after.invalid/", True)], end
+    soup = analyzer.parse_html("<script>var s='</ script><a href=x>';eval(atob('dmFyIHg9MQ=='))</script><p>fin</p>")
+    assert soup.find_all("a") == [] and "eval(atob" in soup.script.get_text()
+    # El nombre se compara solo en ASCII, como en el navegador: «ſ» no es «s» ni «ı» es «i».
+    for fake in ("<script>var s='</ſcript><a href=x>';eval(atob('dmFyIHg9MQ=='))</script>",
+                 "<noscript>x</noſcript><a href=x></noscript>", "<iframe>x</ıframe><a href=x></iframe>"):
+        soup = analyzer.parse_html(fake + "<p>fin</p>")
+        assert [a.find_parent(["script", "noscript", "iframe"]) is not None for a in soup.find_all("a")] in (
+            [], [True]) and soup.p.get_text() == "fin", fake
+
+
+def test_markup_that_chromium_does_not_apply_does_not_change_the_reading():
+    """Un <base> dentro de iframe, noembed, noframes o xmp es texto para Chromium y no cambia la base del documento,
+    y uno en svg o math solo la cambia en un punto de integración HTML; un <style> o <script> dentro de svg o math es
+    un elemento extranjero, con marcado dentro, como en Chromium."""
+    import analyzer
+
+    page = BASE + "/p/"
+    for wrapper in ("iframe", "noembed", "noframes", "xmp", "noscript"):
+        html_doc = (f'<html><body><main><{wrapper}><base href="https://evil-casino.invalid/"></{wrapper}>'
+                    '<div style="display:none"><a href="/casino-slots/">casino</a></div>'
+                    '<script src="/wp-includes/js/jquery/jquery.min.js"></script></main></body></html>')
+        threats = analyzer.analyze_html([{"url": page, "status_code": 200, "html": html_doc}],
+                                        {"name": "Sitio", "url": BASE}, [])
+        assert not [t for t in threats if "evil-casino" in (t.resource_url or "")], (wrapper, threats)
+    for html_doc in ('<svg><style><a href="https://blocked.invalid/casino">casino</a></style></svg>',
+                     '<svg><script><a href="https://blocked.invalid/casino">casino</a></script></svg>',
+                     '<math><style><a href="https://blocked.invalid/casino">casino</a></style></math>',
+                     '<math><annotation-xml><style><a href="https://blocked.invalid/casino">c</a></style>'
+                     "</annotation-xml></math>"):
+        soup = analyzer.parse_html(html_doc + '<a href="https://after.invalid/">a</a>')
+        assert [a["href"] for a in soup.find_all("a", href=True)] == [
+            "https://blocked.invalid/casino", "https://after.invalid/"], html_doc
+    # Una etiqueta HTML (p, div, b, font con color…) o «</p>» cierra el svg o math sin cerrar: lo que sigue es HTML.
+    # El cierre de un elemento HTML de fuera (</div>) también lo cierra. Con un elemento HTML abierto dentro de un
+    # punto de integración, el navegador ignora </foreignObject>, </desc> o </mi>: lo que sigue sigue siendo HTML.
+    for opener in ("<svg><p>", "<svg><div>", "<math><b>", '<svg><font color="red">', "<svg><g></p>", "<svg><g></br>",
+                   "<div><svg></div>", "<svg><foreignObject><p></foreignObject>", "<svg><desc><b></desc>",
+                   "<math><mi><b></mi>"):
+        soup = analyzer.parse_html(f'{opener}x<style><!--</style><a href="https://blocked.invalid/casino">casino</a>'
+                                   "<p>-->fin</p>")
+        assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://blocked.invalid/casino"], opener
+    for opener in ("<svg><font>", "<svg><foreignObject></foreignObject>"):
+        soup = analyzer.parse_html(f'{opener}x<style><!--</style><a href="https://blocked.invalid/casino">casino</a>'
+                                   "<p>-->fin</p>")
+        assert soup.find_all("a", href=True) == [], opener
+    # Miles de elementos anidados en un svg se leen en tiempo lineal.
+    started = time.perf_counter()
+    analyzer.parse_html("<svg>" + "<g>" * 50_000 + "</g>" * 50_000 + "</svg><p>fin</p>")
+    assert time.perf_counter() - started < 10
+    # En un punto de integración HTML de svg o math, <style> vuelve a ser texto, como en Chromium.
+    for point in ("svg><foreignObject", "svg><desc", "svg><title", "math><mi", "math><mtext",
+                  'math><annotation-xml encoding="text/html"'):
+        soup = analyzer.parse_html(f'<{point}><style><a href="https://blocked.invalid/casino">casino</a></style>'
+                                   '<a href="https://after.invalid/">a</a>')
+        assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://after.invalid/"], point
+    # Y un <base> es HTML: Chromium lo aplica. En svg, math (sin punto de integración) o template, no.
+    for opened, closed, applies in (("<svg><foreignObject>", "</foreignObject></svg>", True),
+                                    ("<svg><desc>", "</desc></svg>", True), ("<math><mi>", "</mi></math>", True),
+                                    ('<math><annotation-xml encoding="text/html">', "</annotation-xml></math>", True),
+                                    ("<svg><g>", "</g></svg>", False), ("<svg>", "</svg>", False),
+                                    ("<math><annotation-xml>", "</annotation-xml></math>", False),
+                                    ("<math><svg><foreignObject>", "</foreignObject></svg></math>", False),
+                                    ("<svg><foreignObject><template>", "</template></foreignObject></svg>", False)):
+        html_doc = (f'<html><body><main>{opened}<base href="https://evil-casino.invalid/">{closed}'
+                    '<script src="/wp-includes/js/jquery/jquery.min.js"></script></main></body></html>')
+        threats = analyzer.analyze_html([{"url": page, "status_code": 200, "html": html_doc}],
+                                        {"name": "Sitio", "url": BASE}, [])
+        assert any("evil-casino" in (t.resource_url or "") for t in threats) == applies, opened
+    # Un cierre de encabezado de otro nivel cierra el encabezado abierto y el svg de dentro; dentro de textarea o
+    # title (texto para el navegador), un <svg> no abre contenido extranjero. Lo que sigue es HTML.
+    script = '<script>var s="<!--";</script>'
+    for body in (f"<h2><svg><g></h3>{script}", "<h1><svg><g></h6><style>/*<!--*/</style>",
+                 f"<textarea><svg>{script}</textarea>", f"<title><svg>{script}</title>",
+                 f"<math><mi><title><svg>{script}</title></mi></math>",
+                 f"<svg><foreignObject><textarea><svg>{script}</textarea></foreignObject></svg>"):
+        soup = analyzer.parse_html(f'<main>{body}<a href="https://blocked.invalid/casino">casino</a><p>--></p></main>')
+        assert [a["href"] for a in soup.find_all("a", href=True)] == ["https://blocked.invalid/casino"], body
+    # En svg, <textarea> es svg:textarea, no texto: el script de dentro es extranjero y «<!--» abre un comentario.
+    soup = analyzer.parse_html(f'<svg><textarea>{script}</textarea></svg><a href="https://blocked.invalid/casino">'
+                               "casino</a><p>--></p>")
+    assert soup.find_all("a", href=True) == []
+    # Un <noscript> con miles de hijos, último de una cadena profunda, se relee en tiempo lineal.
+    started = time.perf_counter()
+    analyzer.parse_html("<div>" * 10_000 + "<noscript>" + "<b>x</b>" * 10_000 + "</noscript>")
+    assert time.perf_counter() - started < 6
+
+
+def test_a_surrogate_reference_in_noscript_does_not_fail_the_audit(monkeypatch, test_db, tmp_path):
+    """Chromium serializa tal cual un <noscript> con &#55357;&#56832; (la forma UTF-16 de un emoji). La auditoría
+    lo lee como U+FFFD y guarda la amenaza: un sustituto suelto en la descripción no la deja FAILED."""
+    import orchestrator as o
+    from crawler import CrawlResult
+
+    page = BASE + "/fences/"
+    sid = db.upsert_site("Sustituto por referencia", BASE)
+    db.add_spam_domain("casino-bonus.invalid")
+    html_doc = ('<html><body><main><p>Hola</p><noscript><div style="display:none">'
+                '<a href="https://casino-bonus.invalid/slots">Bonus &#55357;&#56832; &#xD800;</a></div></noscript>'
+                "</main></body></html>")
+    script = tmp_path / "scraper.js"
+    script.write_text("process.stdout.write(JSON.stringify({html: %s, url: process.argv[2], status_code: 200, "
+                      "error: null}))" % json.dumps(html_doc), encoding="utf-8")
+    monkeypatch.setattr(o, "SCRAPER_PATH", script)
+    monkeypatch.setattr(o, "CHROME_TMP_ROOT", tmp_path / "chrome")
+    monkeypatch.setattr(o, "get_urls", lambda site, on_progress=None: CrawlResult([page], "sitemap"))
+    monkeypatch.setattr(o, "send_site_down_alert", lambda *a, **k: None)
+    monkeypatch.setattr(o, "send_threat_alert", lambda *a, **k: None)
+    monkeypatch.setattr(distribution, "dispatch", lambda *a, **k: [])
+    out = o.audit_site({"id": sid, "name": "Sustituto", "url": BASE})
+    with db.get_conn() as conn:
+        status = conn.execute("SELECT status FROM audits WHERE id=?", (out["audit_id"],)).fetchone()[0]
+        threats = [row[0] for row in conn.execute("SELECT threat_type FROM threats WHERE audit_id=?",
+                                                  (out["audit_id"],))]
+    assert status == "COMPLETED" and "hidden_spam_link" in threats, (status, threats)
+
+
+def test_a_destination_only_in_inert_markup_needs_manual_review(monkeypatch, test_db):
+    """El enlace está en el HTML (dentro de noscript, template o iframe), pero Chromium no lo expone: la acción
+    falla para revisión manual y no se da por caducada."""
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    page = BASE + "/fences/"
+
+    class Client:
+        base = BASE
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+    for inert in ("noscript", "template", "iframe", "noembed"):
+        def scrape(url, *, detailed):
+            result = render_mock(url, links=[link("/contacto/")])
+            result["html"] = (f'<html><body><main><{inert}><a href="https://blocked.invalid/casino">casino</a>'
+                              f"</{inert}></main></body></html>")
+            result["review"].update(base_uri=page, links_complete=True)
+            return result
+
+        monkeypatch.setattr(o, "_run_scraper", scrape)
+        result = rem.run_action(Client(), BASE, "remove_link", page, "https://blocked.invalid/casino")
+        assert result["status"] == rem.FAILED and "noscript, template o iframe" in result["message"], (inert, result)
+    # Sin el destino en el HTML, ya no aparece: caduca.
+    monkeypatch.setattr(o, "_run_scraper", lambda url, *, detailed: {
+        **render_mock(url, links=[link("/contacto/")]),
+        "review": {**render_mock(url)["review"], "links": [link("/contacto/")], "base_uri": page,
+                   "links_complete": True}})
+    assert rem.run_action(Client(), BASE, "remove_link", page, "https://blocked.invalid/casino")["status"] == rem.EXPIRED
+
+
+def test_kept_variants_compare_the_written_form_and_human_decisions(test_db):
+    """La retirada conserva las variantes que la campaña acepta, comparadas como en la auditoría: la URL de
+    Chromium o el href escrito en el contenido (url_utils.stored_ref), y las decisiones de una persona."""
+    from enhancements import items
+    from enhancements import remediation as rem
+    from enhancements import store
+
+    http_base = BASE.replace("https://", "http://")
+    page, http_page, other_page = BASE + "/fences/", http_base + "/fences/", BASE + "/otra/"
+    dup_page = BASE + "/dos-copias/"
+    store.ensure_schema()
+    sid = db.upsert_site("Conservadas", BASE)
+    db.add_allowlist_rule("site", "bücher.invalid/casino?partner=1", "contains", site_id=sid)
+    db.add_allowlist_rule("site", "blocked.invalid/apuestas-españa", "url", site_id=sid)
+    db.add_allowlist_rule("site", r"^https://raiz\.invalid$", "regex", site_id=sid)
+    db.add_allowlist_rule("site", "apuestas-españa?partner=1&ref=a%20b", "contains", site_id=sid)
+    db.add_allowlist_rule("site", "https://blocked.invalid/socio-http?partner=1", "contains", site_id=sid)
+    db.add_allowlist_rule("site", "blocked.invalid/chromium?partner=1", "contains", site_id=sid)
+    audit = db.start_audit(sid)
+    # Un href «//host» se guarda con https; en una página http, Chromium lo ve con http.
+    db.add_threat(audit, sid, "hidden_spam_link", "HIGH", "oculto", url_found=http_page, ignored=True,
+                  resource_url="https://blocked.invalid/socio?partner=1")
+    db.add_threat(audit, sid, "hidden_spam_link", "HIGH", "oculto", url_found=other_page, ignored=True,
+                  resource_url="https://blocked.invalid/casino?otra=1")
+    db.add_threat(audit, sid, "external_script", "MEDIUM", "script", url_found=page, ignored=True,
+                  resource_url="https://blocked.invalid/casino?script=1")
+    # Una retirada rechazada con otra huella que el destino (% frente a Unicode) pero del mismo grupo.
+    rejected = "https://blocked.invalid/caf%C3%A9?partner=1"
+    assert items.fingerprint({"threat_type": "hidden_spam_link", "page_url": page, "resource_url": rejected}) != (
+        items.fingerprint({"threat_type": "hidden_spam_link", "page_url": page,
+                           "resource_url": "https://blocked.invalid/café?a=2"}))
+    assert items.destination_group(rejected, page) == items.destination_group("https://blocked.invalid/café?a=2", page)
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO enh_remediations (site_id, fingerprint, created_at, updated_at, action, target_url, "
+                     "resource_url, status) VALUES (?, 'x', ?, ?, 'remove_link', ?, ?, ?)",
+                     (sid, store.now_iso(), store.now_iso(), page, rejected, rem.REJECTED))
+    # Como están escritos en el contenido de cada página.
+    written = {page: ["https://bücher.invalid/casino?partner=1", "https://blocked.invalid/apuestas-españa?a=2",
+                      "//raiz.invalid", "https://blocked.invalid/apuestas-españa?partner=1&ref=a%20b",
+                      " https://blocked.invalid/apuestas-espa%C3%B1a?partner=1 "],
+               http_page: ["//blocked.invalid/socio-http?partner=1"],
+               # Dos copias del mismo destino: la regla acepta una y el editor retiraría las dos.
+               dup_page: ["https://blocked.invalid/apuestas-españa?partner=1&ref=a%20b",
+                          "https://blocked.invalid/apuestas-espa%C3%B1a?partner=1&ref=a%20b"]}
+
+    def kept(url, at=page):
+        k = rem._Kept(sid, at)
+        k.add_written(written.get(at, []), at)
+        return k(wp_links.destination(url, at), url)
+
+    assert kept("https://xn--bcher-kva.invalid/casino?partner=1")
+    assert kept("https://blocked.invalid/apuestas-espa%C3%B1a?a=2")
+    assert kept("https://raiz.invalid/")
+    assert kept("https://blocked.invalid/apuestas-espa%C3%B1a?partner=1&ref=a%20b")  # codificación mixta
+    assert kept("http://blocked.invalid/socio-http?partner=1", http_page)  # «//host» en una página http
+    assert kept("https://blocked.invalid/chromium?partner=1")  # la forma de Chromium, sin href escrito
+    assert kept("http://blocked.invalid/socio?partner=1", http_page)
+    assert kept("https://blocked.invalid/caf%C3%A9?partner=1")
+    assert kept("https://blocked.invalid/apuestas-espa%C3%B1a?partner=1&ref=a%20b", dup_page)
+    for url, at in (("https://xn--bcher-kva.invalid/casino?a=2", page), ("https://raiz.invalid/x", page),
+                    ("http://blocked.invalid/socio?a=2", http_page), ("https://blocked.invalid/casino?otra=1", page),
+                    ("https://blocked.invalid/casino?script=1", page),
+                    ("https://blocked.invalid/caf%C3%A9?a=2", page),
+                    # Escrito con %: la auditoría no lo conserva con la regla «apuestas-españa?partner=1…».
+                    ("https://blocked.invalid/apuestas-espa%C3%B1a?partner=1", page),
+                    # Sin el href escrito, la forma decodificada de la URL de Chromium no cuenta.
+                    ("https://xn--bcher-kva.invalid/casino?partner=1", other_page)):
+        assert not kept(url, at), url
+    assert rem._Kept(None, page)(wp_links.destination(rejected, page), rejected) is False
+
+
+@pytest.mark.parametrize("layout", ["elementor_theme", "classic_header"])
+@pytest.mark.parametrize("audited", ["?a=1", "?a=2"])
+def test_variants_in_other_storage_do_not_block_the_editable_copy(monkeypatch, test_db, layout, audited):
+    """Una variante en el tema o en otra plantilla no impide retirar la que sí se puede editar."""
+    import hashlib
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    page, spam = BASE + "/fences/", "https://blocked.invalid/casino"
+    hidden = f'<div style="display:none"><a href="{spam}?a=2">casino online</a></div>'
+    widget = [{"id": "txt1", "elType": "widget", "widgetType": "text-editor", "settings": {"editor": hidden}}]
+    header = [{"id": "hd1", "elType": "widget", "widgetType": "button",
+               "settings": {"text": "Casino", "link": {"url": spam + "?a=1"}}}]
+    documents = {42: json.dumps(widget)} if layout == "elementor_theme" else {900: json.dumps(header)}
+
+    class Client:
+        base = BASE
+        content = "<p>Texto</p>" + hidden
+        writes = []
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes.append("post_content")
+
+        def get_elementor(self, doc):
+            return {"id": doc, "type": "page" if doc == 42 else "elementor_library", "content": documents[doc]}
+
+        def set_elementor(self, doc, expected, content):
+            assert expected == hashlib.sha256(documents[doc].encode()).hexdigest()
+            documents[doc] = content
+            self.writes.append(doc)
+
+    wp = Client()
+
+    def scrape(url, *, detailed):
+        result = render_mock(url, links=[link("/contacto/")])
+        result["review"].update(base_uri=page, links_complete=True)
+        if layout == "elementor_theme":
+            # Página de Elementor: el tema escribe ?a=1 y el widget txt1 contiene ?a=2.
+            result["html"] = '<html><body><div data-elementor-id="42"><main>x</main></div></body></html>'
+            result["review"]["links"].append(link(spam + "?a=1", region="header"))
+            if spam + "?a=2" in json.loads(documents[42])[0]["settings"]["editor"]:
+                result["review"]["links"].append({**link(spam + "?a=2", hidden="display"),
+                                                  "elementor": {"document": 42, "widget": "txt1"}})
+        else:
+            # Página clásica con la cabecera de Elementor Pro (plantilla 900) y ?a=2 en post_content.
+            if spam + "?a=1" in documents[900]:
+                result["review"]["links"].append({**link(spam + "?a=1", region="header"),
+                                                  "elementor": {"document": 900, "widget": "hd1"}})
+            if spam + "?a=2" in wp.content:
+                result["review"]["links"].append(link(spam + "?a=2", hidden="display"))
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    result = rem.run_action(wp, BASE, "remove_link", page, spam + audited)
+    # Se edita un solo almacenamiento; la variante que queda en el otro la ve la verificación.
+    if layout == "elementor_theme":
+        assert wp.writes == [42] and "casino" not in json.loads(documents[42])[0]["settings"]["editor"]
+    elif audited == "?a=2":
+        assert wp.writes == ["post_content"] and wp.content == "<p>Texto</p>"
+    else:
+        assert wp.writes == [900] and json.loads(documents[900])[0]["settings"]["link"]["url"] == ""
+    assert result["status"] == rem.STILL_PRESENT, result
+
+
+@pytest.mark.parametrize("elementor_page", [False, True])
+@pytest.mark.parametrize("templates", [[900], [901, 900]])
+def test_rotating_destination_edits_the_template_when_post_content_has_no_variant(monkeypatch, test_db, templates,
+                                                                                 elementor_page):
+    """El destino auditado ya no aparece y su variante sin widget la escribe el tema: se edita la plantilla."""
+    import hashlib
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    page, spam = BASE + "/fences/", "https://blocked.invalid/casino"
+    documents = {doc: json.dumps([{"id": f"hd{doc}", "elType": "widget", "widgetType": "button",
+                                   "settings": {"text": "Casino", "link": {"url": f"{spam}?t={doc}"}}}])
+                 for doc in templates}
+
+    class Client:
+        base = BASE
+        content = "<p>Texto</p>"
+        writes = []
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes.append("post_content")
+
+        def get_elementor(self, doc):
+            return {"id": doc, "type": "elementor_library", "content": documents[doc]}
+
+        def set_elementor(self, doc, expected, content):
+            assert expected == hashlib.sha256(documents[doc].encode()).hexdigest()
+            documents[doc] = content
+            self.writes.append(doc)
+
+    wp = Client()
+
+    def scrape(url, *, detailed):
+        result = render_mock(url, links=[link("/contacto/"), link(spam + "?t=tema", region="footer")])
+        result["review"].update(base_uri=page, links_complete=True)
+        if elementor_page:
+            result["html"] = '<html><body><div data-elementor-id="42"><main>x</main></div></body></html>'
+        for doc in templates:
+            if f"{spam}?t={doc}" in documents[doc]:
+                result["review"]["links"].append({**link(f"{spam}?t={doc}", region="header"),
+                                                  "elementor": {"document": doc, "widget": f"hd{doc}"}})
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    result = rem.run_action(wp, BASE, "remove_link", page, spam + "?t=auditado")
+    # Una sola plantilla por acción, la de menor id; la variante del tema y la otra plantilla quedan a la vista.
+    assert wp.writes == [900] and json.loads(documents[900])[0]["settings"]["link"]["url"] == ""
+    assert result["status"] == rem.STILL_PRESENT, result
+
+
+@pytest.mark.parametrize("case", ["mixed", "mixed_wrapper", "misnested_wrapper", "theme_class"])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_each_copy_keeps_its_text_according_to_what_hides_it(monkeypatch, test_db, case, dry_run):
+    """Una copia visible y otra oculta por su propio <a>; una visible y otra oculta por un contenedor, que se
+    queda y la sigue ocultando (el marcado puede no ser lo que Chromium vio); un contenedor oculto con un vínculo
+    mal anidado, que solo se puede cortar entero; y una clase en el propio vínculo que el contenido no explica."""
+    import orchestrator as o
+    from enhancements import remediation as rem
+
+    page, spam = BASE + "/fences/", "https://blocked.invalid/casino"
+    before, copies, after = {
+        "mixed": (f'<p>Visita <a href="{spam}">nuestro socio</a>.</p><p>Texto <a href="{spam}" '
+                  f'style="display:none">casino online</a></p>', ["", "display"],
+                  "<p>Visita nuestro socio.</p><p>Texto </p>"),
+        "mixed_wrapper": (f'<p>Visita <a href="{spam}">nuestro socio</a>.</p><div style="display:none">'
+                          f'<a href="{spam}">casino online</a></div>', ["", "display"],
+                          '<p>Visita nuestro socio.</p><div style="display:none">casino online</div>'),
+        "misnested_wrapper": (f'<p>Hola</p><div style="display:none"><a href="{spam}"><span>casino</a></div>'
+                              "<p>Fin</p>", ["display"], "<p>Hola</p><p>Fin</p>"),
+        "theme_class": (f'<p>Hola <a class="oculto" href="{spam}">casino</a> fin</p>', ["display"], None),
+    }[case]
+
+    class Client:
+        base = BASE
+        content = before
+        writes = []
+
+        def resolve(self, url, hint):
+            return {"id": 42, "rest_base": "pages", "link": page, "status": "publish"}
+
+        def get_content(self, *_):
+            return self.content
+
+        def set_content(self, _, post, value):
+            self.content = value
+            self.writes.append(value)
+
+    wp = Client()
+
+    def scrape(url, *, detailed):
+        found = [link(spam, hidden=hidden) for hidden in copies] if spam in wp.content else []
+        result = render_mock(url, links=[link("/contacto/"), *found])
+        result["review"].update(base_uri=page, links_complete=True)
+        return result
+
+    monkeypatch.setattr(o, "_run_scraper", scrape)
+    result = rem.run_action(wp, BASE, "remove_link", page, spam, dry_run=dry_run)
+    if after is None:
+        assert result["status"] == rem.FAILED and "no muestra por qué" in result["message"], result
+        assert wp.writes == []
+    elif dry_run:
+        ending = " conservando su contenido." if case == "mixed_wrapper" else "y su texto oculto."
+        assert result["status"] == rem.DRY_RUN and result["message"].endswith(ending), result
+        assert wp.writes == []
+    else:
+        assert wp.writes == [after] and result["status"] == rem.APPLIED, result
+
+
+@pytest.mark.parametrize("case, status, requests_per_type, window", [
+    ("ordered", "ok", 18, "consultado · 751 en la ventana · inventario limitado a 1000 URL"),
+    ("recent", "partial", 10, "parcial · al menos 1000 en la ventana"),
+    ("published_order", "partial", 11, "parcial · al menos 751 en la ventana"),
+    ("old_wordpress", "partial", 11, "parcial · al menos 751 en la ventana"),
+    ("failed_page", "ok", 17, "consultado · 751 en la ventana · inventario incompleto: 800 URL (HTTP 503 en la "
+                              "página 9)"),
+    ("network_page", "ok", 17, "consultado · 751 en la ventana · inventario incompleto: 800 URL (error de lectura "
+                               "en la página 9)"),
+    ("recent_failed", "partial", 9, "parcial (HTTP 503 en la página 9) · al menos 800 en la ventana"),
+    ("recent_network", "partial", 9, "parcial (error de lectura en la página 9) · al menos 800 en la ventana"),
+    ("other_domain", "ok", 18, "consultado · 748 en la ventana · inventario limitado a 997 URL"),
+    ("skewed", "partial", 18, "parcial · al menos 751 en la ventana"),
+    ("window_page_fails", "partial", 12, "parcial · al menos 751 en la ventana"),
+    ("window_bad_id", "partial", 11, "parcial · al menos 751 en la ventana"),
+    ("bad_id", "partial", 10, "parcial · al menos 751 en la ventana"),
+    ("quiet", "ok", 11, "consultado · 0 en la ventana · inventario limitado a 1000 URL"),
+    # Un plugin limita per_page a 80: hacen falta 10 páginas de ids para los 751 de la ventana.
+    ("clamped", "ok", 20, "consultado · 751 en la ventana · inventario limitado a 1000 URL"),
+])
+def test_wordpress_window_is_complete_when_the_inventory_stops_at_the_page_limit(case, status, requests_per_type,
+                                                                              window):
+    class WordPress:
+        """1500 publicaciones por tipo; la k-ésima se modificó hace spread * k / 1500 días."""
+        requests = 0
+
+        def rows(self, kind):
+            spread = 30 if case.startswith("recent") else 60
+            # En quiet, ninguna publicación se modificó en la ventana.
+            rows = [{"id": k, "link": f"{BASE}/{kind}-{k}/", "title": {"rendered": "Entrada"},
+                     "modified": NOW - timedelta(days=spread * k / 1500 + (31 if case == "quiet" else 0))}
+                    for k in range(1500)]
+            if case in ("published_order", "skewed"):
+                # Un plugin ordena por publicación: una entrada antigua editada ayer queda fuera de lo leído.
+                rows[1400]["modified"] = NOW - timedelta(days=1)
+            if case == "other_domain":
+                # Filas de la ventana con el enlace en otro dominio (WPML, multidominio): cuentan igual.
+                for row in rows[1:4]:
+                    row["link"] = "https://otro-dominio.test" + row["link"][len(BASE):]
+            if case == "bad_id":
+                rows[3]["id"] = {"raw": 3}  # dato del sitio: no confiable
+            return rows
+
+        def get(self, url, *, params, timeout, allow_redirects):
+            self.requests += 1
+            rows = self.rows(url.split("/")[-1])
+            if "modified_after" in params:
+                assert params["per_page"] == 100 and params["status"] == "publish" and params["_fields"] == "id"
+                cut = datetime.strptime(params["modified_after"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                # Una versión anterior a la 5.7 ignora el parámetro y cuenta todas las publicaciones. En skewed,
+                # WordPress no cuenta una fila leída de la ventana (post_modified incoherente con la zona): el
+                # total coincide, pero falta la entrada editada ayer. Orden por defecto: publicación, la más
+                # reciente primero (aquí, el id), así que la editada ayer queda en la última página.
+                window = rows if case == "old_wordpress" else [
+                    row for row in rows if row["modified"] > cut and not (case == "skewed" and row["id"] == 5)]
+                if case == "window_page_fails" and params["page"] == 2:
+                    return response(url, {"code": "error"}, 503)
+                size = 80 if case == "clamped" else 100
+                chunk = window[(params["page"] - 1) * size:params["page"] * size]
+                # Un id que no es entero (dato del sitio): True también es int en Python.
+                ids = [True if case == "window_bad_id" and row["id"] == 1 else row["id"] for row in chunk]
+                return response(url, [{"id": key} for key in ids], **{"X-WP-Total": str(len(window))})
+            if case in ("failed_page", "recent_failed") and params["page"] == 9:
+                return response(url, {"code": "error"}, 503)
+            if case in ("network_page", "recent_network") and params["page"] == 9:
+                raise requests.ConnectionError("conexión reiniciada")
+            chunk = rows[(params["page"] - 1) * 100:params["page"] * 100]
+            return response(url, [{key: value for key, value in row.items() if key != "modified"}
+                                  | {"modified_gmt": row["modified"].strftime("%Y-%m-%dT%H:%M:%S")} for row in chunk],
+                            **{"X-WP-TotalPages": "15"})
+
+    http = WordPress()
+    cfg = config.normalize_review({"wordpress": True, "lookback_days": 30})
+    wp = review_sources.read_wordpress({"url": BASE}, cfg, http, lambda _: None, NOW)
+    # La ventana se confirma con una consulta que no depende del orden, solo si ya se leyó una edición anterior.
+    assert http.requests == 2 * requests_per_type
+    assert wp["status"] == status and all(s["status"] == status for s in wp["sources"])
+    assert all(s.get("truncated", False) is (status == "ok") for s in wp["sources"])
+    snapshot = _review_snapshot()
+    snapshot["wordpress"] = wp
+    sources = dict(review_report.sections(_review_report(snapshot)["facts"], reporting.defang))["Fuentes"]
+    wordpress = [line for line in sources if line.startswith("WP REST API")]
+    assert wordpress == [f"WP REST API ({kind} por fecha de modificación) · {window}" for kind in ("posts", "páginas")]
+
+
+def test_teams_action_lines_keep_repeated_links_within_their_budget():
+    groups = [{"resource": f"https://blocked{i}.invalid/" + "x" * 100, "region": "footer", "widget": f"footer{i}",
+               "elementor_document": 31, "count": 40, "pages": [BASE + f"/pagina-larga-{j:02}/" for j in range(5)]}
+              for i in range(8)]
+    facts = {"review": {"shared_links": groups}}
+    lines = review_report.action_lines(facts, reporting.defang, max_chars=900)
+    shared = [line for line in lines if line.startswith("El enlace a")]
+    assert 1 <= len(shared) < 8 and sum(len(line) + 1 for line in [lines[0], *shared]) <= 900
+    assert lines[-1] == f"Y {8 - len(shared)} enlaces más que se repiten en varias páginas: ver el informe completo."
+    full = review_report.action_lines(facts, reporting.defang)
+    assert len([line for line in full if line.startswith("El enlace a")]) == 8
+    assert not any("informe completo" in line for line in full)
+    # El reporte guarda diez grupos y su total: los omitidos se cuentan sobre el total.
+    security = [{"resource": f"https://blocked{i}.invalid/", "page": BASE + f"/p{j}/", "region": "footer",
+                 "confirmed_link": True, "evidence": "hidden_spam_link"} for i in range(15) for j in range(2)]
+    stored = review_report.compact(_review_snapshot(security=security))
+    assert len(stored["shared_links"]) == 10 and stored["shared_links_count"] == 15
+    # Un total menor que la lista guardada (dato corrupto) no resta: cuenta la lista.
+    odd = review_report.action_lines({"review": {**stored, "shared_links_count": 3}}, reporting.defang)
+    assert odd[-1].startswith("Y 2 enlaces más")
+    email = review_report.action_lines({"review": stored}, reporting.defang)
+    assert len([line for line in email if line.startswith("El enlace a")]) == 8
+    assert email[-1] == "Y 7 enlaces más que se repiten en varias páginas: la lista completa está en la evidencia del dashboard."
+    teams = review_report.action_lines({"review": stored}, reporting.defang, max_chars=900)
+    shown = len([line for line in teams if line.startswith("El enlace a")])
+    assert teams[-1] == f"Y {15 - shown} enlaces más que se repiten en varias páginas: ver el informe completo."
 
 
 def test_dashboard_saves_a_campaign_profile(monkeypatch, test_db):
@@ -1476,6 +4743,44 @@ def test_partial_wordpress_read_does_not_claim_absence_for_the_unread_type():
     blocked = {**quiet, "status": "unavailable",
                "sources": [{**source, "status": "unavailable", "http": 401} for source in wp["sources"]]}
     assert recent(blocked) == head + " No pude leer las fechas de WordPress (HTTP 401)."
+    # Un 200 con una respuesta que no es una colección no se cita: no se leyó.
+    garbled = {**quiet, "sources": [wp["sources"][0], {**wp["sources"][1], "http": 200}]}
+    assert recent(garbled) == head + (" WordPress no registra ediciones de posts en las últimas 24 horas; no pude "
+                                      "leer las fechas de páginas.")
+
+
+def test_wordpress_inventory_includes_old_unlisted_posts_and_groups_recent_edits_by_local_date():
+    class WordPress:
+        def get(self, url, *, params, timeout, allow_redirects):
+            assert "modified_after" not in params
+            rows = {
+                "posts": [("/post-sin-sitemap/", "2026-10-05T00:00:00"), ("/post-reciente/", "2026-12-04T23:00:00")],
+                "pages": [("/pagina-sin-sitemap/", "2026-12-05T01:00:00"), ("/pagina-antigua/", None)],
+            }
+            return response(url, [{"link": BASE + path, "modified_gmt": stamp} for path, stamp in rows[url.split("/")[-1]]],
+                            **{"X-WP-TotalPages": "1"})
+
+    cfg = config.normalize_review({"wordpress": True, "max_urls": 1, "timezone": "America/Bogota"})
+    site = {"url": BASE}
+    wp = review_sources.read_wordpress(site, cfg, WordPress(), lambda _: None, NOW)
+    assert len(wp["inventory"]) == 4 and len(wp["entries"]) == 2
+    assert wp["sources"][1]["undated"] == 1
+    state = {"sitemaps": {"entries": [], "records": []}, "wordpress": wp}
+    plan, blog = review_graph._plan(site, cfg, state, render_mock(BASE), None, NOW)
+    assert {urlsplit(row["url"]).path for row in plan if not row["selected"]} == {
+        "/post-sin-sitemap/", "/post-reciente/", "/pagina-sin-sitemap/", "/pagina-antigua/",
+    }
+    recent, _ = review_graph._plan(site, {**cfg, "recent_posts_only": True}, state, render_mock(BASE), None, NOW)
+    assert not any(row["url"].endswith("/post-sin-sitemap/") for row in recent)
+    changes = review_facts.compare_review(None, state["sitemaps"], wp, [], blog, NOW, zone="America/Bogota")
+    assert changes["wp_edit_days"] == {"total": 2, "days": [
+        {"date": "2026-12-04", "counts": {"posts": 1, "pages": 1}, "latest": "2026-12-05T01:00:00+00:00"},
+    ]}
+    snapshot = _review_snapshot()
+    snapshot.update(wordpress=wp, changes=changes)
+    section = review_report.sections(_review_report(snapshot)["facts"], reporting.defang)[1][1]
+    assert any("4 de diciembre se modificaron 1 página y 1 post" in line for line in section)
+    assert any("recuento de WordPress es parcial" in line for line in section)
 
 
 # ------------------------------------------------------------------
@@ -1925,6 +5230,17 @@ def test_first_review_without_changes_in_the_window_gives_local_and_utc_time():
     assert changes[1].endswith("en /fence-service/. WordPress no registra ediciones de posts desde el 5 de "
                                "noviembre; no pude leer las fechas de páginas (HTTP 401).")
     assert changes[1].startswith("Sin cambios en los últimos 30 días: los sitemaps no muestran ediciones")
+    garbled = _wp_sources(("posts", "ok", 200), ("pages", "unavailable", 200))
+    changes = review_report.sections(_review_report(_quiet_snapshot(stamps, garbled))["facts"], reporting.defang)[1][1]
+    assert changes[1].endswith("; no pude leer las fechas de páginas.")
+    unread = _wp_sources(("posts", "unavailable", 200), ("pages", "unavailable", 200))
+    changes = review_report.sections(_review_report(_quiet_snapshot(stamps, unread))["facts"], reporting.defang)[1][1]
+    assert changes[1].endswith("No pude leer las fechas de WordPress.")
+    # En Fuentes, un tipo no leído cita su HTTP solo si es un error.
+    for http, code in ((401, " (HTTP 401)"), (200, "")):
+        sources = dict(review_report.sections(_review_report(_quiet_snapshot(
+            stamps, _wp_sources(("posts", "ok", 200), ("pages", "unavailable", http))))["facts"], reporting.defang))
+        assert f"WP REST API (páginas por fecha de modificación) · sin verificar{code}" in sources["Fuentes"], sources
     # La zona UTC no repite la hora.
     utc = review_report.sections(_review_report(_quiet_snapshot(stamps, zone="UTC"))["facts"], reporting.defang)
     assert "el último lastmod es del 15 de septiembre a las 17:32 UTC, en /fence-service/." in utc[1][1][1]
@@ -1992,7 +5308,7 @@ def test_v2_email_tiles_match_the_text_summary_and_v1_keeps_its_layout(test_db):
     technical = html.split(">Detalle técnico</h3>")[1]
     tiles = re.findall(r'<div style="font-size:11px;color:#64748B">([^<]+)</div>', technical)
     labels = [line.split(":")[0].strip() for line in reporting.render_text(report).split("RESUMEN")[1]
-              .split("ANÁLISIS GENERAL")[0].splitlines() if ":" in line]
+              .split("\n\n")[0].splitlines() if ":" in line]
     assert tiles == labels and "Nuevos" in tiles and "Recursos analizados y válidos" in tiles
     assert "display:inline-block" in technical and "… y 3 más (ver el dashboard)</li>" in technical
     # El reporte versión 1 no cambia: fila de indicadores fijos y sin la referencia al dashboard.
@@ -2061,7 +5377,9 @@ def test_general_analysis_counts_are_real_and_first_audit_compares_with_nothing(
     # Las cifras de los enlaces externos se dicen una sola vez; la sección conserva la lista.
     assert technical.count("dominios externos (249 enlaces)") == 1
     ext = technical.split("ENLACES EXTERNOS")[1]
-    assert ext.split("\n")[2] == "   Sin indicios de riesgo, pero sin verificar (declara los que use la campaña):"
+    # Sin el análisis general, la frase con las cifras vuelve a la sección de enlaces externos.
+    assert "dominios externos (249 enlaces)" in ext.split("\n")[2]
+    assert ext.split("\n")[3] == "   Sin indicios de riesgo, pero sin verificar (declara los que use la campaña):"
     assert "   • … y 66 más (ver el dashboard)" in ext
 
     html = reporting.render_html(report)
@@ -2201,16 +5519,373 @@ def test_ai_analysis_and_stored_texts_are_disarmed_without_breaking_file_names(m
     rejected = ai_context.write_analysis(bare)
     assert rejected["ai_used"] is False and "(dominio no presente en los datos: evil-cdn[.]com)" in rejected["error_human"]
 
-    # Un reporte ya guardado con el texto antiguo se desarma al mostrarlo.
+    # El análisis general ya no se presenta, tampoco el de un reporte guardado: solo su nota de error.
     report = _with_alerts(items)
     report["facts"] = facts
     report["analysis"] = {"text": "Se analizaron 5 dominios externos (p. ej. wikipedia.org y local1.org).",
-                          "relationships": ["Comparten el mismo origen (youtube.com/iframe_api)."], "ai_used": False}
-    technical = _technical(reporting.render_text(report))
-    assert "(p. ej. wikipedia[.]org y local1[.]org)" in technical
-    assert "  • Comparten el mismo origen (youtube[.]com/iframe_api)." in technical
+                          "relationships": ["Comparten el mismo origen (youtube.com/iframe_api)."], "ai_used": False,
+                          "error_human": "Créditos insuficientes en el proveedor de IA."}
+    for rendered in (reporting.render_text(report), reporting.render_html(report), "\n".join(reporting.teams_lines(report))):
+        assert "wikipedia" not in rendered and "iframe_api" not in rendered
+        assert "Análisis general" not in rendered and "ANÁLISIS GENERAL" not in rendered
+    assert "Nota: Créditos insuficientes en el proveedor de IA." in reporting.render_text(report)
+    assert "Nota: Créditos insuficientes en el proveedor de IA." in reporting.render_html(report)
+
+
+def _broken_block():
+    return {"status": "partial", "pages": 12, "links": 340, "destinations": 95, "checked": 40, "cached": 50, "known": 5,
+            "skipped": 3, "unverified": 2, "broken_count": 2, "internal_count": 1, "external_count": 1,
+            "stopped_hosts": [], "unverified_sample": [{"url": "https://slow.example.org/x", "reason": "sin respuesta"}],
+            "broken": [
+                {"url": BASE + "/old-fence-repair/", "internal": True, "http": 404, "reason": "", "page_count": 4,
+                 "links": 6, "hidden_only": False, "misses": 1, "pages": ["/a/", "/b/", "/c/", "/d/"],
+                 "anchors": ["Fence repair <b>now</b>"],
+                 "suggestion": {"url": BASE + "/fence-repair/", "score": 95, "reason": "la misma página con otra ruta"},
+                 "actions": [{"page": "/a/", "status": "PENDING_AUTHORIZATION", "replacement": BASE + "/fence-repair/",
+                              "message": ""}]},
+                {"url": "https://gone.example.net/promo", "internal": False, "http": None,
+                 "reason": "el dominio no existe", "page_count": 1, "links": 1, "hidden_only": False, "misses": 2,
+                 "pages": ["/e/"], "anchors": ["Visit http://evil-casino.tk now"], "suggestion": None, "actions": []}],
+            "replaced": 0, "simulated": 0, "pending": 1}
+
+
+def test_reports_list_broken_links_with_their_suggestion_and_correction():
+    report = _review_report()
+    report["version"] = 1
+    del report["facts"]["review"]
+    report["facts"]["broken_links"] = _broken_block()
+    text = reporting.render_text(report)
+    section = text.split("ENLACES ROTOS")[1]
+    assert section.split("\n")[2] == (
+        "Revisé 340 enlaces hacia 95 destinos en 12 páginas: 2 no existen (1 interno y 1 externo). Sin poder "
+        "comprobar: 2 (el servidor no respondió o no permite la consulta). Fuera del presupuesto de esta "
+        "auditoría: 3.")
+    assert "   • /old-fence-repair/ (HTTP 404) — en /a/, /b/, /c/ y 1 más · texto «Fence repair <b>now</b>»" in section
+    assert "     Sugerencia: /fence-repair/ (95%: la misma página con otra ruta)" in section
+    assert "     Corrección: pendiente de autorización por /fence-repair/ en /a/" in section
+    # Un destino externo sale desarmado, también en el texto del enlace, que es contenido del sitio.
+    assert "   • hxxps://gone[.]example[.]net/promo (el dominio no existe) — en /e/" in section
+    assert "evil-casino.tk" not in text and "gone.example.net" not in text and "evil-casino[.]tk" in text
     html = reporting.render_html(report)
-    assert "wikipedia.org" not in html and "youtube[.]com/iframe_api" in html
+    assert ">Enlaces rotos</h3>" in html and "&lt;b&gt;now&lt;/b&gt;" in html and "<b>now</b>" not in html
+    assert "gone.example.net" not in html and "evil-casino.tk" not in html and "<code>/fence-repair/</code>" in html
+    teams = "\n".join(reporting.teams_lines(report))
+    assert "• /old-fence-repair/ (HTTP 404) → sugerencia /fence-repair/" in teams
+    assert "⏳ 1 sustitución pendiente de autorización." in teams and "gone.example.net" not in teams
+    # Lo no comprobado por un servidor que pidió esperar no se presenta como falta de presupuesto.
+    report["facts"]["broken_links"] = {**_broken_block(), "skipped_by": {"budget": 2, "stopped": 1}}
+    assert ("Fuera del presupuesto de esta auditoría: 2. Sin comprobar porque su servidor pidió esperar o dejó de "
+            "responder: 1." in reporting.render_text(report))
+    v2 = _review_report()
+    v2["facts"]["review"]["broken_links"] = {**_broken_block(), "skipped_by": {"stopped": 3}, "pages_incomplete": 1}
+    text = reporting.render_text(v2)
+    assert "No comprobé 3 destinos porque su servidor pidió esperar o dejó de responder." in text
+    assert "fuera del presupuesto" not in text and "En 1 página no pude leer todos los enlaces" in text
+    # Sin enlaces rotos, el correo lo dice en una frase; Teams no añade nada.
+    report["facts"]["broken_links"] = {**_broken_block(), "status": "ok", "broken": [], "broken_count": 0,
+                                       "internal_count": 0, "external_count": 0, "unverified": 0, "skipped": 0,
+                                       "pending": 0}
+    assert "Revisé 340 enlaces hacia 95 destinos en 12 páginas: ninguno está roto." in reporting.render_text(report)
+    assert "Enlaces rotos" not in "\n".join(reporting.teams_lines(report))
+    # Con la comprobación incompleta no se afirma que ninguno esté roto, tampoco en Teams.
+    report["facts"]["broken_links"].update(status="partial", pages_incomplete=2)
+    summary = ("Revisé 340 enlaces hacia 95 destinos en 12 páginas: no encontré ninguno roto, pero la comprobación "
+               "no fue completa. En 2 páginas no pude leer todos los enlaces (demasiados, o sin tiempo).")
+    assert summary in reporting.render_text(report) and summary in "\n".join(reporting.teams_lines(report))
+    # Un reporte anterior, sin la comprobación, no muestra la sección.
+    del report["facts"]["broken_links"]
+    assert "ENLACES ROTOS" not in reporting.render_text(report) and "Enlaces rotos" not in reporting.render_html(report)
+
+
+def test_detailed_report_puts_broken_links_in_minor_details_and_the_replacement_in_actions():
+    report = _review_report(remediation={"actions": [
+        {"action": "replace_link", "status": "PENDING_AUTHORIZATION", "mode": "authorization", "page": "/a/",
+         "resource": BASE + "/old-fence-repair/", "replacement": BASE + "/fence-repair/", "message": "",
+         "revertible": False, "verified_render": None, "noop": False}],
+        "wp": {"enabled": True, "auto_fix": False, "dry_run": False}})
+    report["facts"]["review"]["broken_links"] = _broken_block()
+    text = reporting.render_text(report)
+    details = text.split("DETALLES MENORES (NO SON MALWARE)")[1].split("ACCIONES EN WORDPRESS")[0]
+    assert "Enlaces rotos: 2 destinos no existen (1 interno y 1 externo):" in details
+    assert ("/old-fence-repair/ (HTTP 404), en /a/, /b/, /c/, …; sugerencia: /fence-repair/ (95 %)." in details)
+    assert "hxxps://gone[.]example[.]net/promo (el dominio no existe), en /e/." in details
+    assert "No pude comprobar 2 destinos enlazados" in details
+    assert "De 95 destinos enlazados en 12 páginas, 3 quedaron fuera del presupuesto de esta auditoría." in details
+    actions = text.split("ACCIONES EN WORDPRESS")[1]
+    assert ("Sustituir el enlace roto a /old-fence-repair/ por /fence-repair/ en /a/ (pendiente de tu autorización)."
+            in actions)
+    # Sin repetirlo en el detalle técnico: el informe v2 lo dice una vez.
+    assert "ENLACES ROTOS" not in text and "gone.example.net" not in reporting.render_html(report)
+    assert "2 enlaces rotos" in "\n".join(reporting.teams_lines(report))
+
+
+def test_the_audit_checks_every_page_link_and_proposes_a_replacement(test_db, monkeypatch):
+    from enhancements import link_check, remediation
+
+    monkeypatch.setenv("SAAF_LINK_CHECK", "1")
+    # Sin red: todos los destinos son páginas que la auditoría ya cargó (su estado HTTP es conocido).
+    monkeypatch.setattr(link_check.requests.Session, "send", lambda *a, **k: pytest.fail("petición de red"))
+    sid = db.upsert_site("Fences test", BASE)
+    calls = []
+    monkeypatch.setattr(remediation, "process_broken_links", lambda *a, **k: calls.append((a, k)) or {})
+
+    def page(path, title, body, status=200):
+        return {"url": BASE + path, "requested_url": BASE + path, "status_code": status, "http_status": status,
+                "html": f"<html><head><title>{title} | Fences</title></head><body><h1>{title}</h1>{body}</body></html>"}
+
+    results = [page("/", "Home", '<a href="/old-fence-repair/">Fence repair</a> <a href="/fence-repair/">Repair</a>'),
+               page("/fence-repair/", "Fence repair", '<a href="/">Home</a>'),
+               page("/about/", "About us", '<a href="/old-fence-repair/#top">Fence repair service</a>'),
+               page("/old-fence-repair/", "Not found", "Nothing here", status=404)]
+    site = {"id": sid, "name": "Fences test", "url": BASE}
+    report = pipeline.run_after_audit(site, sid, 77, [], results, audit_status="COMPLETED", send=False)
+    broken = report["facts"]["broken_links"]
+    assert broken["status"] == "ok" and broken["broken_count"] == 1 and broken["internal_count"] == 1
+    row = broken["broken"][0]
+    assert row["url"] == BASE + "/old-fence-repair/" and row["http"] == 404 and row["page_count"] == 2
+    assert row["suggestion"]["url"] == BASE + "/fence-repair/" and row["actions"] == []
+    assert "/old-fence-repair/ (HTTP 404)" in reporting.render_text(report)
+    # Sin la sustitución activada en la campaña, el motor no interviene.
+    assert calls == []
+
+    config.set_site_config(sid, {"wp": {"replace_broken_links": True}})
+    pipeline.run_after_audit(site, sid, 78, [], results, audit_status="COMPLETED", send=False)
+    (args, kwargs), = calls
+    assert args[3][0]["url"] == BASE + "/old-fence-repair/" and kwargs["complete"] is True
+    assert set(kwargs["pages"]) == {BASE + "/", BASE + "/fence-repair/", BASE + "/about/"}
+    # La campaña puede apagar la comprobación: el reporte no lleva la sección.
+    config.set_site_config(sid, {"quality": {"broken_links": False}})
+    report = pipeline.run_after_audit(site, sid, 79, [], results, audit_status="COMPLETED", send=False)
+    assert "broken_links" not in report["facts"] and len(calls) == 1
+
+
+def test_broken_link_urls_from_the_site_are_disarmed_and_clipped_in_every_channel():
+    nested = "https://evil-login.xyz/login"
+    block = _broken_block()
+    block["broken"][0].update(url=BASE + "/go?to=" + nested, pages=["/a/?r=" + nested])
+    block["broken"][1].update(url="https://gone.example.net/r?u=" + nested + "&pad=" + "x" * 3000)
+    report = _review_report()
+    report["version"] = 1
+    del report["facts"]["review"]
+    report["facts"]["broken_links"] = block
+    teams = reporting.teams_lines(report)
+    for rendered in (reporting.render_text(report), reporting.render_html(report), "\n".join(teams)):
+        assert "evil-login.xyz" not in rendered and "https://evil" not in rendered
+    assert "/go?to=hxxps://evil-login[.]xyz/login (HTTP 404)" in reporting.render_text(report)
+    # Teams recorta cada destino como en el informe v2: los pendientes y el dashboard siguen cabiendo.
+    assert max(len(line) for line in teams) < 400
+    v2 = _review_report()
+    v2["facts"]["review"]["broken_links"] = block
+    for rendered in (reporting.render_text(v2), "\n".join(reporting.teams_lines(v2))):
+        assert "evil-login.xyz" not in rendered
+
+
+def test_a_partial_full_check_keeps_the_internal_target_404s_it_did_not_list():
+    review = {"internal_targets": {"status": "ok", "checked": 2, "results": [
+        {"url": BASE + "/gone-a/", "status": "missing", "http": 404, "pages": 1, "links": 1, "examples": [BASE + "/x/"]},
+        {"url": BASE + "/old-fence-repair/", "status": "missing", "http": 404, "pages": 1, "links": 1,
+         "examples": [BASE + "/x/"]}]}}
+    full = {**_broken_block(), "status": "ok"}
+    full["broken"][0]["hidden_only"] = True
+    lines = review_report._target_lines({**review, "broken_links": full}, "campaign.example.test",
+                                        review_report._default_safe, 8)
+    text = "\n".join(lines)
+    assert "/gone-a/" not in text and "oculto con CSS" in text
+    lines = review_report._target_lines({**review, "broken_links": {**full, "status": "partial"}},
+                                        "campaign.example.test", review_report._default_safe, 8)
+    text = "\n".join(lines)
+    # Parcial: el 404 que la comprobación completa no lista sigue en el informe; el que sí lista, una sola vez.
+    assert "/gone-a/ no existe (HTTP 404)" in text and text.count("/old-fence-repair/") == 1
+
+
+def test_failed_replacements_make_the_report_important_and_flagged_pages_are_never_substitutes(test_db, monkeypatch):
+    from enhancements import link_check, remediation
+
+    monkeypatch.setenv("SAAF_LINK_CHECK", "1")
+    sid = db.upsert_site("Fences test", BASE)
+    config.set_site_config(sid, {"wp": {"replace_broken_links": True}})
+    seen = {}
+
+    def fake_run(html_results, site_url, **kwargs):
+        seen.update(kwargs)
+        return {**_broken_block(), "status": "ok", "unobserved_keys": ["k1"]}
+
+    def fake_process(*args, **kwargs):
+        seen["process"] = kwargs
+        return {"auto_applied": 0, "dry_run": 0, "failed": 1, "pending": 0, "skipped": 0}
+
+    monkeypatch.setattr(link_check, "run", fake_run)
+    monkeypatch.setattr(remediation, "process_broken_links", fake_process)
+    monkeypatch.setattr(remediation, "audit_actions", lambda *a, **k: [
+        {"action": "replace_link", "status": "STILL_PRESENT", "page": BASE + "/a/",
+         "resource": BASE + "/old-fence-repair/", "replacement": BASE + "/fence-repair/", "message": "sigue"}])
+    from analyzer import Threat
+
+    item = Threat("casino_pharma_adult", "Contenido de casino online", url_found=BASE + "/casino-page/")
+    report = pipeline.run_after_audit({"id": sid, "name": "Fences test", "url": BASE}, sid, 80, [item],
+                                      [{"url": BASE + "/", "status_code": 200, "html": "<html></html>"}],
+                                      audit_status="COMPLETED", send=False)
+    assert BASE + "/casino-page/" in {u.rstrip("/") + "/" for u in seen["exclude"]}
+    assert seen["process"]["exclude"] == seen["exclude"] and list(seen["process"]["unobserved"]) == ["k1"]
+    assert report["facts"]["broken_links"]["failed"] == 1 and report["facts"]["important"] is True
+    assert report["facts"]["remediation"]["failed"] >= 1
+
+
+def test_broken_link_text_is_disarmed_even_after_an_underscore_or_without_a_scheme():
+    block = _broken_block()
+    block["broken"][0].update(url=BASE + "/go?to=_https://evil-a.xyz/x&b=_www.evil-b.xyz/y",
+                              anchors=["mail_me@evil-c.xyz or www.evil-d.xyz"])
+    block["broken"][1].update(url="https://gone.example.net/r?u=www.evil-e.xyz/login&v=//evil-f.xyz/p")
+    block["broken"][0]["suggestion"]["reason"] = "el slug se parece al de «Ver www.evil-g.xyz»"
+    report = _review_report()
+    report["version"] = 1
+    del report["facts"]["review"]
+    report["facts"]["broken_links"] = block
+    v2 = _review_report()
+    v2["facts"]["review"]["broken_links"] = block
+    outputs = (reporting.render_text(report), reporting.render_html(report), "\n".join(reporting.teams_lines(report)),
+               reporting.render_text(v2), "\n".join(reporting.teams_lines(v2)))
+    for rendered in outputs:
+        for host in ("evil-a.xyz", "evil-b.xyz", "evil-e.xyz", "evil-f.xyz"):
+            assert host not in rendered, (host, rendered)
+        assert "https://evil" not in rendered and "www.evil" not in rendered
+    for rendered in outputs[:3]:
+        assert "@evil-c.xyz" not in rendered and "www.evil-d.xyz" not in rendered and "www.evil-g.xyz" not in rendered
+    assert review_report.disarm_text("x_https://a.b/c www.d.e //f.g/h i@j.k") == (
+        "x_hxxps://a[.]b/c www[.]d[.]e //f[.]g/h i[@]j[.]k")
+    once = review_report.disarm_text("_www.a.b hxxps://c[.]d.e/f.g HTTPS://h.i")
+    assert once == "_www[.]a[.]b hxxps://c[.]d[.]e/f.g hxxps://h[.]i" and review_report.disarm_text(once) == once
+
+
+def test_theme_links_and_a_partial_check_in_the_detailed_report():
+    review = {"internal_targets": {"status": "stopped", "checked": 3, "stopped": True, "results": [
+        {"url": BASE + "/gone-a/", "status": "missing", "http": 404, "pages": 1, "links": 1, "examples": [BASE + "/x/"]},
+        {"url": BASE + "/gone-b/", "status": "missing", "http": 404, "pages": 1, "links": 1, "examples": [BASE + "/x/"]},
+        {"url": BASE + "/slow/", "status": "unverified", "pages": 1, "links": 1, "examples": [BASE + "/x/"]}]}}
+    full = {**_broken_block(), "status": "partial", "broken_count": 3, "broken_keys": [BASE + "/gone-b/"]}
+    full["broken"][0].update(theme_only=True, suggestion=None)
+    full["broken"][1]["hidden_only"] = True
+    text = "\n".join(review_report._target_lines({**review, "broken_links": full}, "campaign.example.test",
+                                                review_report._default_safe, 8))
+    # /gone-b/ ya lo contó la comprobación completa aunque no esté entre sus filas: no se repite.
+    assert "/gone-a/ no existe (HTTP 404)" in text and "/gone-b/" not in text
+    # Las notas de lo no comprobado salen de la comprobación completa, no también de internal_targets.
+    assert "/slow/" not in text
+    assert "está en el menú, la cabecera o el pie del tema: corregirlo a mano en WordPress" in text
+    report = _review_report()
+    report["facts"]["review"]["broken_links"] = full
+    assert "(1 oculto con CSS)" in "\n".join(reporting.teams_lines(report))
+    v1 = _review_report()
+    v1["version"] = 1
+    del v1["facts"]["review"]
+    v1["facts"]["broken_links"] = full
+    assert "Está en el menú, la cabecera o el pie del tema: corregirlo a mano en WordPress." in reporting.render_text(v1)
+
+
+def test_failed_link_edits_that_wrote_nothing_are_not_described_as_possibly_applied():
+    failed = _action("replace_link", "FAILED", "/a/", BASE + "/old/", "WordPress rechazó la sustitución (HTTP 403)")
+    report = _review_report(remediation={"actions": [failed], "failed": 1,
+                                         "wp": {"enabled": True, "auto_fix": True, "dry_run": False}})
+    assert review_report.actions_sentence(report["facts"]) == (
+        "1 corrección falló sin modificar el sitio (ver «Acciones en WordPress»).")
+    unverified = _action("replace_link", "EDITED_UNVERIFIED", "/b/", BASE + "/old/", "pendiente", revertible=True)
+    report = _review_report(remediation={"actions": [failed, unverified], "failed": 2,
+                                         "wp": {"enabled": True, "auto_fix": True, "dry_run": False}})
+    assert "alguna pudo quedar aplicada" in review_report.actions_sentence(report["facts"])
+    # Una papelera FAILED pudo enviar la página a la papelera.
+    trash = _action("trash_post", "FAILED", "/c/", "", "Se envió a la papelera pero NO se pudo comprobar")
+    report = _review_report(remediation={"actions": [trash], "failed": 1,
+                                         "wp": {"enabled": True, "auto_fix": True, "dry_run": False}})
+    assert "pudo quedar aplicada" in review_report.actions_sentence(report["facts"])
+
+
+def test_the_cycle_queue_stays_alive_while_the_post_process_runs(test_db, monkeypatch):
+    import time as _time
+
+    sid = db.upsert_site("Fences test", BASE)
+    cycle = db.start_cycle_log() if hasattr(db, "start_cycle_log") else None
+    with db.get_conn() as conn:
+        if cycle is None:
+            cycle = conn.execute("INSERT INTO cycle_logs (started_at, status) VALUES (?, 'running')",
+                                 ("2026-12-16T00:00:00+00:00",)).lastrowid
+    done = db.start_audit(sid, cycle_log_id=cycle)
+    queued = db.start_audit(sid, cycle_log_id=cycle, status=db.PENDING)
+    cancelled = db.start_audit(sid, cycle_log_id=cycle, status=db.PENDING)
+    old = "2026-12-16T00:00:00+00:00"
+    with db.get_conn() as conn:
+        conn.execute("UPDATE audits SET last_activity_at=?", (old,))
+        conn.execute("UPDATE audits SET cancel_requested=1 WHERE id=?", (cancelled,))
+    monkeypatch.setattr(pipeline, "KEEPALIVE_SECONDS", 0.05)
+    with pipeline._queue_keepalive(done):
+        _time.sleep(0.3)
+    with db.get_conn() as conn:
+        rows = {r["id"]: r["last_activity_at"] for r in conn.execute("SELECT id, last_activity_at FROM audits")}
+    assert rows[queued] > old and rows[cancelled] == old
+    assert db.touch_cycle_queue(999999) == 0
+
+
+def test_authorizing_a_card_whose_replacement_changed_does_nothing(test_db, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from enhancements import remediation
+
+    sid = db.upsert_site("Fences test", BASE)
+    store.ensure_schema()
+    shown, newer = BASE + "/guia-cercas/", BASE + "/otra-pagina/"
+    with db.get_conn() as conn:
+        rid = conn.execute(
+            "INSERT INTO enh_remediations (site_id, audit_id, fingerprint, created_at, updated_at, action, target_url, "
+            "resource_url, category, status, mode, confidence, threshold, message, replacement_url) VALUES "
+            "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, 1, "broken_link|x|y", "2026-12-16T00:00:00", "2026-12-16T00:00:00", "replace_link",
+             BASE + "/servicios/", BASE + "/guia-vieja/", "broken_link", remediation.PENDING, "authorization", 82, 70,
+             "Sustituto propuesto (el slug se parece al de «Ver www.evil-g.xyz»)", shown)).lastrowid
+    calls = []
+    import streamlit
+
+    # AppTest de Streamlit 1.28 no admite st.rerun() dentro del guion.
+    monkeypatch.setattr(streamlit, "rerun", lambda *a, **k: None)
+    monkeypatch.setattr(remediation, "authorize", lambda rem_id, user="dashboard", expected_replacement=None:
+                        calls.append((rem_id, expected_replacement)) or {"ok": True, "message": "ok"})
+    monkeypatch.setattr(remediation, "reject", lambda rem_id, user="dashboard":
+                        calls.append(("reject", rem_id)) or {"ok": True, "message": "ok"})
+    view = AppTest.from_string("from views.enhancements import _tab_authorizations\n_tab_authorizations()",
+                               default_timeout=20).run()
+    assert not view.exception
+    assert "www.evil-g.xyz" not in " ".join(c.value for c in view.caption)
+    authorize = [b for b in view.button if b.label == "✅ Autorizar"][0]
+    with db.get_conn() as conn:
+        conn.execute("UPDATE enh_remediations SET replacement_url=? WHERE id=?", (newer, rid))
+    authorize.click().run()
+    # El clic era sobre la tarjeta con el sustituto anterior: no autoriza el nuevo, que nadie vio.
+    assert calls == []
+    [b for b in view.button if b.label == "✅ Autorizar"][0].click().run()
+    assert calls == [(rid, newer)]
+
+
+def test_the_applied_list_keeps_room_for_link_replacements_and_shows_unconfirmed_ones_first():
+    from views import enhancements as view
+
+    rows = ([{"id": i, "action": "trash_post", "status": "APPLIED"} for i in range(1, 61)]
+            + [{"id": 100, "action": "replace_link", "status": "EDITED_UNVERIFIED"},
+               {"id": 101, "action": "replace_link", "status": "APPLIED"}])
+    shown = view._applied_list(rows)
+    assert [r["id"] for r in shown if r["action"] == "replace_link"] == [100, 101]
+    security = [r["id"] for r in shown if r["action"] != "replace_link"]
+    assert len(security) == view.APPLIED_SHOWN and security[0] == 60
+
+
+def test_group_terms_and_code_notes_survive_without_the_general_analysis():
+    report = _review_report()
+    report["version"] = 1
+    del report["facts"]["review"]
+    report["facts"]["groups"] = [{"label": "Spam", "items": 1, "pages": 1, "confidence": 90, "severity": "HIGH",
+                                  "statuses": {}, "terms": ["casino", "evil-casino.tk"],
+                                  "code_notes": ["eval(atob(...)) desde https://evil-casino.tk/x.js"],
+                                  "examples": [], "auto_fixed": 0}]
+    text = reporting.render_text(report)
+    assert "   Términos encontrados: casino, evil-casino[.]tk" in text
+    assert "   Código: eval(atob(...)) desde hxxps://evil-casino[.]tk/x.js" in text
+    assert "evil-casino.tk" not in reporting.render_html(report)
 
 
 def test_restate_uses_the_verdict_title_only_for_the_automatic_closing():

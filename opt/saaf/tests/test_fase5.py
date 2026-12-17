@@ -18,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 
 TMP = Path(tempfile.mkdtemp(prefix="saaf_t5_"))
 os.environ["SAAF_DB_PATH"] = str(TMP / "test.db")
+# La comprobación de enlaces rotos del postproceso haría peticiones reales a los sitios de prueba.
+os.environ.setdefault("SAAF_LINK_CHECK", "0")
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "scripts" / "python"))

@@ -8,6 +8,7 @@
 # =============================================================
 
 import datetime as _dt
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -49,9 +50,22 @@ def _target(url, site_url=None) -> str:
     return reporting.defang(url)
 
 
+def _span(text) -> str:
+    """Texto del sitio dentro de un code span de markdown: una comilla invertida lo cerraría."""
+    return str(text or "").replace("`", "%60")
+
+
 def _defang_urls(text) -> str:
-    """Mensajes de corrección: sus URL pueden ser de otro dominio; se muestran desarmadas."""
-    return _URL_RE.sub(lambda m: reporting.defang(m.group(0)), str(text or ""))
+    """Mensajes de corrección: sus URL pueden ser de otro dominio; se muestran desarmadas. También www., //host y
+    los correos en cualquier posición, que GFM enlaza aunque vayan tras «_» (un título de página en el motivo)."""
+    return review_report.disarm_text(_URL_RE.sub(lambda m: reporting.defang(m.group(0)), str(text or "")))
+
+
+def _shown_key(r) -> str:
+    """Parte de la clave de los botones de una solicitud ligada a lo que se mostró: si una auditoría posterior
+    cambia el sustituto propuesto, el clic sobre la tarjeta anterior no se registra en la nueva (Streamlit vuelve a
+    leer la BD al pulsar)."""
+    return hashlib.sha1(str(r.get("replacement_url") or "").encode("utf-8")).hexdigest()[:12]
 
 
 def _box():
@@ -186,13 +200,8 @@ def _tab_reports(sites):
     if extra:
         st.caption(" · ".join(extra))
 
-    st.markdown("#### Análisis general")
-    st.markdown(_esc(an.get("text", "")))
-    for r in an.get("relationships") or []:
-        st.markdown("• " + _esc(r))
     if an.get("error_human"):
         st.info(an["error_human"])
-    st.caption("Redactado con IA" if an.get("ai_used") else "Análisis automático (reglas)")
 
     st.markdown("#### Problemas agrupados")
     if not f["groups"]:
@@ -249,6 +258,29 @@ def _tab_reports(sites):
                              hide_index=True, use_container_width=True)
     else:
         st.caption("No se encontraron enlaces externos.")
+
+    broken = f.get("broken_links") or (f.get("review") or {}).get("broken_links")
+    if broken:
+        st.markdown("#### Enlaces rotos")
+        st.write(_esc(reporting._broken_summary(broken)))
+        rows = broken.get("broken") or []
+        if rows:
+            st.dataframe(
+                [{"Enlace": reporting._broken_target(r, f), "Tipo": "interno" if r.get("internal") else "externo",
+                  "Motivo": f"HTTP {r['http']}" if r.get("http") else (r.get("reason") or ""),
+                  "Páginas": ", ".join(reporting._site_path(p, f) for p in r.get("pages") or []) + (
+                      f" y {r['page_count'] - len(r['pages'])} más" if (r.get("page_count") or 0) > len(r.get("pages") or []) else ""),
+                  "Texto": " · ".join(reporting._site_text(str(a)[:80], f) for a in r.get("anchors") or []),
+                  "Sugerencia": (f"{reporting._site_path(r['suggestion']['url'], f)} ({r['suggestion'].get('score', 0)}%)"
+                                 if (r.get("suggestion") or {}).get("url") else "—"),
+                  "Corrección": "; ".join(reporting._broken_action_text(a, f) for a in r.get("actions") or []) or "—"}
+                 for r in rows], hide_index=True, use_container_width=True)
+            if (broken.get("broken_count") or 0) > len(rows):
+                st.caption(f"Se muestran {len(rows)} de {broken['broken_count']}.")
+        if broken.get("unverified_sample"):
+            with st.expander(f"Sin poder comprobar ({broken.get('unverified', 0)})"):
+                st.dataframe([{"Enlace": reporting.defang(u.get("url")), "Motivo": u.get("reason", "")}
+                              for u in broken["unverified_sample"]], hide_index=True, use_container_width=True)
 
     h = f["history"]
     st.markdown("#### Historial de hallazgos" if f.get("review") else "#### Comparación con la auditoría anterior")
@@ -346,38 +378,64 @@ def _render_detailed_report(audit_id, facts):
                            key=f"enh_review_download_{audit_id}")
 
 
+APPLIED_SHOWN = 50
+
+
+def _applied_list(rows) -> list:
+    """Correcciones aplicadas para revertir: primero las que no se pudieron confirmar, y hasta APPLIED_SHOWN de
+    seguridad y otras tantas sustituciones de enlaces rotos, cada grupo con su propio límite (las de un tipo no
+    desplazan a las del otro). Dentro de cada grupo, las más recientes primero."""
+    rows = list(rows or [])
+    attention = (remediation.EDITED_UNVERIFIED, remediation.STILL_PRESENT)
+    rows.sort(key=lambda r: (r["status"] not in attention, -(r["id"] or 0)))
+    security = [r for r in rows if r["action"] != "replace_link"][:APPLIED_SHOWN]
+    links = [r for r in rows if r["action"] == "replace_link"][:APPLIED_SHOWN]
+    return security + links
+
+
 def _tab_authorizations():
     st.caption("La confianza de la IA y el permiso para actuar son cosas distintas: aquí aparece todo lo que el "
                "sistema NO se atreve a corregir solo. Nada se modifica en WordPress hasta que lo autorices.")
-    pend = remediation.list_remediations(statuses=[remediation.PENDING])
+    # Las de seguridad primero: las sustituciones de enlaces rotos no las desplazan del límite de la lista.
+    pend = remediation.list_remediations(statuses=[remediation.PENDING], security_first=True)
     if not pend:
         st.success("No hay correcciones pendientes de autorización.")
     for r in pend:
         label = cfgmod.ACTIONS.get(r["action"], {}).get("label", r["action"])
         with _box():
             st.markdown(f"**{_esc(r['site_name'])}** — {label}  \n"
-                        f"Página: `{_target(r['target_url'], r.get('site_url'))}`"
-                        + (f"  \nRecurso: `{reporting.defang(r['resource_url'])}`" if r["resource_url"] else ""))
+                        f"Página: `{_span(_target(r['target_url'], r.get('site_url')))}`"
+                        + (f"  \nRecurso: `{_span(_defang_urls(r['resource_url']))}`"
+                           if r["resource_url"] else "")
+                        + (f"  \nSustituir por: `{_span(_target(r['replacement_url'], r.get('site_url')))}`"
+                           if r.get("replacement_url") else ""))
             st.caption(f"Confianza {r['confidence']}% (umbral {r['threshold']}%) · {_esc(_defang_urls(r['message']))}")
             c1, c2, _ = st.columns([1, 1, 3])
-            if c1.button("✅ Autorizar", key=f"enh_auth_{r['id']}"):
-                res = remediation.authorize(r["id"])
+            if c1.button("✅ Autorizar", key=f"enh_auth_{r['id']}_{_shown_key(r)}"):
+                # Con el sustituto que se mostró: si una auditoría posterior lo cambió, no se aplica otro.
+                res = (remediation.authorize(r["id"], expected_replacement=r["replacement_url"])
+                       if r.get("replacement_url") else remediation.authorize(r["id"]))
                 _flash("success" if res["ok"] else "error", res["message"])
                 st.rerun()
-            if c2.button("🚫 Rechazar", key=f"enh_rej_{r['id']}"):
+            if c2.button("🚫 Rechazar", key=f"enh_rej_{r['id']}_{_shown_key(r)}"):
                 res = remediation.reject(r["id"])
                 _flash("success" if res["ok"] else "error", res["message"])
                 st.rerun()
 
     st.markdown("#### Correcciones aplicadas (se pueden revertir)")
-    done = remediation.list_remediations(statuses=[remediation.APPLIED], limit=50)
+    done = _applied_list(remediation.list_remediations(
+        statuses=[remediation.APPLIED, remediation.EDITED_UNVERIFIED, remediation.STILL_PRESENT], limit=1000))
     if not done:
         st.caption("Todavía no se ha aplicado ninguna corrección.")
     for r in done:
         c1, c2 = st.columns([5, 1])
         c1.markdown(f"{_esc(r['site_name'])} · {cfgmod.ACTIONS.get(r['action'], {}).get('label', r['action'])} · "
-                    f"`{_target(r['target_url'], r.get('site_url'))}` · {to_local_str(r['updated_at'])}")
-        if c2.button("↩️ Revertir", key=f"enh_rev_{r['id']}"):
+                    f"`{_span(_target(r['target_url'], r.get('site_url')))}` · {to_local_str(r['updated_at'])}"
+                    + (f" · por `{_span(_target(r['replacement_url'], r.get('site_url')))}`"
+                       if r.get("replacement_url") else ""))
+        if r["status"] in (remediation.EDITED_UNVERIFIED, remediation.STILL_PRESENT):
+            c1.caption(_esc(_defang_urls(r["message"])))
+        if remediation.revertible(r) and c2.button("↩️ Revertir", key=f"enh_rev_{r['id']}"):
             res = remediation.revert(r["id"])
             _flash("success" if res["ok"] else "error", res["message"])
             st.rerun()
@@ -571,6 +629,11 @@ def _tab_campaigns(sites):
             rtm = st.time_input("Hora de envío (Colombia)", value=_dt.time(rc["hour"], rc["minute"]))
             only_imp = st.checkbox("Enviar solo si hay alertas importantes o pendientes de autorización",
                                    value=rc["only_if_important"])
+            broken_on = st.checkbox(
+                "Comprobar enlaces rotos en todas las páginas (auditoría de calidad)",
+                value=cfg["quality"]["broken_links"],
+                help="Después de cada auditoría pide cada destino enlazado (internos y externos, con un presupuesto "
+                     "de peticiones y tiempo) y añade la sección «Enlaces rotos» al reporte.")
             if st.form_submit_button("Guardar reportes"):
                 bad = cfgmod.invalid_emails(emails)
                 if bad:
@@ -586,7 +649,8 @@ def _tab_campaigns(sites):
                     cfgmod.set_site_config(sid, {"report": {
                         "teams_enabled": teams_on, "teams_use_global": use_glob, "teams_chat_url": t_url.strip(), "teams_chat_name": t_name.strip(), "teams_profile": t_prof.strip(),
                         "email_enabled": mail_on, "emails": cfgmod.parse_emails(emails),
-                        "mode": rmode, "days": rdays or ["mon"], "hour": h, "minute": m, "only_if_important": only_imp}})
+                        "mode": rmode, "days": rdays or ["mon"], "hour": h, "minute": m, "only_if_important": only_imp},
+                        "quality": {"broken_links": broken_on}})
                     _flash("success", "Configuración de reportes guardada.")
                     st.rerun()
         c1, c2, c3 = st.columns(3)
@@ -689,6 +753,18 @@ def _tab_campaigns(sites):
                                      format_func=lambda a: cfgmod.ACTIONS[a]["label"] + (" (siempre pide autorización)" if cfgmod.ACTIONS[a]["sensitive"] else ""))
             auto = st.checkbox("Corregir automáticamente cuando la confianza supere el umbral y no sea una acción sensible",
                                value=wc["auto_fix"])
+            probable_links = st.checkbox(
+                "Retirar también enlaces con alta probabilidad de spam",
+                value=wc["auto_fix_probable_links"],
+                help="Aplica a enlaces de páginas y entradas con indicios comprobables en el destino. "
+                     "Usa la corrección automática, el umbral y el modo simulación de la campaña.",
+            )
+            replace_broken = st.checkbox(
+                "Sustituir enlaces rotos por una página parecida del sitio",
+                value=wc["replace_broken_links"],
+                help="Propone cambiar la dirección de un enlace interno roto (404 o 410) por la página del sitio que más "
+                     "se le parece. Pide autorización salvo que «Sustituir enlace roto» esté entre las acciones "
+                     "permitidas y la corrección automática esté activa. Respeta el modo simulación y se puede revertir.")
             dry = st.checkbox("Modo simulación (registra lo que haría, sin modificar el sitio)", value=wc["dry_run"])
             if st.form_submit_button("Guardar WordPress"):
                 if url.strip() and not url.strip().lower().startswith("https://"):
@@ -705,7 +781,9 @@ def _tab_campaigns(sites):
                 elif drop_key:
                     cfgmod.clear_wp_agent_key(sid)
                 cfgmod.set_site_config(sid, {"wp": {"enabled": en, "base_url": url, "username": user,
-                                                     "allowed_actions": allowed, "auto_fix": auto, "dry_run": dry}})
+                                                     "allowed_actions": allowed, "auto_fix": auto,
+                                                     "auto_fix_probable_links": probable_links,
+                                                     "replace_broken_links": replace_broken, "dry_run": dry}})
                 _flash("success", "Configuración de WordPress guardada.")
                 st.rerun()
         if cfg["wp"]["auto_fix"] and not cfg["wp"]["dry_run"]:

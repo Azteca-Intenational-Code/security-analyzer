@@ -9,9 +9,9 @@
 
 import hashlib
 import re
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, parse_qs, urlencode, unquote
 
-from url_utils import split_url, get_host
+from url_utils import split_url, get_host, host_matches, link_identity, strip_www
 
 from . import taxonomy as tx
 
@@ -59,6 +59,11 @@ def code_indicators(*texts) -> list:
 # Tipos que la IA puede considerar LEGITIMOS (un script de un proveedor conocido
 # o un enlace externo coherente). El resto de tipos nunca se descarta por IA.
 LEGIT_ELIGIBLE_TYPES = {"external_script", "external_link_review"}
+
+# Líneas que analyzer.detect_spam_urls añade al fragmento de una URL con patrón spam («Patron detectado: 'bet'»,
+# «Categoria: casino/apuestas»): son la etiqueta del propio detector, no evidencia. La palabra de la URL ya cuenta
+# por la ruta de la página y del recurso.
+_DETECTOR_LABELS = re.compile(r"(?im)^[ \t]*(?:patr[oó]n detectado|categor[ií]a)[ \t]*:.*$")
 
 
 # ------------------------------------------------------------------
@@ -108,10 +113,39 @@ def _snip_hash(snippet) -> str:
     return hashlib.sha1((snippet or "").strip().encode("utf-8", "ignore")).hexdigest()[:10]
 
 
+def destination_group(url, base: str = ""):
+    """Grupo de un enlace oculto en la huella: host y ruta como en res_key y, solo si la URL lleva un puerto
+    distinto del predeterminado o credenciales, el destino exacto sin query ni fragmento. Las variantes de un
+    grupo (otra query, otro fragmento, otra caja en la ruta) son un mismo hallazgo y se retiran juntas
+    (remediation._remove_link).
+
+    El host y la ruta salen de la identidad del navegador (punycode, % decodificado salvo %2F), no del texto:
+    el href del HTML («bücher», «españa») y la URL que informa Chromium («xn--bcher-kva», «espa%C3%B1a»)
+    caen en el mismo grupo."""
+    exact = link_identity(url, base)
+    if not exact:
+        return None
+    path = "%2f".join(unquote(part) for part in re.split("(?i)%2f", exact[5]))
+    path = re.sub("/{2,}", "/", path).lower()
+    canon = strip_www(exact[1].rstrip(".")) + (path.rstrip("/") if path != "/" else "")
+    return canon, (exact[:6] if exact[2] is not None or exact[3] or exact[4] else None)
+
+
 def fingerprint(item: dict) -> str:
     t = item.get("threat_type") or item.get("source") or "x"
     page = norm_page(item.get("page_url"))
     res = res_key(item.get("resource_url"))
+    if t == "hidden_spam_link" and res:
+        # La huella histórica (host y ruta en minúsculas, sin puerto ni query) identifica el destino. Solo un
+        # puerto distinto del predeterminado o unas credenciales la amplían, como agrupa la retirada. La query y
+        # el fragmento quedan fuera, para que un parámetro que cambia en cada carga no cree un hallazgo nuevo en
+        # cada auditoría ni reinicie los intentos de corrección.
+        group = destination_group(item.get("resource_url"), item.get("page_url") or "")
+        if group is None:
+            # Chromium no navega a esta URL (por ejemplo, con un puerto no válido): no se funde con el destino.
+            return f"{t}|{page}|{res}|invalid"
+        if group[1] is not None:
+            return f"{t}|{page}|{res}|{hashlib.sha256(repr(group[1]).encode()).hexdigest()[:24]}"
     if item.get("source") == "language":
         return f"lang|{page}"
     if item.get("source") == "link_review":
@@ -149,11 +183,15 @@ def from_threats(threats: list) -> list:
                 "severity": sev or "LOW",
                 "page_url": t.url_found or "",
                 "resource_url": getattr(t, "resource_url", None) or "",
+                "link_destination": ctx.get("link_destination"),
                 "description": t.description or "",
                 "snippet": (t.code_snippet or "")[:500],
                 "signals": _signals_list(getattr(t, "signals", None)),
                 "hidden": bool(ctx.get("hidden")),
                 "is_new_original": bool(getattr(t, "is_new", False)),
+                # "claude": hallazgo propuesto por el análisis de IA del núcleo (orchestrator), con el tipo, la
+                # página y el texto que eligió la IA.
+                "origin": ctx.get("origin"),
             }
         )
     return items
@@ -200,15 +238,24 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
     """
     Rellena en `item`: category, confidence (0-100), indicators, has_indicator,
     h_confidence, h_category, reason. Heuristica pura (la IA la ajusta despues).
+
+    page_text_terms: terminos hallados en el texto de la propia pagina (paginas en idioma raro y las que irian a
+    la papelera, ver pipeline._content_evidence). En un hallazgo del analisis de IA del nucleo (origin "claude"),
+    el fragmento y la descripcion los escribio la IA: no son evidencia; si lo son la ruta de la URL y el texto de
+    la pagina.
     """
     ttype = item["threat_type"]
+    by_ai = item.get("origin") == "claude"
+    snippet = item.get("snippet")
+    if ttype == "casino_pharma_adult" and snippet:
+        snippet = _DETECTOR_LABELS.sub("", snippet)
     texts = {
         "url_res": (item.get("resource_url") or "") and f"{res_key(item['resource_url'])}",
         "url_page": page_path(item.get("page_url")),
-        "text": " ".join(x for x in (item.get("snippet"), item.get("description")) if x),
+        "text": "" if by_ai else " ".join(x for x in (snippet, item.get("description")) if x),
     }
     found = tx.find_terms(texts, niche)
-    if page_text_terms:  # terminos hallados en el texto de la pagina (paginas en idioma raro)
+    if page_text_terms:
         for cat, terms in page_text_terms.items():
             found.setdefault(cat, {}).update(terms)
     cat, topic_p, terms = tx.best_topic(found)
@@ -217,17 +264,22 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
     spam_domain_hit = any(s.get("code") == "known_spam_domain" for s in item.get("signals", []))
     if not spam_domain_hit and spam_domains and item.get("resource_url"):
         host = get_host(item["resource_url"])
-        if host and any(host == d or host.endswith("." + d) for d in spam_domains):
+        if host and any(host_matches(host, d) for d in spam_domains):
             spam_domain_hit = True
+    probable = (ttype == "hidden_spam_link" and not spam_domain_hit
+                and probable_link_destination(item.get("resource_url"), item.get("page_url"), niche))
 
     sev_p = SEV_PRIOR.get(item.get("severity"), 0.3)
     ps = [topic_p] + [0.5] * len(strong_signals)
     if spam_domain_hit:
         ps.append(0.9)
+    elif probable:
+        ps.append(0.8)
 
-    # Huellas de codigo malicioso (solo en elementos que son codigo)
+    # Huellas de codigo malicioso (solo en elementos que son codigo y en el fragmento real de la pagina)
     code_hits = []
-    if ttype in ("obfuscated_js", "external_script", "hidden_iframe") and item.get("source") != "language":
+    if (ttype in ("obfuscated_js", "external_script", "hidden_iframe") and item.get("source") != "language"
+            and not by_ai):
         code_hits = code_indicators(item.get("snippet"), item.get("description"))
         ps += [p for _, p, _ in code_hits]
 
@@ -271,10 +323,14 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
         reason_bits.append("señales: " + "; ".join(s.get("label", "") for s in strong_signals[:2]))
     if spam_domain_hit:
         reason_bits.append("dominio en la lista de spam")
+    if probable:
+        reason_bits.append("reputación y contenido del destino compatibles con spam")
     if item.get("source") == "language":
         reason_bits.append(item["description"])
 
     item.update(
+        confirmed_destination=spam_domain_hit if ttype == "hidden_spam_link" else False,
+        probable_destination=probable,
         category=cat,
         h_category=cat,
         h_confidence=tx.pct(p),
@@ -285,16 +341,40 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
         terms=sorted(terms),
         code_notes=[d for _, _, d in code_hits],
         has_indicator=bool(
-            terms or strong_signals or spam_domain_hit or len(code_hits) >= 2
+            terms or strong_signals or spam_domain_hit or probable or len(code_hits) >= 2
             or (item.get("severity") in ("CRITICAL", "HIGH") and not self_ref)
             or item.get("source") == "language"
         ),
         # corroboracion deterministica fuerte (la IA sola no basta para corregir solo)
-        corroborated=bool(terms or strong_signals or spam_domain_hit or len(code_hits) >= 2
+        corroborated=bool(terms or strong_signals or spam_domain_hit or probable or len(code_hits) >= 2
                           or item.get("source") == "language"),
         reason="; ".join(reason_bits),
     )
     return item
+
+
+def probable_link_destination(url, page, niche):
+    """Requiere evidencia del destino que el texto de la página no puede aportar.
+
+    Un organismo de gobierno, educativo o internacional (risk_signals.institutional_domain) nunca es un destino
+    probable de spam: solo lo es si está en la lista de spam, que comprueba quien llama."""
+    from risk_signals import LINK, evaluate_resource, institutional_domain
+    from url_utils import registrable_domain
+
+    host, path, _ = split_url(url)
+    own = get_host(page)
+    if not host or not own or registrable_domain(host) == registrable_domain(own) or institutional_domain(host):
+        return False
+    codes = {s.code for s in evaluate_resource(url, LINK)}
+    reputation = codes & {"high_risk_tld", "brand_impersonation", "double_extension"}
+    if "trusted_provider" in codes or not reputation:
+        return False
+    if len(reputation) >= 2:
+        return True
+    # El TLD es una señal separada. Se excluye del análisis de las palabras del destino.
+    words = tx.find_terms({"url": f"{host.rsplit('.', 1)[0]}{path}"}, niche)
+    _, likelihood, _ = tx.best_topic(words)
+    return likelihood >= tx.P_STRONG
 
 
 def combine_with_ai(item: dict, ai_cat, ai_conf, ai_legit: bool = False):

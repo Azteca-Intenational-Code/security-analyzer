@@ -23,7 +23,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from risk_signals import (
-    SCRIPT, IFRAME, LINK, USER_CONTENT_CDN, Signal, evaluate_resource,
+    SCRIPT, IFRAME, LINK, USER_CONTENT_CDN, INSTITUTIONAL, Signal, evaluate_resource, guide_blocked,
 )
 
 logger = logging.getLogger(__name__)
@@ -143,6 +143,12 @@ NICHE_HIGH_RISK_POINTS = 2
 # Siempre CRITICAL salvo que sea un servicio legitimo conocido
 ALWAYS_CRITICAL = {"hidden_spam_link"}
 
+# Señales de confianza: un servicio legitimo conocido o un enlace a un dominio institucional
+TRUSTED_SIGNALS = {"trusted_provider", INSTITUTIONAL}
+
+# Señal informativa de un enlace oculto a una guia externa relacionada con el tema de la pagina
+RELATED_GUIDE = "related_guide"
+
 # >= N señales fuertes => CRITICAL ; >= 2 => al menos HIGH
 STRONG_SIGNALS_FOR_CRITICAL = 3
 STRONG_SIGNALS_FOR_HIGH = 2
@@ -212,7 +218,7 @@ def classify_threat(
         threat_type:   tipo (ver Threat.VALID_TYPES en analyzer.py).
         niche:         nicho del sitio (ecommerce, blog, ...).
         extra_context: dict con: resource_url, tag_id, is_spam_domain,
-                       new_domain, hidden.
+                       new_domain, hidden, related_guide, institutional.
         resource_url:  URL del recurso sospechoso (src/href); si no se pasa se
                        toma de extra_context['resource_url'].
         base_domain:   dominio del sitio auditado.
@@ -236,6 +242,7 @@ def classify_threat(
             new_domain=bool(ctx.get("new_domain")),
             hidden=bool(ctx.get("hidden")),
             spam_pattern=_spam_pattern(),
+            institutional=bool(ctx.get("institutional")),
         )
     elif ctx.get("is_spam_domain"):
         # Compatibilidad: contexto antiguo sin resource_url
@@ -247,6 +254,18 @@ def classify_threat(
     neutral = any(s.code == USER_CONTENT_CDN for s in signals)
     if neutral:
         base = score = 0
+
+    # --- Enlaces que no son spam: informativos (INFO) ---
+    # Un enlace a un organismo publico que analyzer dio por benigno (risk_signals.institutional_exempt, marcado en
+    # extra_context["institutional"]) fuera de la lista de spam, y un enlace oculto
+    # que analyzer.detect_hidden_span_links reconoce como guia externa relacionada con el tema de la pagina, si
+    # ninguna señal del destino lo impide (risk_signals.GUIDE_BLOCKERS). Ni ALWAYS_CRITICAL ni las señales los suben.
+    institutional = kind == LINK and any(s.code == INSTITUTIONAL for s in signals)
+    guide = (threat_type == "hidden_spam_link" and kind == LINK and bool(res) and bool(ctx.get(RELATED_GUIDE))
+             and not institutional and not guide_blocked(signals))
+    if guide:
+        base = score = 0
+        signals = signals + [Signal(RELATED_GUIDE, 0, "Enlace relacionado con el tema de la página (guía externa)")]
     score += sum(s.points for s in signals)
 
     # --- Nicho de alto riesgo (suma, ya no salta directo a CRITICAL) ---
@@ -258,7 +277,7 @@ def classify_threat(
     
     severity = level_for_score(score)
     strong = sum(1 for s in signals if s.strong)
-    trusted = any(s.code == "trusted_provider" for s in signals)
+    trusted = any(s.code in TRUSTED_SIGNALS for s in signals)
 
     # --- Reglas de combinacion ---
     if strong >= STRONG_SIGNALS_FOR_CRITICAL:
@@ -267,6 +286,8 @@ def classify_threat(
         severity = HIGH
     if threat_type in ALWAYS_CRITICAL and not trusted:
         severity = CRITICAL
+    if institutional or guide:
+        severity = INFO  # va despues de ALWAYS_CRITICAL: nada lo sube
 
     # --- Nicho de bajo riesgo: MEDIUM -> LOW (solo sin señales fuertes) ---
     if severity == MEDIUM and strong == 0 and any(l in niche_lower for l in LOW_RISK_NICHES):
@@ -368,6 +389,18 @@ if __name__ == "__main__":
         ),
         # Dominio de spam conocido: sube de MEDIUM a HIGH (igual que antes)
         ("external_script", "general", {"is_spam_domain": True}, HIGH),
+        # Enlace a un regulador del juego: institucional, no es spam; en la lista de spam si lo es, y sin la marca
+        # de analyzer (oculto con palabras de spam o con una redireccion abierta) se evalua como cualquier otro
+        ("hidden_spam_link", "general",
+         {"resource_url": "https://gaming.nv.gov/casino-licensing", "institutional": True}, INFO),
+        ("hidden_spam_link", "general",
+         {"resource_url": "https://x.gov/", "is_spam_domain": True, "institutional": True}, CRITICAL),
+        ("hidden_spam_link", "general",
+         {"resource_url": "https://www.someuniv.edu/~j/buy-viagra-online.html", "hidden": True}, CRITICAL),
+        # Guia externa relacionada con el tema de la pagina, salvo que el destino tenga indicios de spam
+        ("hidden_spam_link", "general",
+         {"resource_url": "https://www.thespruce.com/how-to-remove-mold", "related_guide": True}, INFO),
+        ("hidden_spam_link", "general", {"resource_url": "https://casino.com/guia", "related_guide": True}, CRITICAL),
     ]
     
     all_ok = True

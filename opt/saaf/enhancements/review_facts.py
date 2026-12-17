@@ -8,9 +8,11 @@ from statistics import median
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
+from risk_signals import institutional_exempt
 from url_utils import get_host
 
 from . import taxonomy
+from .items import probable_link_destination
 from .review_sources import campaign_url, url_key, utc_time
 
 GROUPS = {"pages": "Páginas", "posts": "Posts", "authors": "Autores", "other": "Otras URL"}
@@ -633,7 +635,7 @@ def analyze_review(site, profiles, observations, documents, spam_hosts=(), targe
 
     def record(target, evidence, code, **details):
         key = (evidence["id"], code, details.get("resource"), details.get("region"),
-               details.get("anchor"), details.get("hidden"))
+               details.get("anchor"), details.get("hidden"), details.get("widget"), details.get("elementor_document"))
         capture = (key, details.get("attempt"))
         occurrences[capture] += 1
         if key in seen:
@@ -671,7 +673,9 @@ def analyze_review(site, profiles, observations, documents, spam_hosts=(), targe
         if isinstance(offsite, str) and offsite:
             category, terms, strong = strong_topic(offsite[:2000])
             spam = known_spam(get_host(offsite))
-            if spam or strong:
+            # Un organismo de gobierno, educativo o internacional fuera de la lista de spam no es spam, aunque su
+            # ruta nombre el tema, salvo con una redirección abierta (risk_signals.institutional_exempt).
+            if spam or (strong and not institutional_exempt(offsite)):
                 redirects.add(url_key(target["url"]))
                 for page in pages:
                     record(security, page, "offsite_redirect", resource=offsite[:2000], region="link_redirect",
@@ -717,6 +721,9 @@ def analyze_review(site, profiles, observations, documents, spam_hosts=(), targe
         if doc is None:
             continue
         title = doc.get("heading") or doc.get("title") or ""
+        # El tema de la página, como en el núcleo (analyzer._topic_text): para la excepción institucional y las guías
+        topic_text = " ".join(str(x) for x in (niche, doc.get("title"), doc.get("heading")) if x)
+        topic_forms = None
         excerpt = doc.get("main_excerpt") or ""
         # Por página, primero lo más grave: texto de relleno, título SEO de otra página y enlace sin cerrar.
         filler = _placeholder_text(excerpt)
@@ -748,14 +755,34 @@ def analyze_review(site, profiles, observations, documents, spam_hosts=(), targe
                 record(security, row, "watched_link", resource=href, anchor=anchor, region=region,
                        hidden=link.get("hidden"), terms=[], attempt=link.get("attempt"))
             category, p, terms = topic(href, anchor)
+            known = known_spam(host)
+            # Un organismo de gobierno, educativo o internacional fuera de la lista de spam no es una señal ni un
+            # destino probable, como en el núcleo (risk_signals.institutional_exempt): sin palabras de spam ni una
+            # redirección abierta, o visible y con las palabras que también nombra el tema de la página (un
+            # regulador del juego en un artículo sobre casinos). Una guía externa oculta relacionada con el tema
+            # tampoco (analyzer._related_guide).
+            institutional = bool(host and not internal and not known
+                                 and institutional_exempt(href, [anchor], hidden=bool(link.get("hidden")),
+                                                          topic=topic_text))
+            if (not institutional and host and not internal and not known and link.get("hidden")
+                    and not probable_link_destination(href, base, niche)):
+                from analyzer import _related_guide, _topic_words, _word_forms
+                if topic_forms is None:
+                    topic_forms = {form for word in _topic_words(topic_text) for form in _word_forms(word)}
+                institutional = _related_guide(href, href, [anchor], topic_forms)
             # Misma exigencia que en las zonas de texto: un solo término débil («bet», «loan», «cam») no basta,
             # salvo en un enlace externo oculto con CSS.
-            strong = bool(category) and (p >= taxonomy.P_STRONG - 1e-9 or len(terms) >= 2
-                                         or (bool(link.get("hidden")) and not internal))
-            if strong or known_spam(host):
-                record(security, row, category or "known_spam", resource=href, anchor=anchor, region=region,
-                       hidden=link.get("hidden"), terms=terms, attempt=link.get("attempt"))
-            elif category and host and not internal and not link.get("hidden"):
+            strong = not institutional and bool(category) and (p >= taxonomy.P_STRONG - 1e-9 or len(terms) >= 2
+                                                               or (bool(link.get("hidden")) and not internal))
+            probable = bool(host and not internal and not known and probable_link_destination(href, base, niche))
+            if strong or known or probable:
+                elementor = link.get("elementor") or {}
+                record(security, row, category or ("known_spam" if known else "probable_spam"),
+                       resource=href, anchor=anchor, region=region,
+                       hidden=link.get("hidden"), terms=terms, attempt=link.get("attempt"),
+                       confirmed_link=known and not internal, probable_link=probable,
+                       widget=link.get("widget"), elementor_document=elementor.get("document"))
+            elif category and host and not internal and not link.get("hidden") and not institutional:
                 key = (row["id"], href, anchor)
                 if key not in weak_seen:
                     weak_seen.add(key)
@@ -991,6 +1018,20 @@ def compare_review(previous, sitemaps, wordpress, rows, blog, now, *, security=(
         "sitemap_timeline": sitemap_timeline, "wp_timeline": wp_timeline,
         "index_compared": False, "blog_previous_count": None,
     }
+    if "inventory" in wordpress:
+        tz = _zone(zone)
+        latest = {}
+        for entry in wordpress["entries"]:
+            stamp = utc_time(entry["modified"])
+            key = (entry["kind"], url_key(entry["url"]))
+            if stamp and stamp <= now and (key not in latest or stamp > latest[key]):
+                latest[key] = stamp
+        days = {}
+        for (kind, _), stamp in sorted(latest.items(), key=lambda item: item[1], reverse=True):
+            day = stamp.astimezone(tz).date().isoformat()
+            group = days.setdefault(day, {"date": day, "latest": stamp.isoformat(), "counts": {}})
+            group["counts"][kind] = group["counts"].get(kind, 0) + 1
+        changes["wp_edit_days"] = {"days": list(days.values()), "total": len(latest)}
     if previous:
         _compare_previous(changes, previous, sitemaps, rows, blog)
     changes["authors"] = _author_sitemaps(previous, sitemaps)

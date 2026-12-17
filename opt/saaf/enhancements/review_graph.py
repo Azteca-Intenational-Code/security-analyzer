@@ -10,8 +10,10 @@ from langgraph.graph import END, START, StateGraph
 from audit_state import AuditAborted, AuditCancelled, AuditError
 from crawler import CrawlResult, _make_session
 from database import get_conn
+from url_utils import get_host, host_matches
 
 from . import ai_context, store
+from .items import probable_link_destination
 from .log import get_logger
 from .review_facts import (LIVE, LOADED, REASON_AUTHORS, REASON_BLOG, REASON_CONFIRM_PENDING, REASON_LINK_LIMIT,
                            REQUIRED_ZONES, analyze_content, analyze_review, compare_review, count_coverage,
@@ -187,7 +189,8 @@ def _plan(site, config, state, homepage, blog_capture, now):
     add(blog_url)
     sitemap_rows = state["sitemaps"]["entries"]
     wp_rows = state["wordpress"]["entries"]
-    known_posts = {url_key(row["url"]) for row in [*sitemap_rows, *wp_rows] if row["kind"] == "posts"}
+    wp_inventory = state["wordpress"].get("inventory", wp_rows)
+    known_posts = {url_key(row["url"]) for row in (*sitemap_rows, *wp_inventory) if row["kind"] == "posts"}
     blogs = {}
     blog = {"url": blog_url, "status": "not_configured" if not blog_url else "unavailable", "displayed": None, "selected": []}
     if blog_capture and _outcome(blog_capture, blog_url, base)[0] in LOADED:
@@ -223,8 +226,13 @@ def _plan(site, config, state, homepage, blog_capture, now):
                 excluded.add(key)
                 continue
         add(row["url"], row["kind"], source=row["source"], lastmod=row["lastmod"])
-    for row in wp_rows:
-        add(row["url"], row["kind"], source=row["source"], modified=row["modified"])
+    for row in wp_inventory:
+        key = url_key(row["url"])
+        if row["kind"] == "posts" and config["recent_posts_only"] and key not in changed and key not in chosen:
+            excluded.add(key)
+            continue
+        add(row["url"], row["kind"], source=row["source"], modified=row.get("modified"))
+    excluded.difference_update(chosen)
 
     plan = list(chosen.values())
     for i, item in enumerate(plan):
@@ -289,7 +297,22 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
                 if url_key(item["url"]) == url_key(base):
                     initial[url_key(base)] = best
                 if row["outcome"] in LOADED:
-                    samples.append(best)
+                    # Las capturas prioritarias pueden diferir. El núcleo aplica sus exclusiones y su historial
+                    # también a los enlaces confirmados que solo aparecieron en otro intento de la misma página.
+                    extra_links = []
+                    for number, dom in rendered:
+                        if row["attempts"][number - 1]["final_url"] != best.get("url"):
+                            continue
+                        for link in dom.get("links", []):
+                            href = link.get("url")
+                            host = get_host(href)
+                            if not host:
+                                continue
+                            known = any(host_matches(host, denied) for denied in spam_hosts)
+                            probable = not known and probable_link_destination(href, base, site.get("niche") or "")
+                            if known or probable:
+                                extra_links.append({**link, "probable": probable})
+                    samples.append({**best, "review_links": extra_links})
                     dom = best.get("review") or {}
                     if rendered:
                         documents[item["id"]] = {**dom, "links": [
@@ -304,7 +327,8 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
             # que los enlaces rotos no pasen por texto discordante y las redirecciones se comparen con su destino.
             rows = state["observations"]
             routes = [row["url"] for row in rows if row["watch"]]
-            inventory = [row["url"] for row in (*state["sitemaps"]["entries"], *state["wordpress"]["entries"])]
+            wordpress = state["wordpress"]
+            inventory = [row["url"] for row in (*state["sitemaps"]["entries"], *wordpress.get("inventory", wordpress["entries"]))]
             candidates = link_targets(site, routes, rows, documents, inventory)
             # Lo ya comprobado: el inventario (salvo lo que hoy no cargó) y los destinos 2xx de las capturas.
             failed = {url_key(row["url"])[:3] for row in rows if row.get("outcome") not in (*LIVE, "deferred")}
@@ -329,8 +353,9 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
             progress("Contrastando la evidencia del informe", 66)
             rows = state["observations"]
             routes = [row["url"] for row in rows if row["watch"]]
+            wordpress = state["wordpress"]
             inventory = [{"url": row["url"], "kind": row["kind"]}
-                         for row in (*state["sitemaps"]["entries"], *state["wordpress"]["entries"])]
+                         for row in (*state["sitemaps"]["entries"], *wordpress.get("inventory", wordpress["entries"]))]
             found = analyze_review(
                 site, routes, rows, documents, spam_hosts, targets=state.get("internal_targets"), inventory=inventory,
                 progress=lambda done, total: progress(f"Contrastando la evidencia ({done}/{total} URL)", 66))
@@ -347,6 +372,8 @@ def collect_review(site, site_id, audit_id, config, *, scrape, progress, spam_ho
                 reasons.append(REASON_BLOG)
             if config["recent_posts_only"] and state["wordpress"]["status"] != "ok":
                 reasons.append("El alcance de posts recientes se estimó con las fuentes disponibles.")
+            if config["wordpress"] and state["wordpress"]["status"] != "ok":
+                reasons.append("El inventario público de WordPress quedó incompleto.")
             return {"security": found["security"], "editorial": found["editorial"], "weak_links": found["weak_links"],
                     "coverage": count_coverage(rows, reasons)}
 

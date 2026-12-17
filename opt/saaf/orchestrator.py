@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import sys
 import os
+import re
 import time
 import threading
 from logging.handlers import RotatingFileHandler
@@ -254,6 +255,22 @@ def load_and_sync_sites(csv_path: Path = None) -> list:
 # =============================================================
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _without_lone_surrogates(value):
+    """Un script de la página puede escribir un sustituto suelto (\\ud800) en un href o en el texto: JSON lo
+    transporta, pero SQLite y la codificación UTF-8 lo rechazan. Se sustituye por U+FFFD, como al mostrarlo."""
+    if isinstance(value, str):
+        return (value.encode("utf-16", "surrogatepass").decode("utf-16", "replace") if _SURROGATE.search(value)
+                else value)
+    if isinstance(value, dict):
+        return {_without_lone_surrogates(k): _without_lone_surrogates(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_without_lone_surrogates(v) for v in value]
+    return value
+
+
 def _extract_json_from_output(stdout: str) -> dict:
     """
     Extrae el ultimo objeto JSON valido de stdout del scraper.
@@ -339,7 +356,7 @@ def _run_scraper(url: str, *, detailed=False) -> dict:
             env=env, start_new_session=True,
         )
         stdout, _ = proc.communicate(timeout=SCRAPER_TIMEOUT_S)
-        data = _extract_json_from_output(stdout)
+        data = _without_lone_surrogates(_extract_json_from_output(stdout))
         if isinstance(data, dict):
             data.setdefault("requested_url", url)
         return data
@@ -879,6 +896,9 @@ def audit_site(
                         description=a.get("description", ""),
                         code_snippet=a.get("code_snippet", ""),
                         url_found=a.get("url_found", site["url"]),
+                        # Hallazgo propuesto por la IA: su tipo, página y texto no son evidencia determinista
+                        # (enhancements.items no los cuenta como corroboración).
+                        extra_context={"origin": "claude"},
                     )
                 )
             # Anomalias en el documento de otro dominio al que llevo una pagina del sitio: como en analyzer,

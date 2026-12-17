@@ -11,15 +11,20 @@
 # opcion explicita "apply_legit_to_alerts" (desactivada por defecto).
 # =============================================================
 
+import contextlib
+import os
+import threading
 import traceback
 
-from bs4 import BeautifulSoup
+from analyzer import parse_html
 
+import database
 from database import get_conn, get_site, get_spam_domains
-from url_utils import get_host, nav_strip, navigation_origin
+from risk_signals import institutional_domain
+from url_utils import browser_ref, get_host, host_matches, nav_strip, navigation_origin, registrable_domain, split_url
 
 from . import ai_context, alerts_sync, config as cfgmod, distribution, history, items as itm, language, links as lk
-from . import remediation, reporting, review_facts, review_report, store
+from . import link_check, remediation, reporting, review_facts, review_report, store
 from . import taxonomy as tx
 from .log import get_logger
 from .wordpress import extract_post_id
@@ -93,22 +98,158 @@ def _as_origin_pages(html_results: list, site_url: str) -> list:
     out = []
     for r in html_results:
         origin = navigation_origin(r, site_url) if _loaded(r) else ""
-        out.append({**r, "url": origin} if origin else r)
+        out.append({**r, "document_url": r["url"], "url": origin} if origin else r)
     return out
 
 
-def _language_items(site: dict, html_results: list, explicit: list, niche: str):
-    pages = []
+CONTENT_CHARS = 5000  # del título y el texto propio de una página, para buscar spam en su contenido
+CONTENT_TERMS = 10
+CONTENT_LINKS = 500  # destinos externos distintos del contenido propio que se evalúan como promoción
+# Lo que no es contenido propio de la página (_own_content): la cabecera, el menú, el pie y las barras laterales
+# del tema (fuera de <main> o <article>), sus plantillas de Elementor y los comentarios. Una inyección en todo el
+# sitio o un comentario de spam no hacen que una página legítima sea spam: eso lo retira remove_link.
+_CHROME_TAGS = frozenset({"header", "nav", "footer", "aside"})
+_CHROME_ROLES = frozenset({"banner", "navigation", "contentinfo", "complementary", "search"})
+_COMMENT_IDS = frozenset({"comments", "respond", "disqus_thread", "comments-section"})
+_COMMENT_CLASSES = frozenset({"comments-area", "comment-list", "commentlist", "comments", "comment-respond",
+                              "wp-block-comments", "comments-section", "comment-body", "comment-content"})
+_KEEP_TAGS = frozenset({"html", "body", "main", "article"})
+
+
+def _theme_part(el) -> bool:
+    """True si el elemento es parte del tema o de los comentarios, no del contenido propio de la página."""
+    if el.name in _KEEP_TAGS:
+        return False
+    if str(el.get("id") or "").lower() in _COMMENT_IDS:
+        return True
+    classes = el.get("class") or ()
+    if {str(c).lower() for c in (classes.split() if isinstance(classes, str) else classes)} & _COMMENT_CLASSES:
+        return True
+    chrome = (el.name in _CHROME_TAGS or str(el.get("role") or "").lower() in _CHROME_ROLES
+              or str(el.get("data-elementor-type") or "").lower() in ("header", "footer"))
+    return chrome and el.find_parent(["main", "article"]) is None and el.find_parent(attrs={"role": "main"}) is None
+
+
+def _strong_categories(found: dict) -> set:
+    """Categorías de spam de taxonomy.find_terms con algún término fuerte."""
+    return {cat for cat, terms in found.items() if cat in tx.SPAM_CATEGORIES and "S" in terms.values()}
+
+
+def _own_content(result: dict, site_url: str, spam_domains, niche: str):
+    """(texto, categorías que promociona, categorías de su identidad) del contenido propio de una página cargada,
+    o None si no se puede leer (nunca lanza una excepción: el HTML es del sitio auditado).
+
+    texto: su <title> y el texto visible de su contenido, hasta CONTENT_CHARS, sin lo oculto con CSS (lo que se
+    inyecta junto a los enlaces), sin las partes del tema ni los comentarios (_theme_part) y sin el texto de los
+    enlaces. promociona: «*» si ese contenido enlaza de forma visible a un destino externo de la lista de spam o
+    probable (items.probable_link_destination), y las categorías de spam (taxonomy) con un término fuerte en el
+    dominio registrable de un destino (best-casino-bonus.com; no una ruta como mgmresorts.com/en/casino.html, que
+    puede enlazar una página legítima del tema). No cuentan los organismos públicos ni las plataformas conocidas
+    (links.TRUSTED_DOMAINS); se evalúan los primeros CONTENT_LINKS destinos distintos. identidad: las categorías
+    con un término fuerte en su <title> o en la ruta de su URL: de qué trata la página, que un bloque inyectado en
+    una página legítima no cambia («bet» en /bet-on-quality/ es débil). El <h1> no cuenta: un bloque inyectado
+    puede traer el suyo."""
+    try:
+        return _read_own_content(result, site_url, spam_domains, niche)
+    except Exception as exc:
+        log.warning("No se pudo leer el contenido propio de %s: %s", result.get("url") or site_url, exc)
+        return None
+
+
+def _read_own_content(result: dict, site_url: str, spam_domains, niche: str):
+    """_own_content sin la protección frente a excepciones."""
+    from analyzer import _in_svg, _is_hidden, document_base
+
+    soup = parse_html(result["html"])
+    page = result.get("url") or site_url
+    title = next((t.get_text(" ", strip=True) for t in soup.find_all("title") if not _in_svg(t)), "")
+    for el in soup(["script", "style", "noscript", "template", "title"]):
+        el.decompose()
+    for el in list(soup.find_all(True)):
+        # __dict__ y no el.decomposed: en bs4 4.12 esa propiedad busca en todo el subárbol si no está marcada
+        if el.__dict__.get("_decomposed") or el.name in ("html", "body"):
+            continue
+        try:
+            if _is_hidden(el) or _theme_part(el):
+                el.decompose()
+        except Exception:
+            continue
+    own = {registrable_domain(get_host(site_url))}
+    if not navigation_origin(result, site_url):
+        own.add(registrable_domain(get_host(page)))
+    base = document_base(soup, result.get("document_url") or page)
+    identity = _strong_categories(tx.find_terms({"text": title, "url": split_url(page)[1]}, niche))
+    # Primero se leen todos los enlaces y después se quitan: un <a> dentro de otro desaparece con el de fuera
+    anchors = soup.find_all("a", href=True)
+    hrefs = [a.get("href") for a in anchors]
+    for a in anchors:
+        if not a.__dict__.get("_decomposed"):
+            a.decompose()
+    promoted, seen = set(), set()
+    for raw in hrefs:
+        href, _ = browser_ref(raw, base)
+        if not href or href in seen:
+            continue
+        seen.add(href)
+        if len(seen) > CONTENT_LINKS:
+            break
+        host = get_host(href)
+        reg = registrable_domain(host) if host else ""
+        if not reg or reg in own or reg in lk.TRUSTED_DOMAINS or institutional_domain(host):
+            continue
+        if any(host_matches(host, d) for d in spam_domains or ()) or itm.probable_link_destination(href, page,
+                                                                                                     niche):
+            promoted.add("*")
+        else:
+            promoted |= _strong_categories(tx.find_terms({"url": reg}, niche))
+    text = soup.get_text(" ", strip=True)
+    return f"{title} {text}"[:CONTENT_CHARS], frozenset(promoted), frozenset(identity)
+
+
+class _PageContents:
+    """Contenido propio (_own_content) de cada página cargada por cada URL con la que la auditoría la cargó. Se
+    calcula solo para las páginas que se piden (las que irían a la papelera) y se guarda."""
+
+    def __init__(self, site_url: str, spam_domains=(), niche: str = ""):
+        self.site_url, self.spam, self.niche = site_url, list(spam_domains or ()), niche
+        self.docs, self.cache = {}, {}
+
+    def add(self, url: str, result: dict):
+        if url:
+            self.docs.setdefault(itm.norm_page(url), result)
+
+    def get(self, key: str):
+        """(texto, categorías promocionadas, categorías de su identidad) de la página con esa clave
+        (items.norm_page), o None."""
+        if key not in self.docs:
+            return None
+        if key not in self.cache:
+            self.cache[key] = _own_content(self.docs[key], self.site_url, self.spam, self.niche)
+        return self.cache[key]
+
+
+def _language_items(site: dict, html_results: list, explicit: list, niche: str, spam_domains=()):
+    """(elementos de idioma inesperado, idiomas esperados, contenidos). contenidos: _PageContents de cada página
+    cargada, por la URL final y, si no navegó a otro dominio, también por la pedida, la prevalidada y la de la
+    respuesta HTTP (_content_evidence)."""
+    pages, contents, aliases = [], _PageContents(site["url"], spam_domains, niche), []
     for r in html_results:
         if r.get("error") or not r.get("html"):
             continue
         try:
-            soup = BeautifulSoup(r["html"], "html.parser")
+            soup = parse_html(r["html"])
             title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
             lang, conf, method, text = language.detect_page(soup)
         except Exception:
             continue
         pages.append({"url": r.get("url") or site["url"], "lang": lang, "conf": conf, "text": text, "title": title})
+        contents.add(r.get("url") or site["url"], r)
+        # La URL pedida, la prevalidada y la de la respuesta HTTP llevan al mismo documento, salvo que la página
+        # navegara a otro dominio: ese documento no es su contenido (sus hallazgos llevan landing_url).
+        if not navigation_origin(r, site["url"]):
+            aliases += [(u, r) for u in (r.get("requested_url"), r.get("prevalidated_url"), r.get("http_url")) if u]
+    for url, r in aliases:
+        contents.add(url, r)
     expected = language.infer_expected(pages, site["url"], explicit)
     out = []
     if expected:
@@ -122,7 +263,38 @@ def _language_items(site: dict, html_results: list, explicit: list, niche: str):
             out.append(it)
             if len(out) >= MAX_LANGUAGE_ITEMS:
                 break
-    return out, expected
+    return out, expected, contents
+
+
+def _content_evidence(item: dict, contents, niche: str):
+    """Spam en el contenido propio de la página de un elemento que iría a la papelera (remediation.action_for:
+    página en otro idioma o casino_pharma_adult, también de la IA): la URL, el idioma o la IA no bastan para
+    enviarla sola.
+
+    Guarda content_terms (hasta CONTENT_TERMS, ordenados) y content_evidence: una categoría de spam con 3
+    términos distintos en el texto propio (_own_content), al menos uno fuerte, un enlace visible de ese
+    contenido a un destino externo de la lista de spam, probable o con un término fuerte de la categoría en su
+    dominio, y esa categoría en la identidad de la página (su título o la ruta de su URL, también la del
+    elemento).
+    Una página que habla del juego sin promocionar un casino (ayuda contra la ludopatía, la limpieza de un
+    casino) o una página legítima con un bloque de casino inyectado (eso lo retira remove_link) pide
+    autorización.
+    Sin la página cargada (o si navegó a otro dominio), False. Devuelve los términos por categoría del texto
+    propio (taxonomy.find_terms), o None si el elemento no iría a la papelera."""
+    if remediation.action_for(item) != "trash_post":
+        return None
+    content = None if item.get("landing_url") else contents.get(itm.norm_page(item.get("page_url")))
+    text, promoted, identity = content if content else ("", frozenset(), frozenset())
+    found = tx.find_terms({"text": text}, niche) if text else {}
+    if found:
+        identity = identity | _strong_categories(tx.find_terms({"url": split_url(item.get("page_url") or "")[1]},
+                                                               niche))
+    item["content_terms"] = sorted({term for terms in found.values() for term in terms})[:CONTENT_TERMS]
+    item["content_evidence"] = any(
+        cat in tx.SPAM_CATEGORIES and len(terms) >= 3 and "S" in terms.values() and cat in identity
+        and (cat in promoted or "*" in promoted)
+        for cat, terms in found.items())
+    return found
 
 
 # Tipos que un servicio declarado por la campania puede absolver. Nunca spam, enlaces ocultos ni JS ofuscado.
@@ -154,6 +326,99 @@ def _apply_trusted_services(items: list, link_rows: list, trusted: list, spam_do
             r.update(verdict="legit", reason="Servicio de terceros declarado por la campaña", source="campaña",
                      confidence=95)
     return n
+
+
+def _review_inventory(review):
+    """Páginas del inventario de WordPress del informe v2 ({url, title}), candidatas a sustituir un enlace roto."""
+    if not isinstance(review, dict):
+        return None
+    wordpress = review.get("wordpress") if isinstance(review.get("wordpress"), dict) else {}
+    rows = wordpress.get("inventory") or wordpress.get("entries") or []
+    return [{"url": row["url"], "title": row.get("title") or ""} for row in rows
+            if isinstance(row, dict) and isinstance(row.get("url"), str)] or None
+
+
+def _recent_pages(review):
+    """Páginas y entradas creadas o modificadas en la ventana del informe v2: un sustituto entre ellas se propone
+    solo con autorización (puede ser una página recién inyectada que los detectores no marcan)."""
+    if not isinstance(review, dict):
+        return None
+    wordpress = review.get("wordpress") if isinstance(review.get("wordpress"), dict) else {}
+    return {row["url"] for row in wordpress.get("entries") or []
+            if isinstance(row, dict) and isinstance(row.get("url"), str)} or None
+
+
+KEEPALIVE_SECONDS = 60
+
+
+@contextlib.contextmanager
+def _queue_keepalive(audit_id: int):
+    """Mientras dura el postproceso, mantiene vivas las auditorías en cola del mismo ciclo (el núcleo ya cerró
+    esta y no da más latidos): la comprobación de enlaces, la IA y las capturas de las correcciones pueden pasar
+    del plazo del vigilante (SAAF_AUDIT_STALE_MINUTES)."""
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(KEEPALIVE_SECONDS):
+            try:
+                database.touch_cycle_queue(audit_id)
+            except Exception:
+                log.warning("No se pudo registrar el latido de la cola durante el postproceso", exc_info=True)
+
+    worker = threading.Thread(target=beat, name=f"saaf-keepalive-{audit_id}", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+
+
+BROKEN_LIMIT = 50  # enlaces rotos que se guardan en el reporte (el total va en broken_count)
+
+
+def _broken_facts(block: dict, site_id: int, audit_id: int) -> dict:
+    """Bloque «Enlaces rotos» del reporte: cifras de la comprobación, los enlaces rotos y lo que hizo con cada uno
+    el motor de correcciones (sustitución aplicada, simulada, pendiente o fallida)."""
+    keys = ("status", "pages", "pages_incomplete", "links", "destinations", "checked", "cached", "known", "skipped",
+            "skipped_by", "omitted", "unverified", "broken_count")
+    out = {k: block.get(k) for k in keys if block.get(k) is not None}
+    out["status"] = block.get("status") or "unavailable"
+    out["stopped_hosts"] = list(block.get("stopped_hosts") or [])[:5]
+    # Todos los destinos rotos (la lista de filas se recorta): el informe v2 no repite los que ya contó.
+    out["broken_keys"] = [k for k in block.get("broken_keys") or [] if isinstance(k, str)][:1000]
+    out["unverified_sample"] = list(block.get("unverified_sample") or [])[:5]
+    actions = {}
+    try:
+        # Sin el límite de 50 de la lista general: las demás acciones de la auditoría no las desplazan.
+        for action in remediation.audit_actions(site_id, audit_id, limit=5000):
+            if action.get("action") == "replace_link":
+                actions.setdefault(link_check.destination_key(action.get("resource")), []).append(action)
+    except Exception:
+        log.warning("No se pudieron leer las sustituciones de enlaces de la auditoría", exc_info=True)
+        out["actions_error"] = True
+    rows = []
+    for entry in block.get("broken") or []:
+        row = {k: entry.get(k) for k in ("url", "internal", "http", "reason", "page_count", "links", "hidden_only",
+                                          "misses", "suggestion", "theme_only")}
+        row["pages"] = [itm.page_path(page) for page in (entry.get("pages") or [])[:5]]
+        row["anchors"] = list(entry.get("anchors") or [])[:2]
+        row["actions"] = [{"page": itm.page_path(a.get("page")), "status": a.get("status"),
+                           "replacement": a.get("replacement"), "message": (a.get("message") or "")[:200]}
+                          for a in actions.get(link_check.destination_key(entry.get("url")), [])][:5]
+        rows.append(row)
+    # Los recuentos de todos los rotos: la lista de link_check está recortada.
+    out["internal_count"] = block.get("internal_count", sum(1 for e in block.get("broken") or [] if e.get("internal")))
+    out["external_count"] = block.get("external_count",
+                                      sum(1 for e in block.get("broken") or [] if not e.get("internal")))
+    out["broken"] = rows[:BROKEN_LIMIT]
+    states = [a["status"] for row in rows for a in row["actions"]]
+    out["replaced"] = states.count(remediation.APPLIED)
+    out["simulated"] = states.count(remediation.DRY_RUN)
+    out["pending"] = states.count(remediation.PENDING)
+    out["failed"] = sum(states.count(s) for s in (remediation.FAILED, remediation.STILL_PRESENT,
+                                                   remediation.EDITED_UNVERIFIED))
+    return out
 
 
 def _previous_summary(site_id: int, audit_id: int):
@@ -217,7 +482,8 @@ def _save_findings(site_id: int, audit_id: int, items: list):
             store.jdump({k: it.get(k) for k in ("h_confidence", "h_category", "ai_category", "ai_confidence",
                                                  "indicators", "rem_action", "rem_mode", "rem_status",
                                                  "rem_message", "rem_reason", "history_note", "times_seen",
-                                                 "first_seen_at", "signals", "landing_url")
+                                                 "first_seen_at", "signals", "landing_url", "origin", "content_terms",
+                                                 "content_evidence", "ai_legit_vote")
                          if it.get(k) is not None}),
             now,
         ))
@@ -243,6 +509,13 @@ def _save_resources(site_id: int, audit_id: int, link_rows: list):
 def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html_results: list,
                     audit_status: str = None, send: bool = True, *, review=None, diagnostic=False):
     """Ejecuta todo el flujo. Devuelve el reporte (dict) o None si esta apagado. Puede lanzar: el llamador aisla."""
+    with _queue_keepalive(audit_id):
+        return _run_after_audit(site, site_id, audit_id, threats, html_results, audit_status, send,
+                                review=review, diagnostic=diagnostic)
+
+
+def _run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html_results: list,
+                     audit_status: str = None, send: bool = True, *, review=None, diagnostic=False):
     if cfgmod.killed():
         return None
     glob = cfgmod.get_global()
@@ -265,17 +538,24 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     # 1) Elementos
     items = itm.from_threats(threats)
     _map_threat_ids(audit_id, items)
-    lang_items, expected_langs = _language_items(db_site, html_results, site_cfg["ai"]["expected_languages"], niche)
+    # El núcleo conserva la grafía histórica del href; la edición usa el destino navegado.
+    for item in items:
+        if item.get("link_destination"):
+            item["resource_url"] = item["link_destination"]
+    lang_items, expected_langs, page_texts = _language_items(db_site, html_results,
+                                                             site_cfg["ai"]["expected_languages"], niche, spam_domains)
     items += lang_items
     origins = _navigation_origins(html_results, db_site["url"])
     items = _attribute_to_origin(items, origins)
 
-    # 2) Clasificacion heuristica
+    # 2) Clasificacion heuristica. Lo que iría a la papelera cuenta también los términos del texto de su página.
     for it in items:
-        itm.classify_item(it, niche, spam_domains, it.pop("page_terms", None))
+        page_terms = it.pop("page_terms", None)
+        itm.classify_item(it, niche, spam_domains, _content_evidence(it, page_texts, niche) or page_terms)
 
     # 3) Enlaces externos
-    domains = lk.extract_external_links(_as_origin_pages(html_results, db_site["url"]), db_site["url"], old_domains)
+    domains = lk.extract_external_links(_as_origin_pages(html_results, db_site["url"]), db_site["url"], old_domains,
+                                        niche)
     link_rows = lk.heuristic_verdicts(domains, niche, spam_domains, db_site["url"])
 
     # 4) IA contextual (conjunto)
@@ -313,14 +593,28 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
 
     for it in items + legit_items:
         it["fingerprint"] = itm.fingerprint(it)
-    # Deduplicar por huella (un elemento por auditoria)
-    seen, uniq = set(), []
+    # Deduplicar por huella (un elemento por auditoria). Las variantes de un enlace oculto (otra query) comparten
+    # huella: representa al grupo una que ninguna persona decidió conservar, para que la acción y la solicitud
+    # nombren lo que se retira.
+    try:
+        decided = remediation.decided_variants(site_id)
+        shapes = remediation.rejected_shapes(site_id)
+    except Exception:
+        log.exception("No se pudieron leer las variantes conservadas")
+        decided, shapes = set(), set()
+
+    def conserved(it):
+        # También una variante que solo cambia los valores de los parámetros de una rechazada: es el mismo enlace.
+        return ((itm.norm_page(it.get("page_url")),
+                 remediation._variant(it.get("resource_url"), it.get("page_url"))) in decided
+                or remediation.same_shape(shapes, it.get("page_url"), it.get("resource_url")))
+
+    chosen = {}
     for it in items:
-        if it["fingerprint"] in seen:
-            continue
-        seen.add(it["fingerprint"])
-        uniq.append(it)
-    items = uniq
+        current = chosen.get(it["fingerprint"])
+        if current is None or conserved(current) and not conserved(it):
+            chosen[it["fingerprint"]] = it
+    items = [it for it in items if chosen[it["fingerprint"]] is it]
 
     # 6) Historial
     fetched_ok = {itm.norm_page(r.get("url")) for r in html_results if _loaded(r)}
@@ -350,7 +644,8 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     rem_counters = {"auto_applied": 0, "dry_run": 0, "failed": 0, "pending": 0, "skipped": 0}
     if not diagnostic:
         try:
-            rem_counters = remediation.process_items(db_site, site_id, audit_id, items, site_cfg, glob, hint_ids, resolved_fps)
+            rem_counters = remediation.process_items(db_site, site_id, audit_id, items, site_cfg, glob, hint_ids,
+                                                      resolved_fps)
         except Exception:
             log.error("Fallo en el motor de correcciones:\n%s", traceback.format_exc())
 
@@ -367,6 +662,41 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     _save_findings(site_id, audit_id, items + legit_items)
     _save_resources(site_id, audit_id, link_rows)
 
+    # 9b) Calidad: enlaces rotos en todas las páginas cargadas (lectura pública) y, si la campaña lo pide,
+    #     sustitución del enlace interno roto por una página parecida del sitio (motor de correcciones). Va
+    #     después de guardar hallazgos y alertas: la comprobación tiene su propio plazo, pero es la parte lenta.
+    broken = None
+    if not diagnostic and site_cfg["quality"]["broken_links"] and os.environ.get("SAAF_LINK_CHECK", "1").strip() != "0":
+        # Una página con hallazgos de seguridad de esta auditoría (spam, inyección, código, otro idioma…) nunca es
+        # un sustituto ni se edita. Un script de terceros sin indicios o un detalle editorial no la descartan.
+        flagged = remediation.substitute_blocking_pages(items)
+        try:
+            broken = link_check.run(html_results, db_site["url"], inventory=_review_inventory(review),
+                                    exclude=flagged, recent=_recent_pages(review))
+        except Exception:
+            log.warning("La comprobación de enlaces rotos falló", exc_info=True)
+            broken = {"status": "unavailable", "error": "internal", "broken": []}
+        if broken.get("status") in ("ok", "partial") and site_cfg["wp"]["replace_broken_links"]:
+            # También sin enlaces rotos: así caducan las solicitudes de los que alguien ya arregló. Solo con la
+            # lista entera (link_check guarda como mucho 200). Lo que no se observó (unobserved_keys: sin
+            # respuesta, fuera del presupuesto) y las páginas que no se leyeron enteras (fuera de scanned_pages)
+            # no caducan; un host que pidió esperar después de responder no impide caducar lo demás.
+            listed = broken.get("broken") or []
+            complete = (broken.get("broken_count") or 0) <= len(listed)
+            loaded = broken.get("scanned_pages")
+            if loaded is None:
+                loaded = link_check.scanned_pages(html_results, db_site["url"])
+            spent = sum(rem_counters.get(k, 0) for k in ("auto_applied", "dry_run", "failed"))
+            try:
+                extra = remediation.process_broken_links(
+                    db_site, site_id, audit_id, listed, site_cfg, glob, hint_ids, auto_used=spent, pages=loaded,
+                    complete=complete, exclude=flagged, unobserved=broken.get("unobserved_keys") or ())
+                for key, value in (extra or {}).items():
+                    if key in rem_counters and isinstance(value, int):
+                        rem_counters[key] += value
+            except Exception:
+                log.error("Fallo al proponer la sustitución de enlaces rotos:\n%s", traceback.format_exc())
+
     # 10) Hechos + analisis global
     link_summary = lk.summarize(link_rows)
     from database import get_audit
@@ -377,6 +707,14 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
     facts = reporting.build_facts(db_site, audit_meta, items, link_rows, link_summary, hist_result,
                                   rem_counters, expected_langs, ai_info, legit_items)
     facts["summary"]["muted_alerts"] = muted["muted"]
+    if broken is not None:
+        facts["broken_links"] = _broken_facts(broken, site_id, audit_id)
+        # Una sustitución que falló o no se pudo confirmar cuenta en «Correcciones fallidas», como las demás.
+        facts["summary"]["failed"] = facts["summary"].get("failed", 0) + (facts["broken_links"].get("failed") or 0)
+        if facts["broken_links"].get("pending") or facts["broken_links"].get("failed"):
+            # Una sustitución que espera autorización o que no se pudo confirmar pide atención (también con
+            # only_if_important), como en el resto del motor de correcciones.
+            facts["important"] = True
     _prev = _previous_summary(site_id, audit_id)
     if _prev:
         facts["history"]["previous_alerts"] = _prev["alerts"]
@@ -403,6 +741,9 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
         facts["site_state"] = _ai_state
     if review is not None:
         facts["review"] = review_report.compact(review)
+        if "broken_links" in facts:
+            # Informe v2: los enlaces rotos son un detalle menor (no cambian el veredicto) y van en su sección.
+            facts["review"]["broken_links"] = facts.pop("broken_links")
         # Lectura de lo que registro el motor de correcciones (no cambia la remediacion ni el historial).
         try:
             facts["remediation"]["actions"] = remediation.audit_actions(site_id, audit_id)
@@ -413,6 +754,8 @@ def run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, html
         wp_cfg = site_cfg.get("wp") or {}
         facts["remediation"]["wp"] = {"enabled": bool(wp_cfg.get("enabled")), "auto_fix": bool(wp_cfg.get("auto_fix")),
                                       "dry_run": bool(wp_cfg.get("dry_run", True))}
+        if wp_cfg.get("auto_fix_probable_links"):
+            facts["remediation"]["wp"]["auto_fix_probable_links"] = True
         # Todo lo que el informe presenta como distinto de «Sitio limpio» se envía también con only_if_important.
         facts["important"] = bool(facts.get("important") or review_report.needs_attention(facts))
         verdict = review_report.verdict(facts)

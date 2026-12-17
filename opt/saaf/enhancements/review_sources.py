@@ -313,25 +313,62 @@ def check_internal_targets(base, candidates, session, progress, pause, *, limit=
     return out
 
 
+def _post_id(row):
+    key = row.get("id") if isinstance(row, dict) else None
+    return key if isinstance(key, int) and not isinstance(key, bool) else None
+
+
+def _window_ids(session, base, url, cut, expected):
+    """Los ids de las publicaciones modificadas después de cut según WordPress (modified_after, WP 5.7 o
+    posterior), en su orden por defecto, o None. Solo lee todas sus páginas si el total (X-WP-Total) es
+    `expected`: una versión que ignora el parámetro devuelve el total publicado, que no coincide. Lee hasta
+    reunir ese total de ids distintos, aunque un plugin devuelva menos de 100 por página."""
+    ids = set()
+    for page in range(1, WP_PAGE_LIMIT + 1):
+        params = {"status": "publish", "modified_after": cut.strftime("%Y-%m-%dT%H:%M:%SZ"), "per_page": 100,
+                  "page": page, "_fields": "id"}
+        try:
+            response = _same_site_get(session, base, url, params=params)
+            response.raise_for_status()
+            rows = response.json()
+            total = int(response.headers["X-WP-Total"])
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            return None
+        if total != expected or not isinstance(rows, list):
+            return None
+        if not total:
+            return ids  # ninguna publicación modificada en la ventana
+        page_ids = {_post_id(row) for row in rows}
+        if None in page_ids or not rows:
+            return None
+        ids |= page_ids
+        if len(ids) >= total:
+            return ids
+    return None
+
+
 def read_wordpress(site, config, session, progress, now):
     if not config["wordpress"]:
         return {"status": "not_configured", "sources": [], "entries": []}
     base = site["url"]
     api_base = (config.get("wp_base") or base).rstrip("/") + "/"
     start = now - timedelta(days=config["lookback_days"])
-    entries, sources = [], []
+    entries, sources, inventory = [], [], []
     for kind in ("posts", "pages"):
         url = urljoin(api_base, "wp-json/wp/v2/" + kind)
         source = {"type": kind, "url": url, "at": now_iso(), "status": "unavailable",
-                  "http": None, "observed": 0, "run_from": start.isoformat()}
+                  "http": None, "observed": 0, "published": 0, "undated": 0, "run_from": start.isoformat()}
         sources.append(source)
         total_pages = 1
+        found = {}
+        oldest = None  # fecha más antigua leída
+        cut = start.astimezone(timezone.utc).replace(microsecond=0)
+        in_window = set()  # ids de las filas leídas modificadas después de cut, también las de otro dominio
+        confirmable = True  # todas esas filas tienen un id válido
         for page in range(1, WP_PAGE_LIMIT + 1):
-            progress("Consultando fechas de WordPress")
+            progress("Consultando inventario y fechas de WordPress")
             params = {
                 "status": "publish", "orderby": "modified", "order": "desc",
-                # Se filtra localmente por modified_gmt para respetar el corte UTC.
-                "modified_after": (start - timedelta(days=1)).isoformat(),
                 "per_page": 100, "page": page, "_fields": "id,link,modified_gmt,title",
             }
             try:
@@ -345,25 +382,48 @@ def read_wordpress(site, config, session, progress, now):
                 total_pages = int(total_header) if total_header is not None else 1
             except (requests.RequestException, ValueError):
                 source["status"] = "partial" if page > 1 else "unavailable"
+                if page > 1:
+                    source["failed_page"] = page
                 break
             for row in rows:
                 if not isinstance(row, dict):
                     continue
                 target = campaign_url(base, row.get("link"))
                 stamp = utc_time(row.get("modified_gmt"))
-                if target and stamp and start <= stamp <= now:
-                    source["observed"] += 1
-                    entries.append({"url": target, "kind": kind, "source": url, "modified": stamp.isoformat(),
-                                    "title": plain_title(row.get("title"))})
+                if stamp and (oldest is None or stamp < oldest):
+                    oldest = stamp
+                if stamp and stamp > cut:
+                    key = _post_id(row)
+                    if key is None:
+                        confirmable = False
+                    in_window.add(key)
+                if target:
+                    found.setdefault(url_key(target), (stamp, {"url": target, "kind": kind, "source": url,
+                                     "modified": stamp.isoformat() if stamp else None,
+                                     "title": plain_title(row.get("title"))}))
             if page >= total_pages:
                 source["status"] = "partial" if total_header is None and len(rows) >= params["per_page"] else "ok"
                 break
         else:
             source["status"] = "partial"
+        window = (_window_ids(session, base, url, cut, len(in_window))
+                  if source["status"] == "partial" and oldest is not None and oldest < start and confirmable
+                  else None)
+        if window == in_window:
+            # El inventario quedó incompleto (límite de páginas o una página que falló), pero ya se leyó una
+            # edición anterior a la ventana y WordPress confirma, sin depender del orden de la lectura, que las
+            # publicaciones de la ventana son las leídas: cuántas son y cuáles. El estado describe la ventana;
+            # truncated, el inventario.
+            source.update(status="ok", truncated=True)
+        published = [row for _, row in found.values()]
+        recent = [row for stamp, row in found.values() if stamp and start <= stamp <= now]
+        source.update(published=len(published), observed=len(recent), undated=sum(not s for s, _ in found.values()))
+        inventory.extend(published)
+        entries.extend(recent)
     status = "ok" if all(r["status"] == "ok" for r in sources) else (
         "unavailable" if all(r["status"] == "unavailable" for r in sources) else "partial"
     )
-    return {"status": status, "sources": sources, "entries": entries}
+    return {"status": status, "sources": sources, "entries": entries, "inventory": inventory}
 
 
 def inspect_google(urls, prop, progress, session=None):

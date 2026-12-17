@@ -17,8 +17,9 @@
 # =============================================================
 
 import re
+import unicodedata
 from dataclasses import dataclass, asdict
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from url_utils import (
     split_url,
@@ -218,8 +219,22 @@ POINTS = {
     "hidden_script": 2,
     "new_domain": 1,
     "trusted_provider": -6,
+    "institutional_domain": -6,
     USER_CONTENT_CDN: 0,
 }
+
+# Codigo de la señal de confianza de un enlace a un dominio institucional (institutional_domain)
+INSTITUTIONAL = "institutional_domain"
+
+# Señales del destino que impiden tratar un enlace oculto como guia externa relacionada con el tema de la
+# pagina (analyzer.detect_hidden_span_links y severity.py): las fuertes, la lista de spam, las palabras de
+# casino/farmacia/adultos y un TLD con alta tasa de abuso.
+GUIDE_BLOCKERS = frozenset({"known_spam_domain", "spam_keywords", "abused_tld"})
+
+
+def guide_blocked(signals) -> bool:
+    """True si alguna señal del destino impide tratar el enlace como guia relacionada (ver GUIDE_BLOCKERS)."""
+    return any(s.strong or s.code in GUIDE_BLOCKERS for s in signals or ())
 
 
 def _sig(code: str, label: str, strong: bool = False) -> Signal:
@@ -237,6 +252,130 @@ def trusted_prefix(url: str):
         if url_matches(url, prefix):
             return prefix
     return None
+
+
+# Dominios institucionales: gobierno, educación, ejército y organismos internacionales (.gov, .gob.mx, .gov.co,
+# .gouv.fr, .edu.au, who.int, canada.ca, nhs.uk, state.mn.us, gov.bc.ca). Un enlace a ellos no es spam salvo que el
+# dominio esté en la lista de spam (lo decide quien llama). Se excluyen los TLD de riesgo («gov.tk» no prueba nada)
+# y los ccTLD sin segundos niveles reservados (_OPEN_CCTLDS), donde cualquiera puede registrar «edu.io» o «gov.de».
+_INSTITUTIONAL_RE = re.compile(
+    r"(?:^|\.)(?:(?:gov|edu|mil|gob|gouv|gub|govt)(?:\.[a-z]{2})?|int|gc\.ca|canada\.ca|gouv\.qc\.ca|"
+    r"gov\.[a-z]{2}\.ca|nhs\.uk|(?:state|co|ci|city|county|cty|town|twp|vil)\.[a-z][a-z0-9-]*\.[a-z]{2}\.us|"
+    r"state\.[a-z]{2}\.us|europa\.eu|go\.(?:jp|kr|id|th|ke|tz|ug|cr))$"
+)
+_OPEN_CCTLDS = frozenset({"io", "nl", "de", "ch", "li", "se", "dk", "no", "fi", "be", "cz", "sk", "eu", "cc", "fm",
+                          "ca", "at", "lu", "ee", "gl", "gs", "nu", "sx", "vc", "lc", "ag", "ms"})
+
+
+def institutional_domain(host: str) -> bool:
+    """True si el host es de un organismo de gobierno, educativo, militar o internacional (ver _INSTITUTIONAL_RE)."""
+    host = (host or "").strip().lower().rstrip(".")
+    if not host or "." not in host or tld_of(host) in HIGH_RISK_TLDS or tld_of(host) in ABUSED_TLDS:
+        return False
+    m = _INSTITUTIONAL_RE.search(host)
+    if not m:
+        return False
+    suffix = m.group(0).lstrip(".").split(".")
+    # «edu.io» o «gov.de» los registra cualquiera; «x.gc.ca», «canada.ca» o «europa.eu» son nombres propios
+    if len(suffix) == 2 and suffix[0] in ("gov", "edu", "mil", "gob", "gouv", "gub", "govt") \
+            and suffix[1] in _OPEN_CCTLDS:
+        return False
+    return True
+
+
+# Palabras de spam (casino y apuestas, farmacia, adultos, préstamos rápidos, ensayos por encargo, réplicas) para
+# decidir si un enlace a un organismo o a una guía externa es benigno. Se buscan como subcadena en la URL decodificada
+# y en el texto, en minúsculas y sin tildes, porque los dominios de spam las pegan (onlinecasinobogota, sbobet88,
+# 1xbet) y la ruta puede ir codificada (/%63asino/); también con las letras de otros alfabetos que imitan a las
+# latinas (cаsino con «а» cirílica), con cifras por letras (cas1no, v1agra) y con letras separadas (c.a.s.i.n.o).
+# Incluye términos del SEO parásito en universidades y ayuntamientos en turco, vietnamita, indonesio, japonés y chino
+# (los japoneses ya plegados: NFKD separa el dakuten y «カジノ» se lee «カシノ»).
+# Más amplia que analyzer.URL_SPAM_PATTERNS a propósito: solo decide si se mantiene una excepción, así que un falso
+# positivo deja la alerta como antes. Es una lista: un término que no está en ella no la impide (ver AGENTS.md).
+_SPAM_WORDS = re.compile(
+    r"casino|kasino|казино|poker|slot|gambl|sportsbook|sbobet|togel|judi|gacor|maxwin|jackpot|roulette|ruleta|"
+    r"blackjack|baccarat|apuesta|apostar|bookmaker|tragamonedas|tragaperras|betting|xbet|"
+    r"(?<![a-z])bet(?:s|\d+)?(?![a-z])|bet\d|"
+    r"bahis|kumar|deneme bonus|bonus veren|freebet|nha cai|ca cuoc|ca do|xo so|danh bai|"
+    r"カシノ|キャンフル|ハチンコ|スロット|赌场|博彩|娱乐城|百家乐|时时彩|"
+    r"viagra|cialis|levitra|kamagra|pharma|farmacia|pills?(?![a-z])|pastillas|kratom|"
+    r"porn|xxx|escort|nude|naked|adult|sexo|sexy|camgirl|webcam|"
+    r"payday|(?<![a-z])loans?(?![a-z])|prestamos? rapid|"
+    r"essay (?:writ|help|servic)|write my essay|replica (?:watch|bag|handbag|rolex)"
+)
+_URL_IN = re.compile(r"(?:https?:|^|[=/])(?://|www\.)([^/?#&\s\\]+)")
+# Letras de otros alfabetos idénticas a las latinas, cifras por letras y puntos ideográficos («casino-x。com»)
+_HOMOGLYPHS = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+    "к": "k", "м": "m", "т": "t", "н": "h", "в": "b", "ԁ": "d", "ɡ": "g", "ո": "n",
+    "α": "a", "ε": "e", "ο": "o", "ι": "i", "κ": "k", "ν": "v", "ρ": "p", "τ": "t", "υ": "u", "χ": "x",
+})
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i"})
+_DOTS = str.maketrans({"。": ".", "．": ".", "｡": ".", "\\": "/"})
+_SPACED = re.compile(r"(?<![^\W_])(?:[^\W_][.\-_*·•\s]){3,}[^\W_](?![^\W_])")
+
+
+def _folded(text) -> str:
+    """Texto en minúsculas, sin tildes y con la codificación % deshecha dos veces (/%2563asino/ es /casino/), con
+    «\\» como «/» y los puntos ideográficos como «.» (los navegadores leen así las URL)."""
+    text = unquote(unquote(str(text or ""))).translate(_DOTS)
+    text = unicodedata.normalize("NFKD", text.lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+def _variants(text: str):
+    """El texto plegado y sus lecturas con las letras de otros alfabetos y las cifras como letras latinas y con las
+    letras separadas juntas (c.a.s.i.n.o)."""
+    yield text
+    look = text.translate(_HOMOGLYPHS)
+    joined = _SPACED.sub(lambda m: re.sub(r"[.\-_*·•\s]", "", m.group(0)), look)
+    for variant in (look, look.translate(_LEET), joined, joined.translate(_LEET)):
+        if variant != text:
+            yield variant
+
+
+def spam_words(*texts) -> set:
+    """Palabras de spam (_SPAM_WORDS) en los textos o URL dados, decodificados y sin tildes (_folded), también con
+    homoglifos, cifras por letras o letras separadas (_variants)."""
+    return {m.group(0) for t in texts for v in set(_variants(_folded(t))) for m in _SPAM_WORDS.finditer(v)}
+
+
+def open_redirect(url: str) -> bool:
+    """True si la URL lleva dentro otra URL de un host distinto que no es institucional: un parámetro o un tramo de
+    la ruta con «https://», «//host» o «www.» (city.gov/redirect.aspx?url=https://casino-x.com). Un organismo
+    comprometido o con una redirección abierta puede llevar a cualquier sitio."""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    for chunk in (parts.path, parts.query, parts.fragment):
+        # _folded lee «/\\host», «https:\\\\host» y «%2F%5C» como «//host», como el navegador
+        for m in _URL_IN.finditer(_folded(chunk)):
+            inner = m.group(1).split("@")[-1].split(":")[0].strip(".")
+            numeric = bool(re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", inner))  # una IPv4 escrita como un número
+            if ("." in inner or numeric) and inner != host and not institutional_domain(inner):
+                return True
+    return False
+
+
+def institutional_exempt(url: str, texts=(), hidden: bool = False, topic: str = "") -> bool:
+    """True si un enlace a un organismo público no cuenta como spam (regla de la campaña: las páginas de gobiernos
+    no son spam). Exige un dominio institucional (institutional_domain) sin una redirección abierta (open_redirect)
+    y que ni la URL ni sus textos tengan palabras de spam (spam_words): un enlace con «buy viagra» a la página de un
+    estudiante en un .edu comprometido es SEO parásito. Solo un enlace visible cuyas palabras de spam también están
+    en el tema de la página (`topic`: su título, su <h1>, su descripción y el nicho) es una página de gobierno: un
+    regulador del juego (/casino-licensing/) enlazado desde un artículo sobre casinos. Un enlace oculto con esas
+    palabras no lo es nunca, y uno visible tampoco cuando el tema no las nombra: puede estar oculto por una hoja de
+    estilo que el análisis no ve. La lista de spam la comprueba quien llama."""
+    parts = urlsplit(str(url or "")) if "://" in str(url or "") else None
+    host = (parts.hostname or "") if parts else ""
+    if not institutional_domain(host) or open_redirect(url):
+        return False
+    words = spam_words(url, *texts)
+    if not words:
+        return True
+    return not hidden and words <= spam_words(topic)
 
 
 def user_content_cdn(url: str):
@@ -344,6 +483,7 @@ def evaluate_resource(
     new_domain: bool = False,
     hidden: bool = False,
     spam_pattern=None,
+    institutional: bool = False,
 ) -> list:
     """
     Devuelve la lista de Signal que aplican a `url`.
@@ -357,11 +497,21 @@ def evaluate_resource(
         new_domain:     el sitio nunca habia cargado recursos de este dominio.
         hidden:         el elemento esta oculto con CSS (solo relevante para scripts).
         spam_pattern:   regex compilada de palabras casino/pharma/adult (de analyzer).
+        institutional:  quien llama comprobó que el enlace a un organismo público no es spam (institutional_exempt,
+                        en analyzer.detect_hidden_span_links): solo lleva la señal de confianza.
     """
     signals = []
     host, path, _ = split_url(url)
     if not host:
         return signals
+
+    # Enlace a un organismo publico (gobierno, educacion, ejercito u organismo internacional) que quien llama dio
+    # por benigno (institutional_exempt): no es spam salvo que su dominio este en la lista de spam. Solo lleva esta
+    # señal de confianza: ni las palabras de la ruta (un regulador del juego publica /casino-licensing) ni las
+    # demas señales lo suben. Sin esa comprobacion (oculto con palabras de spam, redireccion abierta) se evalua
+    # como cualquier otro. Scripts e iframes no cambian.
+    if kind == LINK and institutional and not is_spam_domain and institutional_domain(host):
+        return [_sig(INSTITUTIONAL, f"Dominio institucional ({host}): gobierno, educación u organismo internacional")]
 
     # Script de una CDN de contenido de usuario: puntuacion neutra (ver
     # USER_CONTENT_CDNS). Un dominio que el operador puso en la lista de spam
