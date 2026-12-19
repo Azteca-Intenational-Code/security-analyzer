@@ -61,6 +61,7 @@ from database import get_conn
 
 from . import config as cfgmod
 from . import elementor_links, history, link_check, store, wp_links
+from . import front_page_links
 from . import taxonomy as tx
 from .items import SPAM_LINK_TYPES, destination_group, norm_page, page_path, res_key
 from .log import get_logger
@@ -913,7 +914,8 @@ def run_action(client: WPClient, site_url: str, action: str, target_url: str,
     out = {"status": FAILED, "message": "", "wp_id": None, "rest_base": None,
            "backup": None, "prev_status": None, "verification": None}
     try:
-        if is_front_page(site_url, target_url):
+        front = is_front_page(site_url, target_url)
+        if front and not front_page_links.allowed(action):
             out["message"] = "La portada está protegida: no se modifica automáticamente."
             return out
         if action == "trash_post" and is_language_home(target_url) and not authorized:
@@ -921,6 +923,9 @@ def run_action(client: WPClient, site_url: str, action: str, target_url: str,
                               "autorización.")
             return out
         post = client.resolve(target_url, hint_id)
+        if not post and front:
+            out["message"] = front_page_links.UNRESOLVED
+            return out
         if not post:
             out["message"] = ("Conexión con WordPress correcta, pero ninguna página/entrada tiene como enlace "
                               f"exactamente {target_url} (puede ser un archivo de categoría/etiqueta, o una página "
@@ -1311,8 +1316,10 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
             probe = auto_used >= cap
         else:
             auto_used += 1
-        res = run_action(client, site["url"], action, item["page_url"], item.get("resource_url", ""),
-                         hint_ids.get(norm_page(item["page_url"])), dry_run=w["dry_run"] or probe, site_id=site_id)
+        with front_page_links.allowing(front_page_links.enabled(cfg)):
+            res = run_action(client, site["url"], action, item["page_url"], item.get("resource_url", ""),
+                             hint_ids.get(norm_page(item["page_url"])), dry_run=w["dry_run"] or probe,
+                             site_id=site_id)
         if res["status"] == PENDING or probe and res["status"] == DRY_RUN:
             msg = ("Requiere autorización: " + res["message"] if res["status"] == PENDING else
                    f"Requiere autorización: se alcanzó el tope de {cap} acciones automáticas por auditoría")
@@ -1922,8 +1929,9 @@ def authorize(rem_id: int, user: str = "dashboard", expected_replacement: str = 
         return {"ok": False, "message": "WordPress no está configurado para esta campaña (revisa que esté habilitado "
                                         "y que tenga usuario + contraseña de aplicación guardados)."}
     replacement = r.get("replacement_url") if r["action"] == "replace_link" else None
-    res = run_action(client, site["url"], r["action"], r["target_url"], r["resource_url"] or "", None, dry_run=False,
-                     site_id=r["site_id"], authorized=True, replacement_url=replacement)
+    with front_page_links.allowing(front_page_links.enabled(cfgmod.get_site_config(r["site_id"]))):
+        res = run_action(client, site["url"], r["action"], r["target_url"], r["resource_url"] or "", None,
+                         dry_run=False, site_id=r["site_id"], authorized=True, replacement_url=replacement)
     with get_conn() as conn:
         # El sustituto que se aplicó: una auditoría pudo cambiar el de la fila mientras se ejecutaba la acción.
         conn.execute(

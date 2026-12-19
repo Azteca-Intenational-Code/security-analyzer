@@ -24,7 +24,7 @@ from database import get_all_sites, to_local_str  # noqa: E402
 
 from enhancements import config as cfgmod  # noqa: E402
 from enhancements import alerts_sync, distribution, history, pipeline, remediation, reporting, teams_browser  # noqa: E402
-from enhancements import review_report, secrets_store, store  # noqa: E402
+from enhancements import front_page_links, review_report, secrets_store, store  # noqa: E402
 from enhancements import schedule as sched  # noqa: E402
 from enhancements.wordpress import WPClient, WPError, looks_like_app_password  # noqa: E402
 from url_utils import get_host, host_matches  # noqa: E402
@@ -742,6 +742,11 @@ def _tab_campaigns(sites):
                 help="Aplica a enlaces ocultos y visibles de páginas y entradas con indicios comprobables en el destino. "
                      "Usa la corrección automática, el umbral y el modo simulación de la campaña.",
             )
+            front_page = st.checkbox(
+                front_page_links.LABEL,
+                value=wc.get(front_page_links.OPTION, front_page_links.DEFAULT),
+                help=front_page_links.HELP,
+            )
             replace_broken = st.checkbox(
                 "Sustituir enlaces rotos por una página parecida del sitio",
                 value=wc["replace_broken_links"],
@@ -766,6 +771,7 @@ def _tab_campaigns(sites):
                 cfgmod.set_site_config(sid, {"wp": {"enabled": en, "base_url": url, "username": user,
                                                      "allowed_actions": allowed, "auto_fix": auto,
                                                      "auto_fix_probable_links": probable_links,
+                                                     front_page_links.OPTION: front_page,
                                                      "replace_broken_links": replace_broken, "dry_run": dry}})
                 _flash("success", "Configuración de WordPress guardada.")
                 st.rerun()

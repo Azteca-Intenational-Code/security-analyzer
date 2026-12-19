@@ -18,7 +18,7 @@ from email.message import EmailMessage
 from urllib.parse import urlparse
 
 from . import config as cfgmod
-from . import reporting, store, teams_browser
+from . import reporting, store, teams_browser, teams_queue
 from .log import get_logger
 
 log = get_logger()
@@ -166,7 +166,8 @@ def dispatch(site_id: int, report: dict, force: bool = False) -> list:
                             "verified": False, "code": "CONFIG", "error": why})
         else:
             tgt = cfgmod.effective_teams(site_id)
-            res = _send_teams_report(tgt, report)
+            # En fila con los demás reportes del mismo perfil de Teams (teams_queue): varias campañas a la vez.
+            res = teams_queue.send_report(tgt, report)
             _notify_session_problem(site_id, res)
             results.append(_teams_result(res, tgt))
     if cfg["email_enabled"] and cfg["emails"]:

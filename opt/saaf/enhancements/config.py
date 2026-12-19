@@ -125,6 +125,7 @@ SITE_DEFAULTS = {
         "username": "",
         "auto_fix": False,            # corregir automaticamente (si confianza >= umbral)
         "auto_fix_probable_links": True,   # tambien destinos con alta probabilidad de spam (no solo los de la lista)
+        "remove_front_page_links": True,   # retirar enlaces de spam tambien de la portada (front_page_links.py)
         "dry_run": True,              # simulacion: registra pero no cambia nada
         "allowed_actions": ["trash_post", "remove_link"],
         # Proponer la sustitucion de enlaces internos rotos (404/410) por una pagina parecida del sitio.
@@ -323,6 +324,7 @@ def normalize_site_config(cfg: dict) -> dict:
     w["username"] = (w.get("username") or "").strip()
     w["auto_fix"] = bool(w.get("auto_fix"))
     w["auto_fix_probable_links"] = bool(w.get("auto_fix_probable_links", True))
+    w["remove_front_page_links"] = bool(w.get("remove_front_page_links", True))
     w["dry_run"] = bool(w.get("dry_run", True))
     w["allowed_actions"] = [x for x in (w.get("allowed_actions") or []) if x in ACTIONS]
     w["replace_broken_links"] = bool(w.get("replace_broken_links"))

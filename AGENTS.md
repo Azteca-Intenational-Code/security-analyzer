@@ -119,8 +119,28 @@ Pruebas: `tests/test_auto_remediation.py` y `test_the_audit_removes_a_visible_be
 Límites:
 
 - El texto «ERtporn» que dejó en el pie la retirada de `beeg.porn` del 17-dic no tiene enlace: el motor no lo quita.
-- Un enlace de spam que solo está en la portada no se retira, porque está protegida.
+- Un enlace de spam que solo está en la portada no se retira, porque está protegida. Corregido el 19-dic-2026: ver **Enlaces de spam en la portada**.
 - Una página legítima que enlaza a la vista a un cliente del sector del juego (`casinodelsol.com`) pierde ese enlace si la IA no lo considera coherente. Para conservarlo, añadirlo a la lista permitida o a **Servicios de terceros**.
+
+### Enlaces de spam en la portada
+
+Cambio del 19-dic-2026, a petición del usuario. La opción por campaña `wp.remove_front_page_links` (**Retirar también enlaces de spam de la portada**, en **Auditoría IA → Campañas → WordPress**), activa por defecto, permite que `remove_link` edite la portada. Lo hace con las mismas reglas que en cualquier otra página: umbral, simulación, tope por auditoría, lista permitida, alertas omitidas, rechazos, verificación con Chromium y reversión. La portada sigue protegida para `trash_post`, `remove_code` y `replace_link`.
+
+- `enhancements/front_page_links.py` guarda la opción en una variable de contexto por hilo. `remediation.process_items` y `remediation.authorize` abren `allowing(enabled(cfg))` alrededor de `run_action`, que consulta `allowed(action)`. La firma de `run_action` no cambia (la usan pruebas y `wp_selftest.py`). Fuera de ese bloque la portada queda protegida como antes.
+- Una portada que muestra las últimas entradas no tiene página editable: `run_action` devuelve `front_page_links.UNRESOLVED` y queda para revisión manual. Si el enlace está en una plantilla compartida, se retira desde otra página como antes; la portada sigue ordenándose la última.
+- Para volver al comportamiento anterior sin desplegar: desactivar la opción en la campaña.
+
+Pruebas: `tests/test_front_page_links.py`.
+
+### Fila de envíos a Teams
+
+Cambio del 19-dic-2026. Las campañas con programación propia a la misma hora se auditan en hilos paralelos y, al terminar, cada una envía su reporte por el mismo perfil de Teams. Cada parte esperaba la sesión como mucho `SAAF_TEAMS_LOCK_WAIT` (180 s) y, sin ella, devolvía `BUSY`, que nadie reintentaba: el reporte se perdía y las partes de dos campañas podían intercalarse. El informe detallado en varias partes alarga cada envío.
+
+- `enhancements/teams_queue.py` (`send_report`) pone en fila, dentro del proceso, los reportes de un mismo perfil: uno detrás de otro, con todas sus partes seguidas. Cada uno espera su turno como mucho `SAAF_TEAMS_QUEUE_WAIT` (3600 s).
+- Un `BUSY` de otro proceso (por ejemplo, una prueba desde el dashboard) se reintenta `SAAF_TEAMS_BUSY_RETRIES` veces (5), cada `SAAF_TEAMS_BUSY_DELAY` segundos (60). Ningún otro fallo se reintenta aquí, porque la parte pudo llegar.
+- `distribution.dispatch` llama a `teams_queue.send_report`. `distribution._send_teams_report` se conserva sin cambios; volver a llamarlo deshace el cambio.
+
+Pruebas: `tests/test_teams_queue.py`, que también reproduce el fallo anterior con el bloqueo real del perfil.
 
 ### Enlaces rotos y sustitución por una página parecida
 
