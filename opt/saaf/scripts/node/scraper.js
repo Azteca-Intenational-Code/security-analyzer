@@ -16,6 +16,7 @@ import { URL } from "url";
 import { captureReviewEvidence } from "./review_evidence.js";
 import { trackHttpDocument } from "./http_document.js";
 import { preValidateRedirects } from "./prevalidate.js";
+import { fallbackError, guardNavigation, networkFallback } from "./navigation_guard.js";
 
 // ============================================
 // 1. TODOS los logs van a stderr
@@ -217,8 +218,14 @@ function getChromiumPath() {
 
     // Pre-validacion GET (detecta redirecciones no permitidas antes de lanzar Puppeteer)
     log.info(`Ejecutando pre-validacion GET para ${rawUrl}`);
-    const preCheck = await preValidateRedirects(rawUrl, { maxRedirects: 5, timeoutMs: 10000, validate: validateUrlWithDns });
-    if (preCheck.ok && preCheck.warning) {
+    let preCheck = await preValidateRedirects(rawUrl, { maxRedirects: 5, timeoutMs: 10000, validate: validateUrlWithDns });
+    // Sin respuesta por un fallo de red o TLS: Chromium lo intenta validando cada navegación (navigation_guard.js).
+    const fallback = networkFallback(preCheck, rawUrl);
+    if (fallback) {
+        log.warn(`Pre-validación sin respuesta (${preCheck.reason}): se intenta con Chromium validando cada navegación`);
+        preCheck = fallback;
+    }
+    if (preCheck.ok && preCheck.warning && !preCheck.guarded) {
         log.warn(`Pre-validación incompleta tras un 307/308 (${preCheck.warning}): Chromium sigue desde ${preCheck.startUrl}`);
     }
     if (!preCheck.ok) {
@@ -261,6 +268,7 @@ function getChromiumPath() {
         response_time_ms: null
     };
     let browser = null;
+    let blockedNavigations = null;
 
     // Perfil de Chromium explicito. orchestrator.py lo crea en data/chrome_tmp y
     // lo pasa por SAAF_CHROME_PROFILE; si se ejecuta a mano, se crea aqui.
@@ -333,6 +341,8 @@ function getChromiumPath() {
 
         browser = await puppeteer.launch(launchOptions);
         const page = await browser.newPage();
+        // Solo en el respaldo: la prevalidación no validó las redirecciones, así que se valida cada navegación.
+        blockedNavigations = preCheck.guarded ? await guardNavigation(page, validateUrlWithDns) : null;
         const pendingStyles = new Set();
         let failedStyles = 0;
         if (detailed) {
@@ -367,6 +377,9 @@ function getChromiumPath() {
         // Mitigación: timeout global de 20s en page.goto() + este sleep acotado.
         // API page.waitForTimeout() está deprecada en Puppeteer v21+.
         await new Promise(resolve => setTimeout(resolve, 3000));
+        // Respaldo: si la página intentó navegar (JS, meta refresh) a un destino no permitido, Chromium muestra su
+        // página de error en lugar del sitio. No se analiza: la captura falla con el motivo (catch).
+        if (blockedNavigations && blockedNavigations.length) throw new Error("navegación bloqueada");
 
         let finalPageUrl = page.url();
         // Proteccion contra about:blank u otros esquemas no HTTP/HTTPS
@@ -387,6 +400,8 @@ function getChromiumPath() {
         // Si la prevalidación no terminó la cadena (tras un 307/308), no se sabe dónde lleva el servidor: sin
         // prevalidated_url, url_utils.navigation_origin compara con http_url.
         result.prevalidated_url = preCheck.warning ? null : finalUrl;
+        // Clave aditiva: la captura se hizo con el respaldo de Chromium tras un fallo de red o TLS.
+        if (preCheck.guarded) result.prevalidation_fallback = preCheck.warning;
         result.status_code = response ? response.status() : null;
         result.html = await page.content();
         result.response_time_ms = responseTimeMs;
@@ -420,7 +435,7 @@ function getChromiumPath() {
         }
 
     } catch (err) {
-        result.error = err.message;
+        result.error = fallbackError(err.message, blockedNavigations, preCheck);
     } finally {
         clearTimeout(watchdog);
         await closeBrowser();

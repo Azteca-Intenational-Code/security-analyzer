@@ -67,7 +67,7 @@ claude_analyzer,orchestrator,scheduler,alerts,enhancements,enhancements.config,e
 enhancements.secrets_store,enhancements.items,enhancements.links,enhancements.history,enhancements.ai_context,\
 enhancements.wordpress,enhancements.remediation,enhancements.reporting,enhancements.distribution,\
 enhancements.teams_browser,enhancements.schedule,enhancements.pipeline,enhancements.review_facts,\
-enhancements.review_report,enhancements.review_sources"
+enhancements.review_report,enhancements.review_sources,net_errors,enhancements.search_console"
 VIEWS="views.dashboard,views.settings,views.history,views.allowlist_ui,views.audit_panel,views.enhancements,\
 views.site_detail"
 # Varias vistas, audit_runner y pdf_report insertan la ruta absoluta de producción en sys.path:
@@ -561,7 +561,7 @@ present_modules() {  # present_modules <raíz> <lista>: los de la lista que exis
 node_check() {  # node_check <scripts/node> [--presentes]: con --presentes, solo los archivos que existen
     local d=$1 f
     local -a esm=()
-    for f in scraper.js prevalidate.js http_document.js review_evidence.js; do
+    for f in scraper.js prevalidate.js network_retry.js navigation_guard.js http_document.js review_evidence.js; do
         if [ "${2:-}" = --presentes ] && [ ! -f "$d/$f" ]; then continue; fi
         "$NODE" --check "$d/$f" 9>&- || return 1
         [ "$f" = scraper.js ] || esm+=("$f")

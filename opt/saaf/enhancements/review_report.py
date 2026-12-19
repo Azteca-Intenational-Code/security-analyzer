@@ -1336,9 +1336,15 @@ def _google_lines(review, safe_resource, limit):
         for row in results[:limit]:
             if row.get("status") == "ok":
                 state = INDEX_STATES.get(row.get("coverage"), row.get("coverage") or "sin estado")
+            elif row.get("reason"):
+                # Motivo claro guardado por review_sources.inspect_google (search_console.explain).
+                state = f"no pude consultarla ({row['reason']})"
             else:
                 state = "no pude consultarla" + (f" (HTTP {row['http']})" if row.get("http") else "")
             lines.append(f"Search Console · {_label(row.get('url'))}: {state}.")
+        if inspection.get("outside"):
+            lines.append(f"Search Console: {_plural(inspection['outside'], 'URL no pertenece', 'URL no pertenecen')} "
+                         "a la propiedad y no se inspeccionaron.")
         if inspection.get("skipped"):
             lines.append(f"Search Console: {_plural(inspection['skipped'], 'URL quedó', 'URL quedaron')} "
                          "sin inspeccionar por el límite de 20.")

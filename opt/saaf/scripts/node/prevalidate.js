@@ -14,9 +14,13 @@
 // red, timeout, Location ausente o inválido) no impide la captura, como antes de seguirlos: devuelve ok con
 // finalUrl en la última URL validada, warning con el motivo, y Chromium sigue desde startUrl. Con warning,
 // finalUrl no es el destino del servidor: scraper.js no lo informa como prevalidated_url.
+// Un fallo de red o TLS (corte de la negociación, reset) se repite antes de darlo por bueno (network_retry.js).
+// Si aun así falla, {ok: false, reason, network: true}: scraper.js puede probar con Chromium validando cada
+// navegación (navigation_guard.js).
 import http from "http";
 import https from "https";
 import { URL } from "url";
+import { withNetworkRetry } from "./network_retry.js";
 
 const REDIRECTS = [301, 302, 303, 307, 308];
 
@@ -77,7 +81,7 @@ export function storeCookies(jar, url, setCookie) {
     }
 }
 
-function request(url, cookie, timeoutMs, userAgent) {
+function request(url, cookie, timeoutMs, userAgent, tls = null) {
     return new Promise((resolve) => {
         const client = new URL(url).protocol === "https:" ? https : http;
         const headers = { "User-Agent": userAgent };
@@ -89,11 +93,13 @@ function request(url, cookie, timeoutMs, userAgent) {
             rejectUnauthorized: false,
             timeout: timeoutMs,
             headers,
+            // Solo en el reintento tras un fallo de TLS (network_retry.TLS12); si no, los valores de Node.
+            ...(tls || {}),
         }, (res) => {
             resolve({ status: res.statusCode, location: res.headers.location, setCookie: res.headers["set-cookie"] });
             req.destroy();
         });
-        req.on("error", (err) => resolve({ error: err.message }));
+        req.on("error", (err) => resolve({ error: err.message, code: err.code }));
         req.on("timeout", () => req.destroy(new Error(`Timeout despues de ${timeoutMs}ms`)));
     });
 }
@@ -103,6 +109,7 @@ export async function preValidateRedirects(startUrl, {
     timeoutMs = 10000,
     validate,
     userAgent = "SAAF-PreValidate/6.7.14",
+    retry = {},  // opciones de withNetworkRetry (las pruebas acortan la pausa)
 } = {}) {
     let currentUrl = startUrl;
     let redirectCount = 0;
@@ -120,8 +127,11 @@ export async function preValidateRedirects(startUrl, {
         if (visited.has(key)) return fail("Redireccion circular detectada");
         visited.add(key);
 
-        const res = await request(currentUrl, cookie, timeoutMs, userAgent);
-        if (res.error) return fail(`Error en pre-validacion: ${res.error}`);
+        const res = await withNetworkRetry((tls) => request(currentUrl, cookie, timeoutMs, userAgent, tls), retry);
+        if (res.error) {
+            const failure = fail(`Error en pre-validacion: ${res.error}`);
+            return !failure.ok && res.network ? { ...failure, network: true } : failure;
+        }
         if ((res.status === 307 || res.status === 308) && !startAt) {
             // Chromium empieza aquí sin cookies: las visitas anteriores, sin tarro, no son las suyas. El
             // contador de saltos sigue desde rawUrl, para no alargar la prevalidación.

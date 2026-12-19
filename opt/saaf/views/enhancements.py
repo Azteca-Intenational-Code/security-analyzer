@@ -26,6 +26,7 @@ from enhancements import config as cfgmod  # noqa: E402
 from enhancements import alerts_sync, distribution, history, pipeline, remediation, reporting, teams_browser  # noqa: E402
 from enhancements import front_page_links, review_report, secrets_store, store  # noqa: E402
 from enhancements import schedule as sched  # noqa: E402
+from enhancements import search_console as gsc  # noqa: E402
 from enhancements.wordpress import WPClient, WPError, looks_like_app_password  # noqa: E402
 from url_utils import get_host, host_matches  # noqa: E402
 from views import authorizations_bulk, data, ui  # noqa: E402
@@ -851,10 +852,17 @@ def _review_form(sid, review):
                 st.error("Escribe rutas del sitio que comiencen con /, por ejemplo /blog/.")
             elif cfgmod.normalize_review(fields)["timezone"] != (zone.strip() or "America/Bogota"):
                 st.error("La zona horaria debe ser un nombre IANA válido, por ejemplo America/Chicago.")
+            elif gsc.property_problem(gsc.normalize_property(prop)):
+                st.error(gsc.FORMAT_HINT)
             else:
                 cfgmod.set_site_config(sid, {"review": fields})
                 _flash("success", "Configuración del informe detallado guardada.")
                 st.rerun()
+    if review["search_property"]:
+        # Solo lectura (sites.get): comprueba credenciales del servidor y acceso a la propiedad guardada.
+        if st.button("Probar Search Console", key=f"enh_gsc_test_{sid}"):
+            res = gsc.probe(review["search_property"])
+            (st.success if res["ok"] else st.error)(_esc(res["message"]))
 
 
 def _teams_global_section(g, sites):

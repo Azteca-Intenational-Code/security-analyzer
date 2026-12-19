@@ -164,6 +164,43 @@ Cambio del 19-dic-2026, a petición del usuario. Solo cambia el mensaje de Teams
 
 Pruebas: `tests/test_teams_report.py`. Las aserciones de Teams de `tests/test_review_langgraph.py` se adaptaron al formato nuevo y comprueban el anterior con `_review_teams_lines_full`.
 
+### Cortes de la conexión segura (TLS) en la prevalidación
+
+Cambio del 19-dic-2026, a petición del usuario, tras el informe «No se pudo descargar ninguna página del sitio (Pre-validación fallida: Error en pre-validacion: write EPROTO …:SSL routines:ssl3_read_bytes:reason(1000)…)». Ese error es una alerta TLS fatal con el código 0 que el servidor del sitio (o un cortafuegos delante) envía en plena negociación, antes de cualquier petición HTTP: no depende del User-Agent. Se reproduce con un servidor local que responde al ClientHello con los bytes `15 03 01 00 02 02 00`. Antes, la prevalidación (`scripts/node/prevalidate.js`) fallaba, `scraper.js` devolvía el error sin abrir Chromium, cada URL se reintentaba 3 veces en menos de un segundo, la auditoría acababa en FAILED y además se marcaba el sitio como caído con su aviso.
+
+- `scripts/node/network_retry.js`: ante un corte rápido de red o TLS (EPROTO, ECONNRESET, alertas, errores `ERR_SSL_*`), la petición de la prevalidación se repite una vez tras `SAAF_PREVALIDATE_RETRY_MS` (2000 ms por defecto, máximo 10 000) y, si el fallo sigue siendo de TLS, otra vez forzando TLS 1.2. Un timeout o una conexión rechazada no se repiten. El resultado de un fallo de red o TLS lleva `network: true`. Un destino rechazado por la validación anti-SSRF nunca pasa por aquí ni lleva esa marca.
+- `scripts/node/navigation_guard.js`: con `network: true`, `scraper.js` abre Chromium desde la URL pedida con la interceptación de peticiones activa. Cada navegación del marco principal (redirecciones HTTP, JS y meta refresh) se valida con `validateUrlWithDns` antes de hacerse y se aborta si no está permitida; los recursos y los marcos internos siguen como sin respaldo. Si se bloqueó alguna navegación, la captura falla con «Redireccion a URL no permitida: …» y no se analiza la página de error de Chromium. Si Chromium también falla, el error lleva el motivo de la prevalidación: `net::ERR_… (pre-validación: …)`. El resultado añade la clave `prevalidation_fallback` (aditiva) y `prevalidated_url` queda en null, como tras un 307/308 incompleto. `SAAF_SCRAPER_TLS_FALLBACK=0` vuelve al comportamiento anterior sin desplegar.
+- `net_errors.py`: el error de la auditoría, el uptime y el aviso de caída dicen «El sitio rechazó la conexión segura desde el servidor de SAAF; puede seguir funcionando para los visitantes…», con el detalle técnico al final. Los demás errores no cambian.
+- `desplegar.sh` comprueba también `network_retry.js`, `navigation_guard.js`, `net_errors` y `enhancements.search_console`.
+
+Diagnóstico en el servidor, con el dominio del sitio: `dig +short SITIO` (comparar con la IP que resuelve otro equipo), `openssl s_client -connect SITIO:443 -servername SITIO -brief </dev/null` y lo mismo con `-tls1_2`. Si desde otra red funciona y desde el servidor no, lo probable es un bloqueo de la IP del servidor en el hosting.
+
+Pruebas: `scripts/node/network_retry.test.js` (servidor local con la alerta del informe y con cortes de conexión) y `scripts/node/navigation_guard.test.js` (Chrome real: redirección permitida, redirección y navegación por JS a un destino interno), `tests/test_net_errors.py`. Se ejecutó además `scraper.js` de punta a punta contra servidores locales con una copia que admite 127.0.0.1: un servidor que corta las dos peticiones de Node y luego responde se captura con Chromium (`prevalidation_fallback`), y uno que corta siempre devuelve `net::ERR_SSL_PROTOCOL_ERROR … (pre-validación: …)`.
+
+### Permisos de corrección por campaña: scripts de revisión y activación
+
+Cambio del 19-dic-2026, a petición del usuario. Los permisos viven en `enh_site_config` (JSON por campaña, fusionado con `SITE_DEFAULTS`): sin fila, WordPress está apagado, `auto_fix` apagado y `dry_run` encendido, así que la campaña no corrige nada. Las credenciales están en `secrets_store` (`wp_password:{id}`, `wp_agent_key:{id}`).
+
+- `scripts/python/permisos_campanas.py` (solo lectura): abre la BD con `mode=ro` y lista, campaña por campaña, el veredicto (Corrige sola, Solo simula, Pide autorización, Sin WordPress) con el mismo criterio que `remediation.get_client` y `remediation.decide`, si hay credenciales (sin mostrarlas), las acciones automáticas, la portada, los destinos probables, el umbral efectivo y las correcciones de los últimos días por estado. `--probar-wordpress` llama a `WPClient.test()` (solo GET) para saber si el usuario puede editar y enviar a la papelera. `--env config/saaf.env` toma de ese archivo solo `SAAF_DB_PATH`, `SAAF_SECRETS_PATH`, `SAAF_SECRET_KEY` y `SAAF_ENHANCEMENTS`. No usa `config.get_site_config`, que llama a `store.ensure_schema()` y puede escribir.
+- `scripts/python/activar_permisos.py`: ensayo por defecto; escribe solo con `--aplicar`. Enciende `auto_fix` y añade `remove_link` (y lo que pida `--permitir trash_post,replace_link`; nunca `remove_code`) a las acciones automáticas, sin quitar ninguna. No toca la simulación salvo con `--sin-simulacion` y `--campanas` (no con `--todas`), ni las campañas sin WordPress conectado, ni las que ya corrigen en real (como la 172). Antes de escribir hace una copia de la BD con la API de copia de SQLite (`saaf.antes-permisos-AAAAMMDD-HHMMSS.db`) y guarda `permisos-revertir-….json` junto a la BD; escribe en una transacción que se detiene si alguna campaña cambió desde la lectura, y relee lo escrito. `--revertir ARCHIVO [--aplicar]` restaura solo las campañas que siguen como las dejó el script.
+
+Pruebas: `tests/test_permisos_campanas.py` (la BD no cambia al listar, no aparecen secretos ni URL de WordPress, mismo criterio que `get_client`, ensayo, aplicación, copia, reversión y cambios concurrentes).
+
+### Search Console: propiedad, motivos y prueba
+
+Cambio del 19-dic-2026, a petición del usuario. `enhancements/search_console.py` reúne lo que usa `review_sources.inspect_google`:
+
+- La propiedad se guarda y se envía como la exige Google: `sc-domain:dominio` en minúsculas, o la URL con esquema y host en minúsculas terminada en «/». Antes una propiedad de prefijo sin la barra final fallaba en todas las URL. El formulario de **Informe detallado** no guarda una propiedad mal escrita y lo explica.
+- Solo se inspeccionan URL de la propiedad (dominio o subdominio para `sc-domain`, mismo prefijo para las de URL); las demás se cuentan en `outside` y el informe lo dice.
+- Cada rechazo guarda en la fila un motivo claro (`reason`): API sin habilitar, cuenta sin acceso a la propiedad, credenciales rechazadas, cuota, URL fuera de la propiedad o error de red. No se copia el texto de Google, que puede llevar números de proyecto. Un 401, 403 o 429 detiene la inspección y deja el motivo también en el resultado. Sin credenciales, el motivo dice que falta `GOOGLE_APPLICATION_CREDENTIALS`.
+- Botón **Probar Search Console** en el formulario, con una propiedad guardada: `search_console.probe()` hace una sola lectura (`sites.get`) y dice si hay acceso y con qué permiso.
+
+Configuración: proyecto de Google Cloud con la «Google Search Console API» habilitada; cuenta de servicio con clave JSON copiada al servidor fuera de Git y legible solo por el usuario de los servicios; el correo de la cuenta de servicio añadido como usuario (basta «restringido») en cada propiedad de Search Console; `GOOGLE_APPLICATION_CREDENTIALS=` con la ruta del JSON en `config/saaf.env`, y reiniciar los dos servicios; `google-auth` instalado en los dos venvs (`desplegar.sh preparar` avisa si falta); la propiedad exacta en **Campañas → Informe detallado**.
+
+Pruebas: `tests/test_search_console.py`, incluida la pantalla con AppTest (Streamlit 1.28.1 y 1.66.1).
+
+Resultado del 19-dic-2026 de estos tres cambios, con Python 3.12 (Streamlit 1.28.1) y 3.11 (Streamlit 1.66.1): cada suite Python da lo mismo que la rama base `e98c953`, y las tres nuevas pasan (33 casos). Los 12 fallos previos son los mismos tests en las dos versiones (10 en `test_review_langgraph.py` y 2 en `test_link_replace.py`, lectura del HTML con el `html.parser` de esos parches de Python); `test_fase1.py` sigue en 33 OK / 3 FAIL, `test_fase5_ui.py` en 47 OK / 0 FAIL y los escenarios `t_orch_*` más las cinco funciones de fase 5 en 125 OK / 2 FAIL (los mismos dos) con `SAAF_ENHANCEMENTS=0` y `=1`. Node: 16/16 con Chrome de Puppeteer 24.43.0 (8 nuevas).
+
 ### Enlaces rotos y sustitución por una página parecida
 
 Después de cada auditoría, `enhancements/link_check.py` comprueba los enlaces de todas las páginas cargadas, internos y externos, con el reporte versión 1 y con el 2. Se activa por campaña en **Campañas → Reportes → Comprobar enlaces rotos** (`quality.broken_links`, activado por defecto) y `SAAF_LINK_CHECK=0` lo apaga en todas.
@@ -924,6 +961,7 @@ Get-Content opt/saaf/config/saaf.env | ForEach-Object {
 | `ANTHROPIC_API_KEY` | Análisis Claude; si no está en el entorno, se lee de `opt/saaf/config/saaf.env` del checkout |
 | `SAAF_DASHBOARD_URL` | Enlace al dashboard en correos y Teams; las alertas base usan por defecto la IP del servidor original |
 | `SAAF_SERPAPI_KEY`, `GOOGLE_APPLICATION_CREDENTIALS` | Búsqueda en Google y Search Console del informe detallado; opcionales |
+| `SAAF_PREVALIDATE_RETRY_MS`, `SAAF_SCRAPER_TLS_FALLBACK` | Pausa antes de repetir la prevalidación tras un corte TLS (2000 ms) y respaldo con Chromium protegido (`0` lo apaga) |
 | `SAAF_LINK_CHECK`, `SAAF_LINK_CHECK_MAX`, `SAAF_LINK_CHECK_SECONDS` | Comprobación de enlaces rotos: `0` la apaga; destinos (400) y segundos (300) por auditoría |
 | `PUPPETEER_EXECUTABLE_PATH` | Chrome o Chromium del scraper |
 | `SAAF_SCRAPER_TIMEOUT`, `SAAF_SCRAPER_INNER_TIMEOUT_MS` | Límite por página en Python (50 s) y en Node (45 000 ms); el de Node debe ser menor |

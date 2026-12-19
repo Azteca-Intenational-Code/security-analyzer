@@ -427,28 +427,39 @@ def read_wordpress(site, config, session, progress, now):
 
 
 def inspect_google(urls, prop, progress, session=None):
+    # Propiedad normalizada y validada, URL de la propiedad y motivos claros: enhancements/search_console.py.
+    from enhancements import search_console as gsc
+
+    prop = gsc.normalize_property(prop)
     if not prop:
         return {"status": "not_configured", "results": []}
+    problem = gsc.property_problem(prop)
+    if problem:
+        return {"status": "unavailable", "property": prop, "reason": problem, "results": []}
+    # Google rechaza las URL que no pertenecen a la propiedad (por ejemplo, sin www en una de prefijo con www).
+    inside = [url for url in urls if gsc.in_property(url, prop)]
+    outside = len(urls) - len(inside)
+    if urls and not inside:
+        return {"status": "unavailable", "property": prop, "requested": len(urls), "results": [], "outside": outside,
+                "reason": "Ninguna de las URL revisadas pertenece a la propiedad: revisa que sea la del sitio"}
     try:
-        from google.auth import default
         from google.auth.exceptions import GoogleAuthError
-        from google.auth.transport.requests import AuthorizedSession
     except ImportError:
         return {"status": "unavailable", "property": prop, "reason": "Dependencias de Google no instaladas", "results": []}
 
     owned = session is None
     if owned:
-        try:
-            credentials, _ = default(scopes=[SEARCH_CONSOLE_SCOPE])
-            session = AuthorizedSession(credentials)
-        except (GoogleAuthError, OSError, ValueError):
-            return {"status": "unavailable", "property": prop, "reason": "Credenciales de Google no disponibles", "results": []}
+        session, reason = gsc.authorized_session()
+        if session is None:
+            return {"status": "unavailable", "property": prop, "reason": reason.rstrip("."), "results": []}
     results = []
+    stopped = None
     try:
-        for url in urls[:INSPECTION_LIMIT]:
+        for url in inside[:INSPECTION_LIMIT]:
             progress("Consultando índice de Google")
             row = {"url": url, "at": now_iso(), "status": "unavailable", "http": None}
             results.append(row)
+            response = None
             try:
                 response = session.post(
                     SEARCH_CONSOLE_URL, json={"inspectionUrl": url, "siteUrl": prop, "languageCode": "es"},
@@ -460,17 +471,34 @@ def inspect_google(urls, prop, progress, session=None):
                 row.update(status="ok", coverage=data.get("coverageState"), verdict=data.get("verdict"),
                            last_crawl=data.get("lastCrawlTime"), indexing=data.get("indexingState"),
                            page_fetch=data.get("pageFetchState"), robots=data.get("robotsTxtState"))
-            except (GoogleAuthError, requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
-                pass
+            except GoogleAuthError as exc:
+                row["reason"] = gsc.credentials_reason(exc).rstrip(".")
+                stopped = row["reason"]
+            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+                if row["http"] is not None and row["http"] >= 400:
+                    try:
+                        payload = response.json()
+                    except (ValueError, AttributeError):
+                        payload = None
+                    row["reason"] = gsc.explain(row["http"], payload).rstrip(".")
+                elif row["http"] is None:
+                    row["reason"] = gsc.explain(None).rstrip(".")
             if row["http"] in (401, 403, 429):
+                stopped = row.get("reason")
+            if stopped:
                 break
     finally:
         if owned:
             session.close()
     ok = sum(row["status"] == "ok" for row in results)
-    status = "ok" if ok and ok == min(len(urls), INSPECTION_LIMIT) else ("partial" if ok else "unavailable")
-    return {"status": status, "property": prop, "requested": len(urls), "results": results,
-            "skipped": max(0, len(urls) - INSPECTION_LIMIT)}
+    status = "ok" if ok and ok == min(len(inside), INSPECTION_LIMIT) else ("partial" if ok else "unavailable")
+    out = {"status": status, "property": prop, "requested": len(urls), "results": results,
+           "skipped": max(0, len(inside) - INSPECTION_LIMIT)}
+    if outside:
+        out["outside"] = outside
+    if stopped:
+        out["reason"] = stopped
+    return out
 
 
 def _search_terms(terms, watch_paths):

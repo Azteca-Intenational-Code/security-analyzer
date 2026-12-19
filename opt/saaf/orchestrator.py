@@ -51,6 +51,9 @@ import tempfile
 sys.path.insert(0, str(_BASE))
 sys.path.insert(0, str(_BASE / "scripts" / "python"))
 
+# Texto claro cuando el sitio corta la conexión segura del servidor de SAAF (net_errors.py).
+from net_errors import describe as describe_fetch_error  # noqa: E402
+
 try:
     from config_loader import (
         load_sites_from_csv,
@@ -804,13 +807,14 @@ def audit_site(
             add_uptime(site_id, is_up=True, status_code=status_code, response_time_ms=response_time)
             logger.info("  Uptime: UP (status=%s, time=%sms)", status_code, response_time)
         else:
+            down_reason = describe_fetch_error(homepage_result.get("error") or "Sin respuesta")
             add_uptime(
                 site_id, is_up=False, status_code=status_code,
-                error_msg=homepage_result.get("error") or "Sin respuesta",
+                error_msg=down_reason,
             )
             logger.warning("  Uptime: CAIDO — %s", homepage_result.get("error"))
             try:
-                send_site_down_alert(site, homepage_result.get("error"))
+                send_site_down_alert(site, down_reason)
             except Exception as e:
                 run.warn(f"No se pudo enviar la alerta de sitio caído: {e}")
 
@@ -836,7 +840,7 @@ def audit_site(
         failed_pages = [r for r in html_results if r.get("error") or not r.get("html")]
         if len(failed_pages) == len(html_results):
             failed = failed_pages[0] if failed_pages else homepage_result
-            first = (failed.get("error") or "sin contenido")[:160]
+            first = describe_fetch_error((failed.get("error") or "sin contenido")[:160])
             raise AuditError(
                 f"No se pudo descargar ninguna página del sitio ({first}).", "connection"
             )

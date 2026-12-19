@@ -261,6 +261,12 @@ def _review_paths(value, limit):
             and "\\" not in p and not any(ord(ch) < 32 for ch in p)]
 
 
+def _search_property(value):
+    from .search_console import normalize_property
+
+    return normalize_property(str(value or "")[:400])
+
+
 def normalize_review(value):
     defaults = SITE_DEFAULTS["review"]
     review = value if isinstance(value, dict) else {}
@@ -283,7 +289,8 @@ def normalize_review(value):
         "attempts": _clamp_int(review.get("attempts"), 2, 5, defaults["attempts"]),
         "watch_attempts": _clamp_int(review.get("watch_attempts"), 1, 5, defaults["watch_attempts"]),
         "timezone": zone,
-        "search_property": str(review.get("search_property") or "").strip()[:400],
+        # Forma que exige Google (sc-domain en minúsculas, URL terminada en «/»): enhancements/search_console.py.
+        "search_property": _search_property(review.get("search_property")),
         "google_terms": _lines(review.get("google_terms"), 12),
     }
 
