@@ -1865,7 +1865,7 @@ def audit_actions(site_id: int, audit_id: int, limit: int = 50) -> list:
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT action, status, mode, target_url, resource_url, message, prev_status, written_sha256, wp_rest_base, wp_id,
-                      replacement_url, CASE WHEN backup IS NULL OR backup='' THEN NULL ELSE 1 END AS backup
+                      replacement_url, confidence, CASE WHEN backup IS NULL OR backup='' THEN NULL ELSE 1 END AS backup
                  FROM enh_remediations WHERE site_id=? AND audit_id=?
                 ORDER BY CASE action WHEN 'replace_link' THEN 1 ELSE 0 END, id LIMIT ?""",
             (site_id, audit_id, limit)).fetchall()
@@ -1873,7 +1873,7 @@ def audit_actions(site_id: int, audit_id: int, limit: int = 50) -> list:
     # y no escribió nada.
     return [{"action": r["action"], "status": r["status"], "mode": r["mode"], "page": page_path(r["target_url"]),
              "resource": r["resource_url"] or "", "replacement": r["replacement_url"],
-             "message": (r["message"] or "")[:300], "revertible": revertible(r),
+             "message": (r["message"] or "")[:300], "revertible": revertible(r), "confidence": r["confidence"],
              "verified_render": bool(r["written_sha256"]) and r["status"] == APPLIED,
              **({"elementor_document": r["wp_id"]} if r["wp_rest_base"] == ELEMENTOR_STORAGE else {}),
              "noop": r["status"] == APPLIED and (r["prev_status"] or "") == "trash"}

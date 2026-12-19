@@ -142,6 +142,28 @@ Cambio del 19-dic-2026. Las campañas con programación propia a la misma hora s
 
 Pruebas: `tests/test_teams_queue.py`, que también reproduce el fallo anterior con el bloqueo real del perfil.
 
+### Autorizar o rechazar en grupo
+
+Cambio del 19-dic-2026, a petición del usuario. En **Auditoría IA → Autorizaciones** cada solicitud pendiente tiene una casilla. Arriba hay filtros por campaña, dominio del enlace o recurso, acción y severidad, «Seleccionar todas» (sobre lo filtrado) y los botones **Autorizar selección** y **Rechazar selección**, que piden confirmación con un resumen por campaña y acción.
+
+- `views/authorizations_bulk.py` dibuja los filtros, la selección, la confirmación y el resultado; la tarjeta de cada solicitud y sus botones individuales siguen en `views/enhancements.py` (`_pending_card`). La lista se pagina de 25 en 25 y llega hasta 1000 pendientes (antes, 200 sin paginar). Los filtros usan como opciones los textos que se muestran, sin `format_func`: AppTest de Streamlit 1.28 no vuelve a ejecutar una pantalla tras un clic si un filtro lo usa.
+- `enhancements/authorization_batch.py` decide cada solicitud con `remediation.authorize()` o `remediation.reject()`, una detrás de otra y en el orden de la lista. Se conservan por solicitud el bloqueo de páginas de otro dominio, el sustituto que vio la persona (se guarda al seleccionar), la protección de la portada, la verificación con Chromium y la copia para revertir. Una que falla no detiene las demás; la que ya no está pendiente no se toca. `decided_by` queda como `dashboard (en grupo)`.
+- Al autorizar, quedan fuera las campañas en simulación (`wp.dry_run`), también si pasan a simulación después de confirmar: el botón de una tarjeta edita WordPress de verdad aunque la campaña esté en simulación, y su tarjeta lo avisa. Como mucho `MAX_AUTHORIZE` (20) por lote, porque cada una lee la página dos veces con Chromium; las demás siguen seleccionadas. Rechazar no tiene tope e incluye las campañas en simulación.
+- La severidad sale del último hallazgo con la misma huella (`enh_findings`), porque `enh_remediations` no la guarda.
+
+Pruebas: `tests/test_authorization_batch.py`, con Streamlit 1.28.1 y 1.66.1.
+
+### Reporte de Teams ordenado
+
+Cambio del 19-dic-2026, a petición del usuario. Solo cambia el mensaje de Teams del informe detallado (versión 2); el correo, el dashboard y los reportes versión 1 siguen igual.
+
+- `enhancements/teams_report.py` arma el mensaje: cabecera con el veredicto y la campaña, la frase del veredicto sin repetir el icono, y bloques de acciones: **Esperan tu autorización** (un mismo enlace en varias páginas va en una línea, con la confianza más alta), **Ya corregido**, **No se pudo**, **Simulado** y **Otras acciones**, cada uno con su total (el mayor entre la lista guardada y los contadores del motor). Después, la cobertura en una línea, los detalles menores en una frase (`review_report.details_summary`) y el detalle narrativo: «Qué revisé», cambios, fuentes y los enlaces que se repiten en varias páginas. La lista completa de detalles menores y el detalle técnico ya no van a Teams: siguen en el correo y en el dashboard.
+- Una campaña limpia y sin acciones queda en la cabecera, la frase, la cobertura y, si hay, los detalles menores.
+- `remediation.audit_actions` añade la clave `confidence`; los reportes anteriores no la tienen y la línea sale sin ella.
+- `reporting._review_teams_lines` usa este módulo. Con `SAAF_TEAMS_FORMAT=completo` en el entorno, o si el módulo falla, envía el formato anterior (`reporting._review_teams_lines_full`). `teams_messages` sigue repartiendo en partes numeradas.
+
+Pruebas: `tests/test_teams_report.py`. Las aserciones de Teams de `tests/test_review_langgraph.py` se adaptaron al formato nuevo y comprueban el anterior con `_review_teams_lines_full`.
+
 ### Enlaces rotos y sustitución por una página parecida
 
 Después de cada auditoría, `enhancements/link_check.py` comprueba los enlaces de todas las páginas cargadas, internos y externos, con el reporte versión 1 y con el 2. Se activa por campaña en **Campañas → Reportes → Comprobar enlaces rotos** (`quality.broken_links`, activado por defecto) y `SAAF_LINK_CHECK=0` lo apaga en todas.

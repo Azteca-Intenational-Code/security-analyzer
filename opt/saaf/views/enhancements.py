@@ -28,7 +28,7 @@ from enhancements import front_page_links, review_report, secrets_store, store  
 from enhancements import schedule as sched  # noqa: E402
 from enhancements.wordpress import WPClient, WPError, looks_like_app_password  # noqa: E402
 from url_utils import get_host, host_matches  # noqa: E402
-from views import data, ui  # noqa: E402
+from views import authorizations_bulk, data, ui  # noqa: E402
 
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
 
@@ -376,34 +376,50 @@ def _applied_list(rows) -> list:
     return security + links
 
 
+def _pending_card(r):
+    """Tarjeta de una solicitud pendiente, con sus botones. La casilla de la selección en grupo y el recuadro los
+    pone views/authorizations_bulk.py."""
+    label = cfgmod.ACTIONS.get(r["action"], {}).get("label", r["action"])
+    st.markdown(f"**{_esc(r['site_name'])}** — {label}  \n"
+                f"Página: `{_span(_target(r['target_url'], r.get('site_url')))}`"
+                + (f"  \nRecurso: `{_span(_defang_urls(r['resource_url']))}`"
+                   if r["resource_url"] else "")
+                + (f"  \nSustituir por: `{_span(_target(r['replacement_url'], r.get('site_url')))}`"
+                   if r.get("replacement_url") else ""))
+    severity = ui.SEV_LABEL.get(r.get("severity") or "")
+    st.caption(f"Confianza {r['confidence']}% (umbral {r['threshold']}%)"
+               + (f" · severidad {severity.lower()}" if severity else "")
+               + f" · {_esc(_defang_urls(r['message']))}")
+    if r.get("simulated"):
+        st.caption("La campaña está en simulación: «Autorizar» en esta tarjeta edita WordPress de verdad. "
+                   "La autorización en grupo no la incluye.")
+    c1, c2, _ = st.columns([1, 1, 3])
+    if c1.button("Autorizar", type="primary", key=f"enh_auth_{r['id']}_{_shown_key(r)}"):
+        # Con el sustituto que se mostró: si una auditoría posterior lo cambió, no se aplica otro.
+        res = (remediation.authorize(r["id"], expected_replacement=r["replacement_url"])
+               if r.get("replacement_url") else remediation.authorize(r["id"]))
+        _flash("success" if res["ok"] else "error", res["message"])
+        st.rerun()
+    if c2.button("Rechazar", key=f"enh_rej_{r['id']}_{_shown_key(r)}"):
+        res = remediation.reject(r["id"])
+        _flash("success" if res["ok"] else "error", res["message"])
+        st.rerun()
+
+
+def _bulk_text(r) -> dict:
+    """Textos de una solicitud o de un resultado para la tabla del lote, con las URL desarmadas como en la tarjeta."""
+    return {"site": str(r.get("site_name") or ""),
+            "action": cfgmod.ACTIONS.get(r.get("action"), {}).get("label", r.get("action") or ""),
+            "page": _target(r.get("target_url"), r.get("site_url")),
+            "message": _defang_urls(r.get("message"))}
+
+
 def _tab_authorizations():
     st.caption("La confianza de la IA y el permiso para actuar son cosas distintas: aquí aparece todo lo que el "
-               "sistema NO se atreve a corregir solo. Nada se modifica en WordPress hasta que lo autorices.")
-    # Las de seguridad primero: las sustituciones de enlaces rotos no las desplazan del límite de la lista.
-    pend = remediation.list_remediations(statuses=[remediation.PENDING], security_first=True)
-    if not pend:
-        st.success("No hay correcciones pendientes de autorización.")
-    for r in pend:
-        label = cfgmod.ACTIONS.get(r["action"], {}).get("label", r["action"])
-        with _box():
-            st.markdown(f"**{_esc(r['site_name'])}** — {label}  \n"
-                        f"Página: `{_span(_target(r['target_url'], r.get('site_url')))}`"
-                        + (f"  \nRecurso: `{_span(_defang_urls(r['resource_url']))}`"
-                           if r["resource_url"] else "")
-                        + (f"  \nSustituir por: `{_span(_target(r['replacement_url'], r.get('site_url')))}`"
-                           if r.get("replacement_url") else ""))
-            st.caption(f"Confianza {r['confidence']}% (umbral {r['threshold']}%) · {_esc(_defang_urls(r['message']))}")
-            c1, c2, _ = st.columns([1, 1, 3])
-            if c1.button("Autorizar", type="primary", key=f"enh_auth_{r['id']}_{_shown_key(r)}"):
-                # Con el sustituto que se mostró: si una auditoría posterior lo cambió, no se aplica otro.
-                res = (remediation.authorize(r["id"], expected_replacement=r["replacement_url"])
-                       if r.get("replacement_url") else remediation.authorize(r["id"]))
-                _flash("success" if res["ok"] else "error", res["message"])
-                st.rerun()
-            if c2.button("Rechazar", key=f"enh_rej_{r['id']}_{_shown_key(r)}"):
-                res = remediation.reject(r["id"])
-                _flash("success" if res["ok"] else "error", res["message"])
-                st.rerun()
+               "sistema NO se atreve a corregir solo. Nada se modifica en WordPress hasta que lo autorices. "
+               "Marca varias solicitudes para autorizarlas o rechazarlas de una vez.")
+    # Las de seguridad primero: las sustituciones de enlaces rotos no las desplazan de la lista.
+    authorizations_bulk.render(_pending_card, _bulk_text)
 
     st.markdown("#### Correcciones aplicadas (se pueden revertir)")
     done = _applied_list(remediation.list_remediations(

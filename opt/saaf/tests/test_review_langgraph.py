@@ -360,8 +360,12 @@ def test_example_coverage_diff_and_channels(monkeypatch, test_db):
     assert "#16A34A" in html.split(VERDICT)[0]
 
     teams = reporting.teams_lines(report)
+    # Teams (19-dic-2026): una campaña limpia y sin acciones va en pocas líneas; el detalle sigue en el correo.
+    assert teams[0] == "✅ Fences test · Sitio limpio" and teams[3] == VERDICT.removeprefix("✅ Sitio limpio. ")
+    assert len(teams) <= 6 and "QUÉ REVISÉ" not in teams and "DETALLE TÉCNICO" not in teams
+    # El formato anterior (SAAF_TEAMS_FORMAT=completo): todas las líneas de cada sección y el detalle técnico.
+    teams = reporting._review_teams_lines_full(report)
     assert teams[3] == VERDICT
-    # El informe completo: todas las líneas de cada sección del correo, y el detalle técnico.
     for title, lines in review_report.sections(report["facts"], reporting._teams_resource):
         if lines:
             at = teams.index(title.upper())
@@ -4108,7 +4112,7 @@ def test_old_version_1_snapshot_and_report_render_without_errors(monkeypatch, te
                 "y 1 post.") in text
         assert "- Es la primera revisión comparable; guardé la referencia para la siguiente." in text
         assert "Detalle técnico" in reporting.render_html(report)
-        assert reporting.teams_lines(report)[3] == VERDICT
+        assert reporting.teams_lines(report)[3] == VERDICT.removeprefix("✅ Sitio limpio. ")
         assert reporting.subject(report) == "✅ campaign.example.test: Sitio limpio · revisión del 5 de diciembre de 2026"
 
     sid = db.upsert_site("Fences test", BASE)
@@ -4136,9 +4140,13 @@ def test_teams_and_subject_v2_never_cut_the_verdict_or_the_actions(monkeypatch):
     verdict = review_report.verdict(report["facts"])["sentence"]
     assert reporting.subject(report) == "🟠 campaign.example.test: Requiere revisión · revisión del 5 de diciembre de 2026"
     lines = reporting.teams_lines(report)
-    assert lines[:4] == ["SAAF Pro — Fences test",
-                         f"Auditoría #9 · {reporting._when(report['facts'])} (hora de Colombia)", "", verdict]
-    assert lines.index("QUÉ REVISÉ") == 5
+    assert lines[:4] == ["🟠 Fences test · Requiere revisión",
+                         f"Auditoría #9 · {reporting._when(report['facts'])} (hora de Colombia)", "",
+                         verdict.removeprefix("🟠 Requiere revisión. ").replace(" (ver «Acciones en WordPress»)",
+                                                                              " (ver abajo)")]
+    # Lo hecho y lo que pide una decisión van antes que el detalle; el detalle técnico ya no va a Teams.
+    assert lines.index("✅ YA CORREGIDO (1)") < lines.index("DETALLE") < lines.index("QUÉ REVISÉ")
+    assert "DETALLE TÉCNICO" not in lines and "ACCIONES EN WORDPRESS" not in lines
     assert any(review_report.signal_lines(report["facts"], reporting.defang)[0] in line for line in lines)
     assert "• Moví a la papelera /spam/ (aplicada). Se puede deshacer desde SAAF → Autorizaciones." in lines
     assert reporting.teams_messages(report) == [lines]  # cabe en un mensaje: sin numerar
@@ -4147,7 +4155,7 @@ def test_teams_and_subject_v2_never_cut_the_verdict_or_the_actions(monkeypatch):
     monkeypatch.setattr(reporting, "TEAMS_PART_CHARS", 700)
     parts = reporting.teams_messages(report)
     assert len(parts) > 1
-    assert parts[0][0] == f"SAAF Pro — Fences test (parte 1 de {len(parts)})"
+    assert parts[0][0] == f"🟠 Fences test · Requiere revisión (parte 1 de {len(parts)})"
     assert all(part[0] == f"SAAF Pro — Fences test · Auditoría #9 (parte {n} de {len(parts)})"
                for n, part in enumerate(parts[1:], 2))
     sent = "".join("".join(part[1:] if n == 0 else part[2:]) for n, part in enumerate(parts))
@@ -4400,10 +4408,16 @@ def test_teams_keeps_verdict_and_actions_with_many_long_resources(monkeypatch):
     parts = reporting.teams_messages(report)
     sent = [teams_browser.prepare_lines(part, "ref") for part in parts]
     everything = "\n".join(line for message in sent for line in message)
-    assert review_report.verdict(report["facts"])["sentence"] in sent[0]
+    verdict = review_report.verdict(report["facts"])
+    assert verdict["sentence"].removeprefix(f"{verdict['icon']} {verdict['title']}. ").replace(
+        " (ver «Acciones en WordPress»)", " (ver abajo)") in sent[0]
     assert "(reporte recortado" not in everything and "(informe recortado" not in everything
     assert all(sum(len(line) + 1 for line in message) <= teams_browser.MAX_CHARS for message in sent)
-    assert "más en SAAF → Autorizaciones." in everything and "Las correcciones requieren tu autorización." in everything
+    # El mismo enlace en 16 páginas va en una línea, y lo fallido en su propio bloque.
+    assert "⏳ ESPERAN TU AUTORIZACIÓN (16)" in sent[0] and "❌ NO SE PUDO (1)" in sent[0]
+    assert sum("Quitar el enlace a hxxps://casino[.]example[.]invalid/" in line for line in sent[0]) == 1
+    assert "en 16 páginas: /p-0/, /p-1/, /p-2/ y 13 más" in everything
+    assert "Las correcciones requieren tu autorización." in everything
 
 
 def test_failed_audit_with_signals_shows_them_in_the_headline():
@@ -4617,10 +4631,14 @@ def test_internal_targets_are_checked_before_the_analysis(monkeypatch, test_db):
     assert mismatch in details and details.index("- Enlace roto:") < details.index(mismatch)
     assert "https://casino.example.invalid" not in text
     teams = reporting.teams_lines(report)
-    # Teams lleva los mismos detalles que el correo.
+    # Teams lleva la señal de seguridad entera; los detalles menores, resumidos (la lista sigue en el correo).
     assert "• /: el enlace a /promo/ redirige fuera del sitio a hxxps://casino[.]example[.]invalid/promo (Casino y apuestas)." in teams
-    assert mismatch.strip(" ◦") in [line.strip(" ◦") for line in teams]
-    assert "• No pude comprobar 1 destino enlazado (/members/: HTTP 403); no es concluyente." in teams
+    summary = review_report.details_summary(report["facts"]["review"], reporting._teams_resource)
+    assert teams[teams.index("🧹 DETALLES MENORES (no son malware)") + 1] == "• " + summary[:1].upper() + summary[1:]
+    assert mismatch.strip(" ◦") not in [line.strip(" ◦") for line in teams]
+    full = reporting._review_teams_lines_full(report)
+    assert mismatch.strip(" ◦") in [line.strip(" ◦") for line in full]
+    assert "• No pude comprobar 1 destino enlazado (/members/: HTTP 403); no es concluyente." in full
 
 
 def test_link_targets_and_the_bounded_check():
@@ -5063,7 +5081,7 @@ def test_base_analyzer_alerts_are_explained_with_the_host_disarmed():
     assert checked.index(line) == google - 1
     # Teams: la alerta va una vez, dentro de «Qué revisé».
     teams = reporting.teams_lines(report)
-    assert teams[3] == result["sentence"] and teams[4:6] == ["", "QUÉ REVISÉ"]
+    assert teams[3] == result["sentence"].removeprefix("🟠 Requiere revisión. ") and "QUÉ REVISÉ" in teams
     assert teams.count("• " + line) == 1
     assert "youtube.com" not in "\n".join(teams)
 
@@ -5235,7 +5253,9 @@ def test_first_review_without_changes_in_the_window_gives_local_and_utc_time():
         # H-10: sin consultar /wp-json/wp/v2/users, la línea dice solo lo que muestra el índice.
         "Autores: el índice no publica sitemap de autores, así que no tengo una lista de autores con la que comparar."]
     assert not any(line.startswith("Últimas 24 horas") for line in changes)
-    teams = reporting.teams_lines(report)
+    # Teams: limpia y sin acciones, va en pocas líneas; los cambios siguen en el correo y en el formato completo.
+    assert "CAMBIOS RECIENTES" not in reporting.teams_lines(report)
+    teams = reporting._review_teams_lines_full(report)
     assert teams[teams.index("CAMBIOS RECIENTES") + 2] == "• " + changes[1]
     sources = dict(sections)["Fuentes"]
     assert "WP REST API (posts por fecha de modificación) · consultado · 0 en la ventana" in sources
@@ -5637,7 +5657,10 @@ def test_detailed_report_puts_broken_links_in_minor_details_and_the_replacement_
             in actions)
     # Sin repetirlo en el detalle técnico: el informe v2 lo dice una vez.
     assert "ENLACES ROTOS" not in text and "gone.example.net" not in reporting.render_html(report)
-    assert "/old-fence-repair/ (HTTP 404)" in "\n".join(reporting.teams_lines(report))
+    teams = reporting.teams_lines(report)
+    assert "• Sustituir el enlace roto a /old-fence-repair/ por /fence-repair/ en /a/" in teams
+    assert "• 2 enlaces rotos." in teams
+    assert "/old-fence-repair/ (HTTP 404)" in "\n".join(reporting._review_teams_lines_full(report))
 
 
 def test_the_audit_checks_every_page_link_and_proposes_a_replacement(test_db, monkeypatch):

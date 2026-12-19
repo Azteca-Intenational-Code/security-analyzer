@@ -946,6 +946,24 @@ def _teams_resource(url) -> str:
 
 
 def _review_teams_lines(report: dict) -> list:
+    """El informe v2 para Teams, ordenado por lo que pide una decisión (enhancements/teams_report.py). Con
+    SAAF_TEAMS_FORMAT=completo, o si ese módulo falla, el formato anterior: el informe completo con el detalle
+    técnico."""
+    if os.environ.get("SAAF_TEAMS_FORMAT", "").strip().lower() != "completo":
+        try:
+            from . import teams_report
+            f = report["facts"]
+            dash = os.environ.get("SAAF_DASHBOARD_URL", "")
+            return teams_report.lines(f, _when_label(f), _teams_resource,
+                                      "Dashboard: " + defang(dash) if dash.startswith(("http://", "https://")) else None)
+        except Exception as e:  # noqa: BLE001 - un fallo del formato nuevo no deja la campaña sin reporte
+            from .log import get_logger
+            get_logger().warning("Formato ordenado de Teams no disponible (%s); se envía el completo",
+                                 e.__class__.__name__)
+    return _review_teams_lines_full(report)
+
+
+def _review_teams_lines_full(report: dict) -> list:
     """El informe v2 completo para Teams: las mismas secciones y el mismo detalle técnico que el correo."""
     f = report["facts"]
     L = [f"SAAF Pro — {f['site']['name']}", f"Auditoría #{f['audit']['id']} · {_when_label(f)}", "",
