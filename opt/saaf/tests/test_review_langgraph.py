@@ -338,7 +338,8 @@ def test_example_coverage_diff_and_channels(monkeypatch, test_db):
     assert review["unreachable"][0]["url"] == BASE + "/post-03/" and review["unreachable"][0]["attempts"] == 5
     assert [entry["page"] for entry in review["editorial_pages"]] == [BASE + "/budget-planning/"]
     assert report["facts"]["remediation"]["actions"] == []
-    assert report["facts"]["remediation"]["wp"] == {"enabled": False, "auto_fix": False, "dry_run": True}
+    assert report["facts"]["remediation"]["wp"] == {"enabled": False, "auto_fix": False, "dry_run": True,
+                                                    "auto_fix_probable_links": True}
     verdict = review_report.verdict(report["facts"])
     assert (verdict["level"], verdict["icon"], verdict["title"]) == ("clean", "✅", "Sitio limpio")
     assert verdict["sentence"] == VERDICT and verdict["date_words"] == "5 de diciembre de 2026"
@@ -360,14 +361,15 @@ def test_example_coverage_diff_and_channels(monkeypatch, test_db):
 
     teams = reporting.teams_lines(report)
     assert teams[3] == VERDICT
-    checked = teams.index("Qué revisé")
-    assert teams[checked + 1:checked + 5] == ["• " + line[2:] for line in MODEL_TEXT[1:5]] and teams[checked + 5] == ""
-    assert "• " + MODEL_TEXT[12][2:] in teams
-    # Los detalles en una frase, ordenados por tipo y con su página (PR-08).
-    assert ("Detalles menores (no son malware): 3 enlaces vacíos a un destino de ejemplo, un enlace cuyo texto no "
-            "coincide con su destino y un texto que no coincide con su título en /budget-planning/.") in teams
-    assert "Acciones en WordPress: No modifiqué nada en el sitio. WordPress no está conectado a SAAF." in teams
-    assert teams[-1].startswith("El informe completo está en el dashboard")
+    # El informe completo: todas las líneas de cada sección del correo, y el detalle técnico.
+    for title, lines in review_report.sections(report["facts"], reporting._teams_resource):
+        if lines:
+            at = teams.index(title.upper())
+            shown = [line.lstrip(" ◦•") for line in teams[at + 1:at + 1 + len(lines)]]
+            assert shown == [line.lstrip(" ◦•") for line in lines], title
+    assert "FUENTES" in teams and teams.index("DETALLE TÉCNICO") > teams.index("FUENTES")
+    assert any(line.strip().startswith("Alertas detectadas:") for line in teams)
+    assert not any(line.startswith("----") or line.startswith("====") for line in teams)
     assert reporting.subject(report) == "✅ campaign.example.test: Sitio limpio · revisión del 5 de diciembre de 2026"
     assert reporting.status_heading(report["facts"]) == "✅ Sitio limpio"
 
@@ -725,9 +727,14 @@ def test_probable_links_in_posts_require_two_indicators_and_campaign_permission(
     assert probable["probable_destination"] and not probable["confirmed_destination"]
     assert rem.decide(probable, cfg, glob, 70, 0)["mode"] == "auto"
     assert rem.action_for(probable) == "remove_link"
-    assert rem.decide({**probable, "remediation_attempts": 2}, cfg, glob, 70, 0)["mode"] == "authorization"
+    # Por encima del umbral, un intento anterior sin éxito no pide autorización; lo que una persona revirtió, sí.
+    assert rem.decide({**probable, "remediation_attempts": 5}, cfg, glob, 70, 0)["mode"] == "auto"
+    assert rem.decide({**probable, "reverted": True}, cfg, glob, 70, 0)["mode"] == "authorization"
+    assert rem.decide({**probable, "ai_legit_vote": True}, cfg, glob, 70, 0)["mode"] == "authorization"
     assert rem.decide(classify("https://example.porn/about/"), cfg, glob, 70, 0)["mode"] == "authorization"
-    assert rem.decide(classify("https://example.invalid/casino/"), cfg, glob, 70, 0)["mode"] == "authorization"
+    # Un enlace oculto con un término fuerte de spam en su dirección se retira solo.
+    assert rem.decide(classify("https://example.invalid/casino/"), cfg, glob, 70, 0)["mode"] == "auto"
+    assert rem.decide(classify("https://www.gaming.example.gov/casino/"), cfg, glob, 70, 0)["mode"] == "authorization"
     cfg["ai"] = {"trusted_services": ["public-site.porn"]}
     assert rem.decide(probable, cfg, glob, 70, 0)["mode"] == "authorization"
     cfg["ai"] = {}
@@ -2595,6 +2602,21 @@ def _hrefs(raw):
     return re.findall(r'href="([^"]+)"', raw)
 
 
+def test_the_audit_removes_a_visible_betting_link_with_its_text(monkeypatch, test_db):
+    """Un enlace visible a un sitio de apuestas, que el núcleo no marca, se retira en la misma auditoría."""
+    from enhancements import remediation as rem
+
+    raw = '<p>Servicios</p><p><a href="https://1xbet.pe/es/promotions/">1xBet – tu opción de apuestas</a></p>'
+    pages = {"/blog/": {"raw": raw}, "/otra/": {"raw": '<p><a href="https://www.example.org/guia/">Guía</a></p>'}}
+    sid, wp, audit = _pages_harness(monkeypatch, "Enlace visible", pages)
+    rows = audit(True)
+    assert [(row["status"], row["resource_url"]) for row in rows] == [
+        (rem.APPLIED, "https://1xbet.pe/es/promotions/")], rows
+    assert pages["/blog/"]["raw"] == "<p>Servicios</p><p></p>" and wp.writes == ["/blog/"]
+    assert "Guía" in pages["/otra/"]["raw"]
+    assert audit(True) == []
+
+
 @pytest.mark.parametrize("kind", ["rejected_theme_token", "partner_token"])
 def test_a_link_with_a_token_per_load_does_not_leave_the_removal_unverified(monkeypatch, test_db, kind):
     """La verificación compara los demás enlaces de la página sin los valores de su query: un enlace con un token
@@ -4116,23 +4138,21 @@ def test_teams_and_subject_v2_never_cut_the_verdict_or_the_actions(monkeypatch):
     lines = reporting.teams_lines(report)
     assert lines[:4] == ["SAAF Pro — Fences test",
                          f"Auditoría #9 · {reporting._when(report['facts'])} (hora de Colombia)", "", verdict]
-    # Las señales van justo después del veredicto y antes de «Qué revisé».
-    assert lines[4:6] == ["", "• " + review_report.signal_lines(report["facts"], reporting.defang)[0]]
-    assert lines.index("Qué revisé") > 5
-    checked = lines.index("Qué revisé")
-    bullets = lines[checked + 1:lines.index("", checked)]
-    assert 1 <= len(bullets) <= 4 and all(line.startswith("• ") for line in bullets)
-    actions = ("Acciones en WordPress: Moví a la papelera /spam/ (aplicada). Se puede deshacer desde SAAF → "
-               "Autorizaciones. La corrección automática está activa para las acciones permitidas que no son sensibles.")
-    assert actions in lines
-    assert lines[-1] == "El informe completo está en el dashboard (Auditoría IA → Reportes)."
+    assert lines.index("QUÉ REVISÉ") == 5
+    assert any(review_report.signal_lines(report["facts"], reporting.defang)[0] in line for line in lines)
+    assert "• Moví a la papelera /spam/ (aplicada). Se puede deshacer desde SAAF → Autorizaciones." in lines
+    assert reporting.teams_messages(report) == [lines]  # cabe en un mensaje: sin numerar
 
-    # Con un presupuesto mínimo solo se recortan las líneas opcionales.
-    monkeypatch.setattr(reporting, "TEAMS_BUDGET", len(verdict) + len(actions) + 200)
-    short = reporting.teams_lines(report)
-    assert verdict in short and actions in short and short[-1] == lines[-1]
-    assert "… (resumen recortado; el detalle completo está en el dashboard)" in short
-    assert len(short) < len(lines)
+    # Un informe largo se reparte en varios mensajes numerados, sin perder ninguna línea.
+    monkeypatch.setattr(reporting, "TEAMS_PART_CHARS", 700)
+    parts = reporting.teams_messages(report)
+    assert len(parts) > 1
+    assert parts[0][0] == f"SAAF Pro — Fences test (parte 1 de {len(parts)})"
+    assert all(part[0] == f"SAAF Pro — Fences test · Auditoría #9 (parte {n} de {len(parts)})"
+               for n, part in enumerate(parts[1:], 2))
+    sent = "".join("".join(part[1:] if n == 0 else part[2:]) for n, part in enumerate(parts))
+    assert sent == "".join(lines[1:])
+    assert all(sum(len(line) + 1 for line in part) <= 700 + 100 for part in parts)
 
     # Los reportes sin informe detallado conservan el asunto tradicional.
     plain = _review_report()
@@ -4377,12 +4397,13 @@ def test_teams_keeps_verdict_and_actions_with_many_long_resources(monkeypatch):
     actions = [_action("remove_link", "PENDING_AUTHORIZATION", f"/p-{i}/", long) for i in range(16)]
     actions.append(_action("remove_code", "FAILED", "/z/", message="Error en " + long))
     report = _review_report(remediation={"actions": actions, "wp": {"enabled": True, "auto_fix": False}})
-    lines = reporting.teams_lines(report)
-    sent = teams_browser.prepare_lines(lines, "ref")
-    assert review_report.verdict(report["facts"])["sentence"] in sent and lines[-1] in sent
-    assert not any(line.startswith("… (reporte recortado") for line in sent)
-    (actions_line,) = [line for line in sent if line.startswith("Acciones en WordPress: ")]
-    assert "más en SAAF → Autorizaciones." in actions_line and "Las correcciones requieren tu autorización." in actions_line
+    parts = reporting.teams_messages(report)
+    sent = [teams_browser.prepare_lines(part, "ref") for part in parts]
+    everything = "\n".join(line for message in sent for line in message)
+    assert review_report.verdict(report["facts"])["sentence"] in sent[0]
+    assert "(reporte recortado" not in everything and "(informe recortado" not in everything
+    assert all(sum(len(line) + 1 for line in message) <= teams_browser.MAX_CHARS for message in sent)
+    assert "más en SAAF → Autorizaciones." in everything and "Las correcciones requieren tu autorización." in everything
 
 
 def test_failed_audit_with_signals_shows_them_in_the_headline():
@@ -4596,10 +4617,10 @@ def test_internal_targets_are_checked_before_the_analysis(monkeypatch, test_db):
     assert mismatch in details and details.index("- Enlace roto:") < details.index(mismatch)
     assert "https://casino.example.invalid" not in text
     teams = reporting.teams_lines(report)
-    # Teams: los tres detalles más importantes con su página y cuántos quedan en el informe completo (PR-08).
+    # Teams lleva los mismos detalles que el correo.
     assert "• /: el enlace a /promo/ redirige fuera del sitio a hxxps://casino[.]example[.]invalid/promo (Casino y apuestas)." in teams
-    assert ("Detalles menores (no son malware): un destino interno que no existe; 3 enlaces vacíos a un destino de "
-            "ejemplo en /budget-planning/; una redirección interna; otros 3 detalles en el informe completo.") in teams
+    assert mismatch.strip(" ◦") in [line.strip(" ◦") for line in teams]
+    assert "• No pude comprobar 1 destino enlazado (/members/: HTTP 403); no es concluyente." in teams
 
 
 def test_link_targets_and_the_bounded_check():
@@ -5040,10 +5061,10 @@ def test_base_analyzer_alerts_are_explained_with_the_host_disarmed():
     checked = dict(review_report.sections(facts, reporting.defang))["Qué revisé"]
     google = next(i for i, text in enumerate(checked) if text.startswith("Google:"))
     assert checked.index(line) == google - 1
-    # Teams: el veredicto, la alerta y después el alcance, sin repetir la alerta dentro de «Qué revisé».
+    # Teams: la alerta va una vez, dentro de «Qué revisé».
     teams = reporting.teams_lines(report)
-    assert teams[3] == result["sentence"] and teams[4:6] == ["", "• " + line]
-    assert teams.count("• " + line) == 1 and teams.index("Qué revisé") > 5
+    assert teams[3] == result["sentence"] and teams[4:6] == ["", "QUÉ REVISÉ"]
+    assert teams.count("• " + line) == 1
     assert "youtube.com" not in "\n".join(teams)
 
     # Con términos de spam la frase cita la evidencia y no propone declarar el dominio.
@@ -5215,7 +5236,7 @@ def test_first_review_without_changes_in_the_window_gives_local_and_utc_time():
         "Autores: el índice no publica sitemap de autores, así que no tengo una lista de autores con la que comparar."]
     assert not any(line.startswith("Últimas 24 horas") for line in changes)
     teams = reporting.teams_lines(report)
-    assert teams[teams.index("Cambios recientes") + 2] == "• " + changes[1]
+    assert teams[teams.index("CAMBIOS RECIENTES") + 2] == "• " + changes[1]
     sources = dict(sections)["Fuentes"]
     assert "WP REST API (posts por fecha de modificación) · consultado · 0 en la ventana" in sources
 
@@ -5616,7 +5637,7 @@ def test_detailed_report_puts_broken_links_in_minor_details_and_the_replacement_
             in actions)
     # Sin repetirlo en el detalle técnico: el informe v2 lo dice una vez.
     assert "ENLACES ROTOS" not in text and "gone.example.net" not in reporting.render_html(report)
-    assert "2 enlaces rotos" in "\n".join(reporting.teams_lines(report))
+    assert "/old-fence-repair/ (HTTP 404)" in "\n".join(reporting.teams_lines(report))
 
 
 def test_the_audit_checks_every_page_link_and_proposes_a_replacement(test_db, monkeypatch):
@@ -5774,7 +5795,7 @@ def test_theme_links_and_a_partial_check_in_the_detailed_report():
     assert "está en el menú, la cabecera o el pie del tema: corregirlo a mano en WordPress" in text
     report = _review_report()
     report["facts"]["review"]["broken_links"] = full
-    assert "(1 oculto con CSS)" in "\n".join(reporting.teams_lines(report))
+    assert "oculto con CSS" in "\n".join(reporting.teams_lines(report))
     v1 = _review_report()
     v1["version"] = 1
     del v1["facts"]["review"]
@@ -5852,13 +5873,13 @@ def test_authorizing_a_card_whose_replacement_changed_does_nothing(test_db, monk
                                default_timeout=20).run()
     assert not view.exception
     assert "www.evil-g.xyz" not in " ".join(c.value for c in view.caption)
-    authorize = [b for b in view.button if b.label == "✅ Autorizar"][0]
+    authorize = [b for b in view.button if b.label == "Autorizar"][0]
     with db.get_conn() as conn:
         conn.execute("UPDATE enh_remediations SET replacement_url=? WHERE id=?", (newer, rid))
     authorize.click().run()
     # El clic era sobre la tarjeta con el sustituto anterior: no autoriza el nuevo, que nadie vio.
     assert calls == []
-    [b for b in view.button if b.label == "✅ Autorizar"][0].click().run()
+    [b for b in view.button if b.label == "Autorizar"][0].click().run()
     assert calls == [(rid, newer)]
 
 

@@ -20,7 +20,7 @@ for _p in (str(_BASE), str(_BASE / "scripts" / "python")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from database import get_all_sites, init_db, to_local_str  # noqa: E402
+from database import get_all_sites, to_local_str  # noqa: E402
 
 from enhancements import config as cfgmod  # noqa: E402
 from enhancements import alerts_sync, distribution, history, pipeline, remediation, reporting, teams_browser  # noqa: E402
@@ -28,8 +28,8 @@ from enhancements import review_report, secrets_store, store  # noqa: E402
 from enhancements import schedule as sched  # noqa: E402
 from enhancements.wordpress import WPClient, WPError, looks_like_app_password  # noqa: E402
 from url_utils import get_host, host_matches  # noqa: E402
+from views import data, ui  # noqa: E402
 
-SEV_ICON = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🔵", "INFO": "⚪"}
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|<>~$])")
 
 
@@ -68,19 +68,13 @@ def _shown_key(r) -> str:
     return hashlib.sha1(str(r.get("replacement_url") or "").encode("utf-8")).hexdigest()[:12]
 
 
-def _box():
-    """Contenedor con borde. Streamlit < 1.29 no admite border=True: en ese caso, contenedor normal + línea."""
-    try:
-        return st.container(border=True)
-    except TypeError:
-        box = st.container()
-        box.markdown("---")
-        return box
+_box = ui.box
 
 
 def _flash(kind: str = None, msg: str = None):
     """Mensaje que sobrevive a st.rerun()."""
     if kind:
+        data.refresh()  # la acción pudo cambiar lo que muestran el menú y las demás pantallas
         st.session_state["enh_flash"] = (kind, msg)
         return
     item = st.session_state.pop("enh_flash", None)
@@ -97,7 +91,7 @@ def _site_picker(key: str, sites):
 # =============================================================
 # Funciones que cada modulo debe exponer: detecta archivos mal copiados (p. ej. dos módulos con el mismo contenido).
 _REQUIRED = {
-    "reporting": ("build_facts", "render_text", "render_html", "teams_lines", "defang", "SUMMARY_LINES"),
+    "reporting": ("build_facts", "render_text", "render_html", "teams_messages", "defang", "SUMMARY_LINES"),
     "remediation": ("process_items", "authorize", "reject", "revert", "list_remediations", "decide"),
     "pipeline": ("run_after_audit", "get_report", "list_reports"),
     "distribution": ("dispatch", "send_email", "teams_ready", "test_teams"),
@@ -126,8 +120,8 @@ def _integrity_problems() -> list:
 
 
 def render():
-    init_db()
-    st.markdown("## 🧠 Auditoría IA")
+    data.ensure_db()
+    ui.header("Auditoría IA", "Reportes de cada auditoría, correcciones por autorizar y ajustes de cada campaña.")
     problems = _integrity_problems()
     if problems:
         st.error("Hay archivos del paquete mal copiados. Vuelve a copiar estos desde el paquete original y reinicia el dashboard:\n\n"
@@ -148,39 +142,30 @@ def render():
         st.info("Aún no hay campañas registradas.")
         return
 
-    try:
-        n_pending = len(remediation.list_remediations(statuses=[remediation.PENDING]))
-    except Exception:
-        n_pending = 0
-    try:
-        n_muted = alerts_sync.count_muted()
-    except Exception:
-        n_muted = 0
-    tabs = st.tabs(["📊 Reportes", f"⏳ Autorizaciones ({n_pending})", "🏢 Campañas",
-                    f"🙈 Alertas omitidas ({n_muted})", "⚙️ General"])
-    with tabs[0]:
-        _tab_reports(sites)
-    with tabs[1]:
-        _tab_authorizations()
-    with tabs[2]:
-        _tab_campaigns(sites)
-    with tabs[3]:
-        _tab_muted(sites)
-    with tabs[4]:
-        _tab_general(sites)
+    # Nombres fijos: si llevaran el número de pendientes, al cambiar se perdería la pestaña abierta.
+    views = [("Reportes", lambda: _tab_reports(sites)), ("Autorizaciones", _tab_authorizations),
+             ("Campañas", lambda: _tab_campaigns(sites)), ("Alertas omitidas", lambda: _tab_muted(sites)),
+             ("General", lambda: _tab_general(sites))]
+    for (tab, is_open), (_, draw) in zip(ui.tabs([v[0] for v in views], key="enh_tabs"), views):
+        if is_open:
+            with tab:
+                draw()
 
 
 # =============================================================
 # Reportes
 # =============================================================
 def _tab_reports(sites):
-    site = _site_picker("enh_rep_site", sites)
+    c_site, c_rep = st.columns(2)
+    with c_site:
+        site = _site_picker("enh_rep_site", sites)
     rows = pipeline.list_reports(site_id=site["id"], limit=30)
     if not rows:
         st.info("Esta campaña todavía no tiene reportes. Se generan automáticamente al terminar cada auditoría.")
         return
     labels = {r["id"]: f"Auditoría #{r['audit_id']} — {to_local_str(r['created_at'])}" for r in rows}
-    rid = st.selectbox("Reporte", list(labels), format_func=lambda i: labels[i], key="enh_rep_id")
+    with c_rep:
+        rid = st.selectbox("Reporte", list(labels), format_func=lambda i: labels[i], key="enh_rep_id")
     row = pipeline.get_report(report_id=rid)
     if not row:
         return
@@ -193,9 +178,7 @@ def _tab_reports(sites):
         _render_detailed_report(row["audit_id"], f)
         st.markdown("#### Detalle técnico")
     s = f["summary"]
-    cols = st.columns(6)
-    for col, (k, lbl) in zip(cols, reporting.SUMMARY_LINES):
-        col.metric(lbl, s.get(k, 0))
+    ui.figures([(lbl, s.get(k, 0), None) for k, lbl in reporting.SUMMARY_LINES])
     extra = [f"{lbl}: **{s[k]}**" for k, lbl in reporting.EXTRA_LINES if s.get(k)]
     if extra:
         st.caption(" · ".join(extra))
@@ -210,7 +193,7 @@ def _tab_reports(sites):
         else:
             st.success("No hay alertas en esta auditoría.")
     for g in f["groups"]:
-        head = (f"{SEV_ICON.get(g['severity'], '')} {g['label']} — {g['items']} elemento(s) · "
+        head = (f"{ui.SEV_LABEL.get(g['severity'], g['severity'])} · {g['label']} — {g['items']} elemento(s) · "
                 f"{g['pages']} página(s) · confianza {g['confidence']}%")
         with st.expander(head):
             sts = " · ".join(f"{history.STATE_ICON.get(k, '')} {history.STATE_LABEL.get(k, k)}: {v}"
@@ -227,7 +210,7 @@ def _tab_reports(sites):
                   "Estado": history.STATE_LABEL.get(e["lifecycle"], e["lifecycle"] or ""),
                   "Corrección": remediation.STATUS_LABEL.get(e["action"], e["action"] or "—")}
                  for e in g["examples"]],
-                hide_index=True, use_container_width=True)
+                hide_index=True, **ui.WIDE)
             if g["items"] > len(g["examples"]):
                 st.caption(f"Se muestran los {len(g['examples'])} de mayor confianza.")
 
@@ -239,7 +222,7 @@ def _tab_reports(sites):
         if ext["review_list"]:
             st.dataframe([{"Dominio": reporting.defang(r["host"]), "Motivo": r["reason"],
                            "Confianza %": r["confidence"], "Páginas": ", ".join(r["pages"])}
-                          for r in ext["review_list"]], hide_index=True, use_container_width=True)
+                          for r in ext["review_list"]], hide_index=True, **ui.WIDE)
         # Punto 2: se separa lo respaldado (institucional, declarado o juzgado por la IA)
         # de lo que solo "no muestra indicios".
         conf_hosts = ext.get("confirmed_hosts") or []
@@ -255,7 +238,7 @@ def _tab_reports(sites):
                            "usa, decláralos en Campañas → IA → «Servicios de terceros».")
                 st.dataframe([{"Dominio": reporting.defang(r["host"]), "Enlaces": r["links"],
                                "Páginas": ", ".join(r["pages"])} for r in unv],
-                             hide_index=True, use_container_width=True)
+                             hide_index=True, **ui.WIDE)
     else:
         st.caption("No se encontraron enlaces externos.")
 
@@ -274,13 +257,13 @@ def _tab_reports(sites):
                   "Sugerencia": (f"{reporting._site_path(r['suggestion']['url'], f)} ({r['suggestion'].get('score', 0)}%)"
                                  if (r.get("suggestion") or {}).get("url") else "—"),
                   "Corrección": "; ".join(reporting._broken_action_text(a, f) for a in r.get("actions") or []) or "—"}
-                 for r in rows], hide_index=True, use_container_width=True)
+                 for r in rows], hide_index=True, **ui.WIDE)
             if (broken.get("broken_count") or 0) > len(rows):
                 st.caption(f"Se muestran {len(rows)} de {broken['broken_count']}.")
         if broken.get("unverified_sample"):
             with st.expander(f"Sin poder comprobar ({broken.get('unverified', 0)})"):
                 st.dataframe([{"Enlace": reporting.defang(u.get("url")), "Motivo": u.get("reason", "")}
-                              for u in broken["unverified_sample"]], hide_index=True, use_container_width=True)
+                              for u in broken["unverified_sample"]], hide_index=True, **ui.WIDE)
 
     h = f["history"]
     st.markdown("#### Historial de hallazgos" if f.get("review") else "#### Comparación con la auditoría anterior")
@@ -288,8 +271,8 @@ def _tab_reports(sites):
         st.caption(f"Comparado con la auditoría #{h['previous_audit_id']}.")
     else:
         st.caption("Es la primera auditoría analizada de esta campaña: todo se considera nuevo.")
-    for key, lbl in (("new_examples", "🆕 Nuevos"), ("persistent_examples", "♻️ Persistentes"),
-                     ("reopened_examples", "🔁 Reabiertos"), ("resolved_examples", "✅ Resueltos")):
+    for key, lbl in (("new_examples", "Nuevos"), ("persistent_examples", "Persistentes"),
+                     ("reopened_examples", "Reabiertos"), ("resolved_examples", "Resueltos")):
         if h.get(key):
             # Los ejemplos citan recursos de terceros '/pagina/ (host/ruta)': se muestran desarmados.
             st.markdown(f"**{lbl}:** " + _esc(reporting.defang_hosts(", ".join(h[key]), f)))
@@ -301,7 +284,7 @@ def _tab_reports(sites):
         st.markdown("#### Pendientes de autorización")
         st.dataframe([{"Página": p["page"], "Categoría": p["category"], "Confianza %": p["confidence"],
                        "Acción": cfgmod.ACTIONS.get(p["action"], {}).get("label", p["action"]), "Motivo": p["reason"]}
-                      for p in f["pending"]], hide_index=True, use_container_width=True)
+                      for p in f["pending"]], hide_index=True, **ui.WIDE)
         st.caption("Se resuelven en la pestaña «Autorizaciones».")
 
     st.markdown("#### Envío del reporte")
@@ -309,14 +292,14 @@ def _tab_reports(sites):
         for d in row["dispatch"]:
             ver = " — recibido y verificado en Teams" + (f" (ref. {d['marker']})" if d.get("marker") else "") \
                 if d.get("channel") == "teams" and d.get("verified") else ""
-            st.write(("✅ " if d["ok"] else "❌ ") + f"{d['channel']} {d['target'] if d['channel'] in ('email', 'teams') else ''}"
+            st.write(("**Enviado** · " if d["ok"] else "**No enviado** · ") + f"{d['channel']} {d['target'] if d['channel'] in ('email', 'teams') else ''}"
                      + ver + (f" — {_esc(d['error'])}" if d.get("error") else ""))
     else:
         st.caption("Este reporte no se envió (la campaña no tiene Teams/correo configurados o se envía en un día programado).")
 
     c1, c2, _ = st.columns([1, 1, 2])
     with c1:
-        if st.button("📤 Enviar este reporte ahora", key=f"enh_send_{rid}"):
+        if st.button("Enviar este reporte ahora", key=f"enh_send_{rid}"):
             res = distribution.dispatch(site["id"], rep, force=True)
             if not res:
                 _flash("warning", "La campaña no tiene Teams ni correos configurados (pestaña «Campañas» → Reportes).")
@@ -329,7 +312,7 @@ def _tab_reports(sites):
                        "Hubo errores en el envío; revisa el detalle." if bad else "Reporte enviado.")
             st.rerun()
     with c2:
-        st.download_button("⬇️ Descargar (HTML)", data=reporting.render_html(rep),
+        st.download_button("Descargar (HTML)", data=reporting.render_html(rep),
                            file_name=f"reporte_saaf_auditoria_{row['audit_id']}.html", mime="text/html",
                            key=f"enh_dl_{rid}")
 
@@ -341,7 +324,7 @@ def _tab_reports(sites):
                            "Página": _target(r["target_url"], site["url"]), "Confianza %": r["confidence"],
                            "Resultado": remediation.STATUS_LABEL.get(r["status"], r["status"]),
                            "Detalle": _defang_urls(r["message"])} for r in log],
-                         hide_index=True, use_container_width=True)
+                         hide_index=True, **ui.WIDE)
 
 
 # =============================================================
@@ -372,7 +355,7 @@ def _render_detailed_report(audit_id, facts):
                 "Fuentes": ", ".join(row.get("sources") or []), "Límite": " ".join(row.get("reasons") or []),
             })
         if rows:
-            st.dataframe(rows, hide_index=True, use_container_width=True)
+            st.dataframe(rows, hide_index=True, **ui.WIDE)
         st.download_button("Descargar evidencia (JSON)", data=store.jdump(snapshot),
                            file_name=f"evidencia_saaf_{audit_id}.json", mime="application/json",
                            key=f"enh_review_download_{audit_id}")
@@ -411,13 +394,13 @@ def _tab_authorizations():
                            if r.get("replacement_url") else ""))
             st.caption(f"Confianza {r['confidence']}% (umbral {r['threshold']}%) · {_esc(_defang_urls(r['message']))}")
             c1, c2, _ = st.columns([1, 1, 3])
-            if c1.button("✅ Autorizar", key=f"enh_auth_{r['id']}_{_shown_key(r)}"):
+            if c1.button("Autorizar", type="primary", key=f"enh_auth_{r['id']}_{_shown_key(r)}"):
                 # Con el sustituto que se mostró: si una auditoría posterior lo cambió, no se aplica otro.
                 res = (remediation.authorize(r["id"], expected_replacement=r["replacement_url"])
                        if r.get("replacement_url") else remediation.authorize(r["id"]))
                 _flash("success" if res["ok"] else "error", res["message"])
                 st.rerun()
-            if c2.button("🚫 Rechazar", key=f"enh_rej_{r['id']}_{_shown_key(r)}"):
+            if c2.button("Rechazar", key=f"enh_rej_{r['id']}_{_shown_key(r)}"):
                 res = remediation.reject(r["id"])
                 _flash("success" if res["ok"] else "error", res["message"])
                 st.rerun()
@@ -435,7 +418,7 @@ def _tab_authorizations():
                        if r.get("replacement_url") else ""))
         if r["status"] in (remediation.EDITED_UNVERIFIED, remediation.STILL_PRESENT):
             c1.caption(_esc(_defang_urls(r["message"])))
-        if remediation.revertible(r) and c2.button("↩️ Revertir", key=f"enh_rev_{r['id']}"):
+        if remediation.revertible(r) and c2.button("Revertir", key=f"enh_rev_{r['id']}"):
             res = remediation.revert(r["id"])
             _flash("success" if res["ok"] else "error", res["message"])
             st.rerun()
@@ -448,7 +431,7 @@ def _tab_muted(sites):
     g = cfgmod.get_global()
     modo = alerts_sync.mode_of(g)
     st.caption("Aquí se ve qué alertas del sistema original dejó de mostrar la auditoría IA, por qué, y se puede "
-               "deshacer. Se usa el mismo mecanismo que el botón «Omitir» de la pantalla Alertas: nada se borra.")
+               "deshacer. Se usa el mismo mecanismo que el botón «Falso positivo» de la pantalla Alertas: nada se borra.")
     if modo == alerts_sync.OFF:
         st.info("Ahora mismo la pantalla **Alertas** no se toca. Para que la auditoría IA quite ruido de esa "
                 "pantalla, cambia el ajuste en **General → Reflejar en la pantalla Alertas**.")
@@ -464,7 +447,7 @@ def _tab_muted(sites):
             c1, c2 = st.columns([3, 1])
             opciones = {0: "Todas las campañas", **{s["id"]: s["name"] for s in sites}}
             objetivo = c1.selectbox("Campaña", list(opciones), format_func=lambda i: opciones[i], key="enh_sweep_site")
-            if c2.button("🧹 Revisar ahora", key="enh_sweep_go"):
+            if c2.button("Revisar ahora", key="enh_sweep_go"):
                 r = alerts_sync.sweep_open_alerts(site_id=objetivo or None, glob=g)
                 _flash("success", f"Se revisaron {r['revisadas']} alerta(s) abiertas y se omitieron {r['muted']}.")
                 st.rerun()
@@ -475,7 +458,7 @@ def _tab_muted(sites):
     else:
         c1, c2 = st.columns([3, 1])
         c1.markdown(f"**{len(rows)}** alerta(s) omitida(s).")
-        if c2.button("↩️ Restaurar todas", key="enh_mute_restore_all"):
+        if c2.button("Restaurar todas", key="enh_mute_restore_all"):
             n = alerts_sync.restore_all()
             _flash("success", f"{n} alerta(s) vuelven a la pantalla Alertas.")
             st.rerun()
@@ -487,8 +470,8 @@ def _tab_muted(sites):
                 st.caption(f"{_esc(r['severity'] or '')} · confianza {r['confidence']}% · "
                            f"{to_local_str(r['created_at'])} · {_esc(r['reason'] or '')}")
                 if r.get("threat_ignored") == 0:
-                    st.caption("⚠️ Alguien ya la reactivó desde la pantalla Alertas.")
-                if st.button("↩️ Restaurar", key=f"enh_mute_{r['id']}"):
+                    st.caption("Alguien ya la reactivó desde la pantalla Alertas.")
+                if st.button("Restaurar", key=f"enh_mute_{r['id']}"):
                     res = alerts_sync.restore(r["id"])
                     _flash("success" if res["ok"] else "error", res["message"])
                     st.rerun()
@@ -498,7 +481,7 @@ def _tab_muted(sites):
         with st.expander(f"Restauradas ({len(done)})"):
             st.dataframe([{"Campaña": r["site_name"], "Elemento": alerts_sync.describe(r),
                            "Motivo original": r["reason"], "Restaurada": to_local_str(r["restored_at"])}
-                          for r in done], hide_index=True, use_container_width=True)
+                          for r in done], hide_index=True, **ui.WIDE)
 
 
 # =============================================================
@@ -526,7 +509,7 @@ def _schedule_overview(sites):
             else f"{sched.describe_days(rp['days'])} {rp['hour']:02d}:{rp['minute']:02d}",
             "Configurada": "No" if any(p["id"] == s["id"] for p in pend) else "Sí",
         })
-    st.dataframe(rows, hide_index=True, use_container_width=True)
+    st.dataframe(rows, hide_index=True, **ui.WIDE)
     st.caption(f"{len(sites)} campaña(s): "
                f"{sum(1 for r in rows if r['Próxima'] not in ('—', '(ciclo general)'))} con programación propia, "
                f"{sum(1 for r in rows if r['Próxima'] == '(ciclo general)')} en el ciclo general, "
@@ -563,13 +546,13 @@ def _time_to_hm(t):
 
 
 def _tab_campaigns(sites):
-    with st.expander(f"🗓️ Programación de todas las campañas ({len(sites)})", expanded=False):
+    with st.expander(f"Programación de todas las campañas ({len(sites)})", expanded=False):
         _schedule_overview(sites)
     site = _site_picker("enh_cfg_site", sites)
     sid = site["id"]
     cfg = cfgmod.get_site_config(sid)
     t_sched, t_rep, t_ai, t_wp, t_review = st.tabs(
-        ["🗓️ Programación", "📨 Reportes", "🤖 IA", "🔧 WordPress", "Informe detallado"]
+        ["Programación", "Reportes", "IA", "WordPress", "Informe detallado"]
     )
     with t_review:
         _review_form(sid, cfg["review"])
@@ -659,11 +642,11 @@ def _tab_campaigns(sites):
                 tr = distribution.test_teams(sid, progress=lambda m: stt.write(_esc(m)))
                 stt.update(label="Listo" if tr["ok"] else "Falló", state="complete" if tr["ok"] else "error")
             if tr["ok"] and tr["verified"]:
-                st.success(f"✅ Mensaje recibido y verificado en Teams (ref. {tr['marker']}).")
+                st.success(f"Mensaje recibido y verificado en Teams (ref. {tr['marker']}).")
                 if tr.get("proof"):
                     st.caption("Captura de evidencia: " + _esc(tr["proof"]))
             else:
-                st.error(f"❌ No se pudo comprobar la entrega en Teams: {tr['error']} [{tr['code']}]")
+                st.error(f"No se pudo comprobar la entrega en Teams: {tr['error']} [{tr['code']}]")
         if c2.button("Probar correo", key=f"enh_tm_{sid}"):
             to = cfgmod.get_site_config(sid)["report"]["emails"]
             if not to:
@@ -685,12 +668,12 @@ def _tab_campaigns(sites):
                 if not res:
                     st.warning("No hay Teams ni correos configurados.")
                 for d in res:
-                    st.write(("✅ " if d["ok"] else "❌ ") + f"{d['channel']} {d['target'] if d['channel'] in ('email', 'teams') else ''} "
+                    st.write(("**Enviado** · " if d["ok"] else "**No enviado** · ") + f"{d['channel']} {d['target'] if d['channel'] in ('email', 'teams') else ''} "
                          + ("(verificado en Teams) " if d.get("verified") else "") + _esc(d.get("error") or ""))
         ok, why = distribution.email_ready()
         if not ok:
-            st.caption("ℹ️ " + why)
-        with st.expander("🔐 Sesión de Teams (cuenta que publica los reportes)"):
+            st.caption(why)
+        with st.expander("Sesión de Teams (cuenta que publica los reportes)"):
             st.caption("Los reportes se publican con una cuenta normal de Teams que tenga permiso para escribir en el chat. "
                        "La sesión se inicia UNA vez, a mano y con MFA, en el servidor:  "
                        "`venv/bin/python opt/saaf/scripts/python/teams_login.py`. La contraseña solo se guarda si la registras en General → Teams; SAAF nunca evita el MFA.")
@@ -756,7 +739,7 @@ def _tab_campaigns(sites):
             probable_links = st.checkbox(
                 "Retirar también enlaces con alta probabilidad de spam",
                 value=wc["auto_fix_probable_links"],
-                help="Aplica a enlaces de páginas y entradas con indicios comprobables en el destino. "
+                help="Aplica a enlaces ocultos y visibles de páginas y entradas con indicios comprobables en el destino. "
                      "Usa la corrección automática, el umbral y el modo simulación de la campaña.",
             )
             replace_broken = st.checkbox(
@@ -788,7 +771,7 @@ def _tab_campaigns(sites):
                 st.rerun()
         if cfg["wp"]["auto_fix"] and not cfg["wp"]["dry_run"]:
             st.warning("Esta campaña corrige automáticamente y SIN simulación.")
-        if st.button("🔌 Probar conexión", key=f"enh_wptest_{sid}"):
+        if st.button("Probar conexión", key=f"enh_wptest_{sid}"):
             w = cfgmod.get_site_config(sid)["wp"]
             pwd = cfgmod.get_wp_password(sid)
             akey = cfgmod.get_wp_agent_key(sid)
@@ -799,7 +782,7 @@ def _tab_campaigns(sites):
                     res = WPClient(w["base_url"], w["username"] if pwd else "", pwd if w["username"] else "",
                                    agent_key=akey).test()
                     for name, ok, detail in res["steps"]:
-                        st.write(("✅ " if ok else "❌ ") + f"{name}: {_esc(detail)}")
+                        st.write(("**Correcto** · " if ok else "**Falla** · ") + f"{name}: {_esc(detail)}")
                     (st.success if res["ok"] else st.error)(_esc(res.get("message", "")))
                 except WPError as e:
                     st.error(_esc(str(e)))
@@ -853,7 +836,7 @@ def _review_form(sid, review):
 
 
 def _teams_global_section(g, sites):
-    st.markdown("#### 💬 Teams: chat y cuenta comunes")
+    st.markdown("#### Teams: chat y cuenta comunes")
     st.caption("Un solo chat de Teams para todas las campañas que marquen «Usar el chat común». "
                "El reporte se envía solo, al terminar cada auditoría, si la campaña tiene el envío a Teams activado "
                "y «Después de cada auditoría».")
@@ -868,7 +851,7 @@ def _teams_global_section(g, sites):
         cu = st.text_input("Usuario (correo de Microsoft)", value=cfgmod.teams_credentials_user(gp) or "")
         cp = st.text_input("Contraseña", type="password", placeholder="•••••••• guardada (déjala vacía para conservarla)" if has_c else "")
         enc = secrets_store.encryption_available()
-        st.caption(("🔒 Se guardan cifradas." if enc else "⚠️ Se guardan en config/enh_secrets.json (permisos 600), SIN cifrar: "
+        st.caption(("Se guardan cifradas." if enc else "Se guardan en config/enh_secrets.json (permisos 600), SIN cifrar: "
                     "define SAAF_SECRET_KEY e instala `cryptography` para cifrarlas.")
                    + " Usa una cuenta dedicada al bot. Si la cuenta tiene MFA, Microsoft pedirá la verificación y no se podrá "
                      "automatizar: en ese caso inicia sesión a mano con teams_login.py (la sesión dura semanas).")
@@ -923,8 +906,8 @@ def _tab_general(sites):
         mn = st.slider("Confianza mínima para pedir autorización (%)", 0, 100, g["min_auth_confidence"],
                        help="Por debajo de este valor el hallazgo solo se informa, sin solicitud.")
         st.markdown("**Reflejar en la pantalla Alertas**")
-        st.caption("Decide si la pantalla Alertas del sistema original muestra menos ruido. Se usa el mismo "
-                   "mecanismo que su botón «Omitir», se registra todo y se puede deshacer en «Alertas omitidas». "
+        st.caption("Decide si la pantalla Alertas muestra menos ruido. Se usa el mismo "
+                   "mecanismo que su botón «Falso positivo», se registra todo y se puede deshacer en «Alertas omitidas». "
                    "Nunca se omite nada CRITICAL ni nada con indicadores.")
         modos = list(alerts_sync.MODES)
         mute = st.radio("Qué hacer con las alertas originales", modos,
@@ -949,9 +932,9 @@ def _tab_general(sites):
     except Exception:
         has_key = False
     ok_mail, why = distribution.email_ready()
-    st.write(("✅" if has_key else "⚠️") + " Clave de IA (ANTHROPIC_API_KEY): " + ("configurada" if has_key else "no configurada; se usan solo reglas"))
-    st.write(("✅" if ok_mail else "⚠️") + " Correo SMTP: " + ("listo" if ok_mail else why))
-    st.write(("✅" if secrets_store.encryption_available() else "⚠️") + " Secretos cifrados: "
+    st.write(("**Listo** ·" if has_key else "**Falta** ·") + " Clave de IA (ANTHROPIC_API_KEY): " + ("configurada" if has_key else "no configurada; se usan solo reglas"))
+    st.write(("**Listo** ·" if ok_mail else "**Falta** ·") + " Correo SMTP: " + ("listo" if ok_mail else why))
+    st.write(("**Listo** ·" if secrets_store.encryption_available() else "**Falta** ·") + " Secretos cifrados: "
              + ("sí" if secrets_store.encryption_available() else "no (archivo con permisos restringidos)"))
 
     st.markdown("#### Resumen por campaña")
@@ -965,4 +948,4 @@ def _tab_general(sites):
                      "WordPress": "Sí" if c["wp"]["enabled"] else "No",
                      "Corrección": "Automática" + (" (simulación)" if c["wp"]["dry_run"] else "") if c["wp"]["auto_fix"] else "Solo con autorización",
                      "Umbral %": cfgmod.effective_threshold(c, g)})
-    st.dataframe(rows, hide_index=True, use_container_width=True)
+    st.dataframe(rows, hide_index=True, **ui.WIDE)

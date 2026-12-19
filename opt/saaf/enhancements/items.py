@@ -26,6 +26,8 @@ NON_TOPIC_CATEGORY = {
     "obfuscated_js": "scripts",
     "hidden_iframe": "scripts",
     "hidden_spam_link": "injected_links",
+    "visible_spam_link": "injected_links",
+    "spam_page": "injected_links",
     "casino_pharma_adult": "injected_links",
     "broken_internal_link": "other",
     "claude_anomaly": "other",
@@ -58,6 +60,8 @@ def code_indicators(*texts) -> list:
 
 # Tipos que la IA puede considerar LEGITIMOS (un script de un proveedor conocido
 # o un enlace externo coherente). El resto de tipos nunca se descarta por IA.
+# Enlaces a un destino de spam que retira remove_link: los ocultos (núcleo) y los visibles (spam_link_item).
+SPAM_LINK_TYPES = frozenset({"hidden_spam_link", "visible_spam_link"})
 LEGIT_ELIGIBLE_TYPES = {"external_script", "external_link_review"}
 
 # Líneas que analyzer.detect_spam_urls añade al fragmento de una URL con patrón spam («Patron detectado: 'bet'»,
@@ -135,7 +139,9 @@ def fingerprint(item: dict) -> str:
     t = item.get("threat_type") or item.get("source") or "x"
     page = norm_page(item.get("page_url"))
     res = res_key(item.get("resource_url"))
-    if t == "hidden_spam_link" and res:
+    if t == "spam_page":
+        return f"{t}|{page}"
+    if t in SPAM_LINK_TYPES and res:
         # La huella histórica (host y ruta en minúsculas, sin puerto ni query) identifica el destino. Solo un
         # puerto distinto del predeterminado o unas credenciales la amplían, como agrupa la retirada. La query y
         # el fragmento quedan fuera, para que un parámetro que cambia en cada carga no cree un hallazgo nuevo en
@@ -231,6 +237,42 @@ def link_review_item(host, sample_url, pages, anchors, reason, conf) -> dict:
     }
 
 
+def spam_link_item(page, href, anchor, conf, evidence, doubt="") -> dict:
+    """Enlace visible de una página a un destino de spam (pipeline._spam_link_items). evidence: el destino muestra
+    por sí solo que es spam y se puede retirar sin autorización; doubt: por qué no, si no."""
+    return {
+        "source": "spam_link",
+        "threat_id": None,
+        "threat_type": "visible_spam_link",
+        "severity": "HIGH",
+        "page_url": page,
+        "resource_url": href,
+        "description": f"Enlace visible a un destino de spam: {get_host(href)}",
+        "snippet": (anchor or "")[:300],
+        "signals": [],
+        "hidden": False,
+        "link_conf": conf,
+        "destination_evidence": bool(evidence),
+        "link_doubt": doubt,
+    }
+
+
+def spam_page_item(page, excerpt) -> dict:
+    """Página del sitio cuyo propio contenido es spam (pipeline._spam_page_items)."""
+    return {
+        "source": "spam_page",
+        "threat_id": None,
+        "threat_type": "spam_page",
+        "severity": "HIGH",
+        "page_url": page,
+        "resource_url": "",
+        "description": "Página con contenido de spam en su título o su URL y en su texto",
+        "snippet": (excerpt or "")[:300],
+        "signals": [],
+        "hidden": False,
+    }
+
+
 # ------------------------------------------------------------------
 # Clasificacion heuristica
 # ------------------------------------------------------------------
@@ -246,13 +288,16 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
     """
     ttype = item["threat_type"]
     by_ai = item.get("origin") == "claude"
+    link = ttype in ("external_link_review", "visible_spam_link")
     snippet = item.get("snippet")
     if ttype == "casino_pharma_adult" and snippet:
         snippet = _DETECTOR_LABELS.sub("", snippet)
     texts = {
         "url_res": (item.get("resource_url") or "") and f"{res_key(item['resource_url'])}",
-        "url_page": page_path(item.get("page_url")),
-        "text": "" if by_ai else " ".join(x for x in (snippet, item.get("description")) if x),
+        # De un enlace externo solo cuentan su destino y su texto: la ruta de la página que lo contiene y el motivo
+        # que escribió la IA (descripción) no dicen nada del destino.
+        "url_page": "" if link else page_path(item.get("page_url")),
+        "text": (snippet or "") if link else "" if by_ai else " ".join(x for x in (snippet, item.get("description")) if x),
     }
     found = tx.find_terms(texts, niche)
     if page_text_terms:
@@ -266,8 +311,11 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
         host = get_host(item["resource_url"])
         if host and any(host_matches(host, d) for d in spam_domains):
             spam_domain_hit = True
-    probable = (ttype == "hidden_spam_link" and not spam_domain_hit
-                and probable_link_destination(item.get("resource_url"), item.get("page_url"), niche))
+    probable = not spam_domain_hit and (
+        bool(item.get("destination_evidence")) if ttype == "visible_spam_link" else
+        ttype == "hidden_spam_link" and (
+            probable_link_destination(item.get("resource_url"), item.get("page_url"), niche)
+            or spam_words_in_url(item.get("resource_url"), item.get("page_url"), niche)))
 
     sev_p = SEV_PRIOR.get(item.get("severity"), 0.3)
     ps = [topic_p] + [0.5] * len(strong_signals)
@@ -294,7 +342,7 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
 
     if item.get("source") == "language":
         ps.append(0.45)  # idioma distinto al esperado: indicio, no prueba
-    elif item.get("source") == "link_review":
+    elif link:
         ps = [item.get("link_conf", 0.5) / 100.0, topic_p]
     elif self_ref:
         ps = [0.12]
@@ -329,7 +377,7 @@ def classify_item(item: dict, niche: str = "", spam_domains=None, page_text_term
         reason_bits.append(item["description"])
 
     item.update(
-        confirmed_destination=spam_domain_hit if ttype == "hidden_spam_link" else False,
+        confirmed_destination=spam_domain_hit if ttype in SPAM_LINK_TYPES else False,
         probable_destination=probable,
         category=cat,
         h_category=cat,
@@ -375,6 +423,23 @@ def probable_link_destination(url, page, niche):
     words = tx.find_terms({"url": f"{host.rsplit('.', 1)[0]}{path}"}, niche)
     _, likelihood, _ = tx.best_topic(words)
     return likelihood >= tx.P_STRONG
+
+
+def spam_words_in_url(url, page, niche) -> bool:
+    """¿La dirección de un enlace externo (sin su TLD) lleva un término fuerte de spam? Basta para un enlace oculto:
+    nadie esconde un enlace legítimo a /casino/. No cuentan los organismos públicos, las plataformas conocidas ni
+    el propio dominio."""
+    from risk_signals import institutional_domain
+    from url_utils import registrable_domain
+
+    from .links import TRUSTED_DOMAINS
+
+    host, path, _ = split_url(url)
+    own = get_host(page)
+    if (not host or not own or registrable_domain(host) == registrable_domain(own) or institutional_domain(host)
+            or registrable_domain(host) in TRUSTED_DOMAINS):
+        return False
+    return bool(tx.strong_categories(tx.find_terms({"url": f"{host.rsplit('.', 1)[0]}{path}"}, niche)))
 
 
 def combine_with_ai(item: dict, ai_cat, ai_conf, ai_legit: bool = False):

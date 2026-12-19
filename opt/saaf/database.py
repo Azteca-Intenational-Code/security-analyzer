@@ -233,6 +233,10 @@ CREATE INDEX IF NOT EXISTS idx_threats_site ON threats(site_id, detected_at DESC
 CREATE INDEX IF NOT EXISTS idx_threats_open ON threats(resolved, severity);
 CREATE INDEX IF NOT EXISTS idx_threats_open2 ON threats(resolved, ignored, site_id);
 CREATE INDEX IF NOT EXISTS idx_threats_rule ON threats(allowlist_rule_id);
+CREATE INDEX IF NOT EXISTS idx_threats_audit_open ON threats(audit_id, severity) WHERE resolved=0 AND ignored=0;
+CREATE INDEX IF NOT EXISTS idx_threats_resource_open ON threats(site_id, resource_url) WHERE resolved=0 AND ignored=0;
+CREATE INDEX IF NOT EXISTS idx_threats_date ON threats(detected_at DESC, severity, resolved, site_id);
+CREATE INDEX IF NOT EXISTS idx_threats_resolved ON threats(detected_at DESC) WHERE resolved=1;
 CREATE INDEX IF NOT EXISTS idx_uptime_site ON uptime(site_id, checked_at DESC);
 CREATE INDEX IF NOT EXISTS idx_allowlist_active ON allowlist_rules(active, scope, site_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_allowlist_rule ON allowlist_rules(
@@ -444,6 +448,8 @@ def init_db():
     # Esquema v2 (estados nuevos, severidades en ingles, exclusiones)
     _migrate_to_v2()
     with get_conn() as conn:
+        # Crear un indice sobre una tabla grande tarda segundos: el otro proceso (scheduler o dashboard) espera.
+        conn.execute("PRAGMA busy_timeout=60000")
         conn.executescript(INDEXES_SQL)
         logger.info("Base de datos inicializada en %s", DB_PATH)
 
@@ -1304,6 +1310,131 @@ def get_all_threats(site_id=None, limit=200):
             ORDER BY t.detected_at DESC LIMIT ?""",
             (limit,),
         ).fetchall()
+
+
+# =============================================================
+# ALERTAS VIGENTES — consultas de la interfaz
+# Cada auditoria vuelve a guardar lo que sigue encontrando, y lo guarda una vez por pagina: las filas
+# abiertas repiten el mismo problema miles de veces. La interfaz muestra las de la ultima auditoria de cada
+# campaña, agrupadas por problema: campaña, severidad, tipo y dominio del recurso. Sin recurso, el
+# JavaScript ofuscado es un problema por campaña y lo demas, uno por pagina y descripcion.
+# =============================================================
+
+_AFTER_SCHEME = "substr(t.resource_url, instr(t.resource_url, '//') + (CASE WHEN instr(t.resource_url, '//') THEN 2 ELSE 1 END))"
+_GROUP_KEY = (f"CASE WHEN t.resource_url IS NOT NULL THEN lower(substr({_AFTER_SCHEME}, 1, instr({_AFTER_SCHEME} || '/', '/') - 1)) "
+              "WHEN t.threat_type='obfuscated_js' THEN '' ELSE IFNULL(t.url_found, '') || char(10) || t.description END")
+_IN_GROUP = (f"t.audit_id=? AND t.severity=? AND t.threat_type=? AND {_GROUP_KEY}=? AND (t.resource_url IS NOT NULL)=? "
+             "AND t.resolved=0 AND t.ignored=0")
+
+
+def _group_params(g: dict) -> tuple:
+    return g["audit_id"], g["severity"], g["threat_type"], g["gkey"], g["has_resource"]
+
+
+def get_current_audits() -> dict:
+    """
+    {site_id: audit_id} de la ultima auditoria con resultado de cada campaña: una
+    COMPLETED / COMPLETED_WITH_WARNINGS o una FAILED que llego a guardar alertas.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT a.site_id, MAX(a.id) AS audit_id FROM audits a
+               WHERE a.status IN ('COMPLETED', 'COMPLETED_WITH_WARNINGS')
+                  OR (a.status='FAILED' AND EXISTS (
+                      SELECT 1 FROM threats t WHERE t.audit_id=a.id AND t.resolved=0 AND t.ignored=0))
+               GROUP BY a.site_id"""
+        ).fetchall()
+    return {r["site_id"]: r["audit_id"] for r in rows}
+
+
+def get_threat_groups() -> list:
+    """
+    Problemas vigentes de las campañas activas: una fila por grupo, de mayor a menor
+    severidad. `sample_id` es la alerta que lo representa; `pages`, las paginas donde esta.
+    """
+    audits = list(get_current_audits().values())
+    if not audits:
+        return []
+    marks = ",".join("?" * len(audits))
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""SELECT t.site_id, s.name AS site_name, s.url AS site_url, t.audit_id, t.severity, t.threat_type,
+                       {_GROUP_KEY} AS gkey, t.resource_url IS NOT NULL AS has_resource, MIN(t.id) AS sample_id, COUNT(*) AS hits,
+                       COUNT(DISTINCT t.url_found) AS pages, COUNT(DISTINCT t.resource_url) AS resources, MAX(t.is_new) AS is_new, MAX(t.detected_at) AS detected_at
+                FROM threats t JOIN sites s ON s.id=t.site_id AND s.active=1
+                WHERE t.audit_id IN ({marks}) AND t.resolved=0 AND t.ignored=0
+                GROUP BY t.site_id, t.audit_id, t.severity, t.threat_type, gkey, has_resource
+                ORDER BY {_SEVERITY_SORT_SQL}, pages DESC, s.name, sample_id""",
+            audits,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_threats_by_ids(ids) -> dict:
+    """{id: fila} con el nombre de la campaña."""
+    ids = list(ids)
+    if not ids:
+        return {}
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""SELECT t.*, s.name AS site_name FROM threats t JOIN sites s ON s.id=t.site_id
+                WHERE t.id IN ({",".join("?" * len(ids))})""", ids).fetchall()
+    return {r["id"]: dict(r) for r in rows}
+
+
+def get_group_values(group: dict, column: str, limit: int = 8) -> list:
+    """Primeras paginas (url_found) o recursos (resource_url) de un problema."""
+    if column not in ("url_found", "resource_url"):
+        raise ValueError(column)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""SELECT DISTINCT t.{column} FROM threats t WHERE {_IN_GROUP} AND t.{column} IS NOT NULL
+                ORDER BY t.{column} LIMIT ?""", (*_group_params(group), limit)).fetchall()
+    return [r[0] for r in rows]
+
+
+def close_threat_groups(groups: list, ignore: bool = False) -> int:
+    """
+    Marca los problemas como corregidos o, con ignore=True, como falsos positivos. Alcanza las
+    repeticiones que guardaron las auditorias anteriores de los mismos recursos en las mismas paginas: si
+    quedaran abiertas, la siguiente auditoria no avisaria de que un problema corregido ha vuelto. Devuelve
+    las filas cambiadas.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    change = "ignored=1, ignored_at=?" if ignore else "resolved=1, resolved_at=?"
+    total = 0
+    for start in range(0, len(groups), 25):  # transacciones cortas: el bot tambien escribe en la BD
+        with get_conn() as conn:
+            for g in groups[start:start + 25]:
+                # Por el recurso se usa idx_threats_resource_open, sin leer todas las abiertas de la campaña.
+                same = ("t.resource_url IN (SELECT resource_url FROM cur)" if g["has_resource"]
+                        else f"t.resource_url IS NULL AND {_GROUP_KEY}=?")
+                conn.execute(
+                    f"""WITH cur AS MATERIALIZED (SELECT DISTINCT IFNULL(t.url_found, '') AS page, t.resource_url
+                                     FROM threats t WHERE {_IN_GROUP})
+                        UPDATE threats SET {change} WHERE id IN (
+                            SELECT t.id FROM threats t WHERE t.site_id=? AND t.threat_type=? AND t.resolved=0
+                              AND t.ignored=0 AND IFNULL(t.url_found, '') IN (SELECT page FROM cur) AND {same})""",
+                    (*_group_params(g), now, g["site_id"], g["threat_type"],
+                     *(() if g["has_resource"] else (g["gkey"],))))
+                total += conn.execute("SELECT changes()").fetchone()[0]  # rowcount es -1 en un UPDATE con WITH
+    logger.info("Problemas %s: %d (%d alertas)", "omitidos" if ignore else "resueltos", len(groups), total)
+    return total
+
+
+def search_threats(site_id=None, severity=None, resolved=None, limit=50, offset=0) -> list:
+    """Historial de alertas, de la mas reciente a la mas antigua, filtrado y paginado en la BD."""
+    where, params = ["1=1"], []
+    for column, value in (("t.site_id", site_id), ("t.severity", severity),
+                          ("t.resolved", None if resolved is None else int(resolved))):
+        if value is not None:
+            where.append(f"{column}=?"); params.append(value)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""SELECT t.*, s.name AS site_name FROM threats t JOIN sites s ON s.id=t.site_id
+                WHERE {" AND ".join(where)} ORDER BY t.detected_at DESC LIMIT ? OFFSET ?""",
+            (*params, limit, offset)).fetchall()
+    return [dict(r) for r in rows]
 
 
 # =============================================================

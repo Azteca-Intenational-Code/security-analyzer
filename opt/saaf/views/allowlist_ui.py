@@ -29,6 +29,7 @@ from database import (
     update_allowlist_rule,
 )
 from url_utils import split_url
+from views import data, ui
 
 THREAT_TYPE_LABELS = {
     "external_script": "Script externo",
@@ -42,6 +43,7 @@ _FLASH = "saaf_allowlist_flash"
 
 
 def flash(msg, kind="success"):
+    data.refresh()
     st.session_state[_FLASH] = (kind, msg)
     
     
@@ -102,7 +104,7 @@ def _type_select(key, current=None):
 # =============================================================
 
 
-def render_allow_from_threat(t, key_prefix="allow"):
+def render_allow_from_threat(t, key_prefix="allow", pattern=None):
     """Mini-formulario para convertir una alerta en una exclusion."""
     res = threat_resource(t)
     key = f"{key_prefix}_{t['id']}"
@@ -122,7 +124,7 @@ def render_allow_from_threat(t, key_prefix="allow"):
         with c2:
             pattern = st.text_input(
                 "URL, dominio, fragmento o patrón a ignorar",
-                value=suggest_pattern(res), key=f"{key}_pattern",
+                value=pattern or suggest_pattern(res), key=f"{key}_pattern",
                 help="Puedes acortarlo para permitir toda una ruta o dominio, "
                      "p. ej. google.com/recaptcha/",
             )
@@ -135,8 +137,8 @@ def render_allow_from_threat(t, key_prefix="allow"):
             "Aplicar también a las alertas abiertas que ya coinciden", value=True, key=f"{key}_apply"
         )
         b1, b2 = st.columns(2)
-        save = b1.form_submit_button("💾 Guardar exclusión", type="primary", use_container_width=True)
-        cancel = b2.form_submit_button("Cancelar", use_container_width=True)
+        save = b1.form_submit_button("Guardar exclusión", type="primary", **ui.WIDE)
+        cancel = b2.form_submit_button("Cancelar", **ui.WIDE)
     if cancel:
         st.session_state.pop(flag, None)
         st.rerun()
@@ -207,10 +209,10 @@ def _rule_form(prefix, rule=None):
                 value=(rule["reason"] or "") if is_edit else "", key=f"{prefix}_reason",
             )
         if mtype != MATCH_URL:
-            st.caption("⚠️ Los fragmentos y patrones son más amplios que un dominio: úsalos solo si hace falta.")
+            st.caption("Los fragmentos y patrones son más amplios que un dominio: úsalos solo si hace falta.")
         b1, b2 = st.columns(2)
-        ok = b1.form_submit_button("💾 Guardar cambios" if is_edit else "➕ Agregar exclusión", type="primary", use_container_width=True)
-        cancel = b2.form_submit_button("Cancelar", use_container_width=True) if is_edit else False
+        ok = b1.form_submit_button("Guardar cambios" if is_edit else "Agregar exclusión", type="primary", **ui.WIDE)
+        cancel = b2.form_submit_button("Cancelar", **ui.WIDE) if is_edit else False
     return ok, cancel, dict(
         scope=scope, site_id=site_id if scope == SCOPE_SITE else None, match_type=mtype,
         pattern=pattern, threat_type=threat_type, reason=reason,
@@ -218,19 +220,17 @@ def _rule_form(prefix, rule=None):
     
 
 def render_allowlist_manager():
-    st.markdown("### ✅ Lista permitida")
     st.caption(
         "Recursos legítimos ya aprobados (Google, YouTube, reCAPTCHA, Messenger…). "
         "El auditor **sigue detectándolos**, pero al reconocerlos como aprobados ya no los "
         "presenta como riesgo. *Global* = todas las campañas · *Campaña* = solo ese sitio."
     )
-    show_flash()
-    
-    with st.expander("➕ Agregar una exclusión", expanded=False):
-        ok, _cancel, data = _rule_form("allow_new")
+
+    with st.expander("Agregar una exclusión", expanded=False):
+        ok, _cancel, fields = _rule_form("allow_new")
         if ok:
             try:
-                rid = add_allowlist_rule(created_by="manual", **data)
+                rid = add_allowlist_rule(created_by="manual", **fields)
                 n = apply_rule_to_open_threats(rid)
                 flash("Exclusión agregada." + (f" {n} alerta(s) abierta(s) dejaron de mostrarse." if n else ""))
                 st.rerun()
@@ -241,14 +241,14 @@ def render_allowlist_manager():
     if edit_id:
         rule = get_allowlist_rule(edit_id)
         if rule:
-            st.markdown(f"#### ✏️ Editando exclusión #{edit_id}")
-            ok, cancel, data = _rule_form("allow_edit", rule)
+            st.markdown(f"#### Editando exclusión #{edit_id}")
+            ok, cancel, fields = _rule_form("allow_edit", rule)
             if cancel:
                 st.session_state.pop("allow_edit_id", None)
                 st.rerun()
             if ok:
                 try:
-                    update_allowlist_rule(edit_id, **data)
+                    update_allowlist_rule(edit_id, **fields)
                     st.session_state.pop("allow_edit_id", None)
                     flash("Exclusión actualizada.")
                     st.rerun()
@@ -277,7 +277,7 @@ def render_allowlist_manager():
     )]
     
     if not rules:
-        st.info("No hay exclusiones con estos filtros. Agrega una arriba o desde una alerta con **Agregar a lista permitida**.")
+        st.info("No hay exclusiones con estos filtros. Agrega una arriba o desde una alerta con **Permitir**.")
         return
     
     st.caption(f"{len(rules)} exclusión(es)")
@@ -286,32 +286,31 @@ def render_allowlist_manager():
         with st.container():
             c_pat, c_scope, c_stats, c_act = st.columns([3.2, 2, 1.6, 2.4])
             with c_pat:
-                badge = "🟢" if r["active"] else "⚪"
-                st.markdown(f"{badge} `{r['pattern']}`")
+                st.markdown(f"`{r['pattern']}`" + ("" if r["active"] else " · desactivada"))
                 st.caption(
                     f"{MATCH_TYPES[r['match_type']]}"
                     + (f" · solo «{THREAT_TYPE_LABELS.get(r['threat_type'], r['threat_type'])}»" if r["threat_type"] else "")
-                    + (f" · 📝 {r['reason']}" if r["reason"] else "")
+                    + (f" · {r['reason']}" if r["reason"] else "")
                 )
             with c_scope:
-                st.markdown("🌐 **Global**" if r["scope"] == SCOPE_GLOBAL else f"🎯 **{r['site_name'] or 'campaña eliminada'}**")
+                st.markdown("**Todas las campañas**" if r["scope"] == SCOPE_GLOBAL else f"**{r['site_name'] or 'campaña eliminada'}**")
                 st.caption(f"Creada {to_local_str(r['created_at'])} · {r['created_by'] or 'manual'}")
             with c_stats:
                 st.markdown(f"**{r['hit_count']}** aciertos")
                 st.caption(f"Último: {to_local_str(r['last_hit_at']) if r['last_hit_at'] else 'nunca'}")
             with c_act:
-                a1, a2, a3 = st.columns(3)
+                a1, a2, a3 = st.columns([1.5, 1, 1.1])
                 with a1:
-                    if st.button("⏸" if r["active"] else "▶", key=f"allow_tg_{rid}",
-                                 help="Desactivar" if r["active"] else "Activar", use_container_width=True):
+                    if ui.button("Desactivar" if r["active"] else "Activar", key=f"allow_tg_{rid}", quiet=True, **ui.WIDE):
                         set_allowlist_rule_active(rid, not r["active"])
+                        data.refresh()
                         st.rerun()
                 with a2:
-                    if st.button("✏️", key=f"allow_ed_{rid}", help="Editar", use_container_width=True):
+                    if ui.button("Editar", key=f"allow_ed_{rid}", quiet=True, **ui.WIDE):
                         st.session_state["allow_edit_id"] = rid
                         st.rerun()
                 with a3:
-                    if st.button("🗑", key=f"allow_dl_{rid}", help="Eliminar", use_container_width=True):
+                    if ui.button("Eliminar", key=f"allow_dl_{rid}", quiet=True, **ui.WIDE):
                         st.session_state[f"allow_confirm_{rid}"] = True
                         st.rerun()
             if st.session_state.get(f"allow_confirm_{rid}"):

@@ -4,8 +4,11 @@
 # Configuracion: sitios, dominios spam, alertas, reportes, log ciclo
 # =============================================================
 
-import streamlit as st
 import sys
+
+import streamlit as st
+
+from views import data, ui
 
 sys.path.insert(0, "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf")
 sys.path.insert(0, "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/scripts/python")
@@ -23,33 +26,20 @@ from database import (
     get_schedule_config,
     WEEKDAY_LABELS,
     to_local_str,
-    init_db,
 )
 
 _CSV_PATH = "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/config/sites.csv"
 
 
 def render():
-    init_db()
-    st.markdown("## ⚙️ Configuración")
-
-    tab1, tab2, tab3, tab4 = st.tabs(
-        [
-            "🌐 Sitios",
-            "🚫 Dominios spam",
-            "📧 Alertas",
-            "📋 Reportes y logs",
-        ]
-    )
-
-    with tab1:
-        _render_sites()
-    with tab2:
-        _render_spam_domains()
-    with tab3:
-        _render_alerts_config()
-    with tab4:
-        _render_reports_logs()
+    data.ensure_db()
+    ui.header("Configuración", "Campañas vigiladas, dominios de spam, correo de alertas y registro del bot.")
+    views = [("Sitios", _render_sites), ("Dominios spam", _render_spam_domains),
+             ("Alertas", _render_alerts_config), ("Reportes y logs", _render_reports_logs)]
+    for (tab, is_open), (_, draw) in zip(ui.tabs([v[0] for v in views], key="settings_tabs"), views):
+        if is_open:
+            with tab:
+                draw()
 
 
 # =============================================================
@@ -65,7 +55,7 @@ def _render_sites():
     if sites:
         for s in sites:
             with st.expander(
-                f"{'🟢' if s['active'] else '⚫'} {s['name']} — {s['url']}"
+                f"{s['name']} · {ui.short_url(s['url'])}" + ("" if s["active"] else " · en pausa")
             ):
                 with st.form(key=f"edit_site_{s['id']}"):
                     c1, c2 = st.columns(2)
@@ -91,10 +81,14 @@ def _render_sites():
                             key=f"old_dom_{s['id']}",
                         )
 
+                    confirm = st.checkbox(
+                        "Confirmo que quiero eliminar esta campaña con su historial, alertas y reportes",
+                        key=f"confirm_del_{s['id']}",
+                    )
                     col_save, col_del = st.columns(2)
                     with col_save:
                         if st.form_submit_button(
-                            "💾 Guardar", use_container_width=True
+                            "Guardar", **ui.WIDE
                         ):
                             try:
                                 upsert_site(
@@ -106,17 +100,20 @@ def _render_sites():
                                     active,
                                     old_domains=old_domains or None,
                                 )
-                                st.success("Sitio actualizado")
+                                data.refresh()
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Error actualizando sitio: {e}")
                     with col_del:
                         if st.form_submit_button(
-                            "🗑️ Eliminar", use_container_width=True
+                            "Eliminar", **ui.WIDE
                         ):
-                            delete_site(s["id"])
-                            st.warning(f"Sitio '{s['name']}' eliminado")
-                            st.rerun()
+                            if not confirm:
+                                st.error("Para eliminarla, marca antes la casilla de confirmación.")
+                            else:
+                                delete_site(s["id"])
+                                data.refresh()
+                                st.rerun()
 
     st.markdown("---")
     st.markdown("### Agregar nuevo sitio")
@@ -135,7 +132,7 @@ def _render_sites():
             )
 
         if st.form_submit_button(
-            "➕ Agregar sitio", use_container_width=True, type="primary"
+            "Agregar sitio", **ui.WIDE, type="primary"
         ):
             if not new_name or not new_url:
                 st.error("Nombre y URL son obligatorios")
@@ -174,7 +171,7 @@ def _render_sites():
                                 )
                     except Exception:
                         pass  # CSV sync es opcional — la BD es la fuente de verdad
-                    st.success(f"Sitio '{new_name}' agregado")
+                    data.refresh()
                     st.rerun()
                 except Exception as e:
                     st.error(f"Error: {e}")
@@ -202,7 +199,7 @@ def _render_spam_domains():
             label_visibility="collapsed",
         )
     with col_btn:
-        if st.button("➕ Agregar", use_container_width=True):
+        if st.button("Agregar", **ui.WIDE):
             if new_domain and "." in new_domain:
                 add_spam_domain(new_domain.lower().strip())
                 st.success(f"'{new_domain}' agregado")
@@ -225,10 +222,10 @@ def _render_spam_domains():
             with cols[j]:
                 col_d, col_x = st.columns([3, 1])
                 with col_d:
-                    st.caption(f"🚫 {domain}")
+                    st.caption(f"{domain}")
                 with col_x:
-                    if st.button(
-                        "✕", key=f"del_spam_{domain}", help=f"Eliminar {domain}"
+                    if ui.button(
+                        "Quitar", quiet=True, key=f"del_spam_{domain}", help=f"Eliminar {domain}"
                     ):
                         delete_spam_domain(domain)
                         st.rerun()
@@ -242,7 +239,7 @@ def _render_spam_domains():
 def _render_alerts_config():
     import os
 
-    st.markdown("### Configuración de emails de alerta")
+    st.markdown("### Correo de alertas")
     st.info(
         "Las credenciales SMTP se configuran via variables de entorno en el servidor. Aquí puedes verificar el estado actual."
     )
@@ -262,9 +259,9 @@ def _render_alerts_config():
     for var, label in cfg_vars:
         val = os.environ.get(var, "")
         if "PASSWORD" in var:
-            display = "***" if val else "⚠️ No configurado"
+            display = "***" if val else "No configurado"
         else:
-            display = val if val else "⚠️ No configurado"
+            display = val if val else "No configurado"
         color = "normal" if val else "off"
         c1, c2 = st.columns([2, 3])
         c1.caption(f"**{label}**")
@@ -276,14 +273,14 @@ def _render_alerts_config():
         sched = get_schedule_config()
         if sched["frequency"] == "weekly":
             resumen = (
-                f"🕐 Semanal — cada {WEEKDAY_LABELS.get(sched.get('weekday','mon'))} "
+                f"Semanal — cada {WEEKDAY_LABELS.get(sched.get('weekday','mon'))} "
                 f"a las {sched['hour']:02d}:{sched['minute']:02d} (hora de Colombia)"
             )
         else:
-            resumen = f"🕐 Diaria — todos los días a las {sched['hour']:02d}:{sched['minute']:02d} (hora de Colombia)"
+            resumen = f"Diaria — todos los días a las {sched['hour']:02d}:{sched['minute']:02d} (hora de Colombia)"
         st.caption(resumen)
         st.caption(
-            "Se configura con el botón **🕐 Frecuencia** en el Dashboard. "
+            "Se configura con el botón **Programación** de la pantalla Campañas. "
             "Las variables SAAF_SCHEDULE_HOUR / SAAF_SCHEDULE_MINUTE solo se usan "
             "como valor inicial si nunca se ha guardado una frecuencia desde ahí."
         )
@@ -292,7 +289,7 @@ def _render_alerts_config():
 
     st.markdown("---")
     st.markdown("**Probar configuración:**")
-    if st.button("📧 Enviar email de prueba"):
+    if st.button("Enviar email de prueba"):
         try:
             from alerts import send_to_all
 
@@ -311,9 +308,7 @@ def _render_alerts_config():
 
 
 def _render_reports_logs():
-    tab_reports, tab_logs = st.tabs(
-        ["📄 Reportes diarios", "🔄 Log del ciclo automático"]
-    )
+    tab_reports, tab_logs = st.tabs(["Reportes diarios", "Rondas automáticas"])
 
     with tab_reports:
         st.markdown("### Reportes diarios")
@@ -336,12 +331,12 @@ def _render_reports_logs():
                         if path.exists():
                             content = path.read_text(encoding="utf-8")
                             st.download_button(
-                                "⬇ Descargar",
+                                "Descargar",
                                 content,
                                 file_name=path.name,
                                 mime="text/plain",
                                 key=f"dl_report_{r['id']}",
-                                use_container_width=True,
+                                **ui.WIDE,
                             )
                         else:
                             st.caption("Archivo no encontrado")
@@ -361,24 +356,16 @@ def _render_reports_logs():
             return
 
         for log in logs:
-            icon = (
-                "✅"
-                if log["status"] == "ok"
-                else ("🔴" if log["status"] == "error" else "🔄")
-            )
+            state = {"ok": "completada", "error": "con error"}.get(log["status"], "en curso")
             started = to_local_str(log["started_at"]) if log["started_at"] else "—"
             finished = to_local_str(log["finished_at"]) if log["finished_at"] else "En curso"
 
             with st.expander(
-                f"{icon} {started} — {log['status'].upper()} — {log['sites_total']} sitios"
+                f"{started} · {state} · {ui.plural(log['sites_total'], 'campaña', 'campañas')}"
             ):
-                c1, c2, c3, c4, c5 = st.columns(5)
-                c1.metric("Total", log["sites_total"])
-                c2.metric("✅ OK", log["sites_ok"])
-                c3.metric("⚠️ Issues", log["sites_issues"])
-                c4.metric("🔴 Caídos", log["sites_down"])
-                c5.metric("❌ Errores", log["sites_error"])
-
+                ui.figures([("Campañas", log["sites_total"], None), ("Sin alertas", log["sites_ok"], None),
+                            ("Con alertas", log["sites_issues"], "med"), ("Caídas", log["sites_down"], "crit"),
+                            ("Con error", log["sites_error"], "crit")])
                 st.caption(f"Inicio: {started}  ·  Fin: {finished}")
                 if log["error_msg"]:
                     st.error(f"Error: {log['error_msg']}")

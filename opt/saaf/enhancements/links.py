@@ -49,6 +49,9 @@ def _is_trusted(reg: str) -> bool:
     return reg in TRUSTED_DOMAINS or institutional_domain(reg)
 
 
+MAX_OCCURRENCES = 500  # enlaces visibles (página y destino) que se guardan por dominio
+
+
 def extract_external_links(html_results: list, site_url: str, old_domains=None, niche: str = "") -> dict:
     """
     {dominio_registrable: info} con los enlaces <a href> a dominios ajenos al sitio.
@@ -92,7 +95,7 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None, 
             info = out.setdefault(
                 reg,
                 {"host": reg, "sample_url": href, "sample_urls": [], "links_count": 0, "pages": [],
-                 "anchors": [], "hidden_count": 0},
+                 "anchors": [], "hidden_count": 0, "occurrences": []},
             )
             info["links_count"] += 1
             if page not in info["pages"]:
@@ -102,8 +105,10 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None, 
             text = a.get_text(" ", strip=True)[:80]
             if text and text not in info["anchors"] and len(info["anchors"]) < 8:
                 info["anchors"].append(text)
+            hidden = True  # si no se puede comprobar, no se trata como visible
             try:
-                if _is_hidden_or_ancestor_hidden(a):
+                hidden = _is_hidden_or_ancestor_hidden(a)
+                if hidden:
                     texts = [_link_texts(a)]
                     if not institutional_exempt(href, texts, hidden=True):
                         if topic is None:
@@ -112,6 +117,11 @@ def extract_external_links(html_results: list, site_url: str, old_domains=None, 
                             info["hidden_count"] += 1
             except Exception:
                 pass
+            # Los visibles, uno por página y destino: pipeline._spam_link_items propone retirar los de spam. No los
+            # de un documento de otro dominio al que navegó la página: no están en su contenido.
+            if not hidden and not res.get("document_url") and len(info["occurrences"]) < MAX_OCCURRENCES:
+                if not any(o["page"] == page and o["href"] == href for o in info["occurrences"]):
+                    info["occurrences"].append({"page": page, "href": href, "anchor": text})
     return out
 
 
@@ -179,6 +189,7 @@ def heuristic_verdicts(domains: dict, niche: str = "", spam_domains=None, site_u
                 "all_pages": info["pages"],
                 "anchors": info["anchors"],
                 "hidden_count": info["hidden_count"],
+                "occurrences": info.get("occurrences") or [],
                 "verdict": verdict,
                 "confidence": tx.pct(p),
                 "reason": reason,
@@ -206,6 +217,7 @@ def apply_ai_verdicts(rows: list, ai_links: list) -> int:
         conf = max(0, min(100, int(v.get("confidence") or 0)))
         reason = str(v.get("reason") or "")[:240]
         if verdict == "legit" and row["hard_bad"]:
+            row["ai_legit"] = True  # no lo absuelve, pero sus enlaces no se retiran sin autorizacion
             continue  # la IA no puede absolver lo que la heuristica considera de riesgo
         if verdict != row["verdict"]:
             changed += 1

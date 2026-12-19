@@ -862,7 +862,11 @@ def unwrap_links(raw, resource, base, *, hidden=False):
     return unwrap_destinations(raw, {target: hidden}, base) if target else (raw, 0)
 
 
-def unwrap_destinations(raw, targets, base, seen_hidden=None):
+_TAGS = re.compile(r"<[^>]*>")
+_MEDIA = re.compile(r"<(?:img|picture|svg|video|audio|iframe|object|embed)\b", re.I)
+
+
+def unwrap_destinations(raw, targets, base, seen_hidden=None, spam_text=None):
     """Quita las etiquetas de los vínculos a cada destino de `targets` (identidad → hidden) y conserva su
     contenido.
 
@@ -888,7 +892,11 @@ def unwrap_destinations(raw, targets, base, seen_hidden=None):
     abierto un bloque o un elemento de formato, una tabla, un delimitador de Gutenberg, o Python y el navegador
     leen distinto un comentario, un elemento de texto o un svg), un destino oculto queda para revisión manual
     (ValueError): ni el corte entero ni quitar las etiquetas coincidirían con lo que muestra el navegador. Un
-    destino visible solo pierde las etiquetas, salvo que eso cambie lo que se ve fuera del vínculo."""
+    destino visible solo pierde las etiquetas, salvo que eso cambie lo que se ve fuera del vínculo.
+
+    spam_text (opcional): función que dice si el texto de un vínculo es spam. Un vínculo visible (hidden False) con
+    ese texto, sin imágenes y bien anidado se retira entero: si no, «1xBet – tu opción de apuestas» seguiría en la
+    página sin el enlace."""
     targets = {key: None if hidden is None else bool(hidden) for key, hidden in targets.items() if key}
     if not targets:
         return raw, 0
@@ -909,6 +917,13 @@ def unwrap_destinations(raw, targets, base, seen_hidden=None):
         lo oculta su propio <a>."""
         hidden = targets[match["key"]]
         return match["hidden"] if hidden else hidden is None and match["self_hidden"]
+
+    def spam(match):
+        """¿Vínculo visible cuyo texto es spam? Se retira con su texto."""
+        if spam_text is None or targets[match["key"]] is not False or not match["clean"] or match["unsafe"]:
+            return False
+        inner = raw[match["open"][1]:match["close"][0]]
+        return not _MEDIA.search(inner) and bool(spam_text(unescape(_TAGS.sub(" ", inner))))
 
     for match in parser.matches:
         hidden = targets[match["key"]]
@@ -953,7 +968,7 @@ def unwrap_destinations(raw, targets, base, seen_hidden=None):
                        and not match["styled"] else "una clase del tema en el propio vínculo")
             raise ValueError(f"{why} (por ejemplo, {example}): quitar sus etiquetas podría dejar el texto a la vista. "
                              "Requiere revisión manual.")
-    dropped = [m for m in parser.matches if cut(m)]
+    dropped = [m for m in parser.matches if cut(m) or spam(m)]
     for key, seen in (seen_hidden or {}).items():
         if key not in targets:
             continue

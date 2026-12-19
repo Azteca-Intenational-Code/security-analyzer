@@ -1,0 +1,27 @@
+# Tema del dashboard. Streamlit lee este archivo del directorio de arranque (opt/saaf).
+# El resto de colores está en views/ui.py. El acento no es rojo: el rojo queda para las alertas críticas.
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"
+
+# Streamlit 1.28 (el otro venv) ignora theme.light y theme.dark: solo lee este acento.
+[theme]
+primaryColor = "#0F6478"
+
+[theme.light]
+primaryColor = "#0F6478"
+backgroundColor = "#FBFCFC"
+secondaryBackgroundColor = "#F1F5F6"
+textColor = "#17222B"
+borderColor = "#DCE3E7"
+linkColor = "#0F6478"
+
+[theme.dark]
+primaryColor = "#3E9DB2"
+backgroundColor = "#0F171D"
+secondaryBackgroundColor = "#1A252D"
+textColor = "#E7EDF1"
+borderColor = "#2A3842"
+linkColor = "#5CB8CC"

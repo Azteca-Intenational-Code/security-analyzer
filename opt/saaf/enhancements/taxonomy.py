@@ -35,6 +35,11 @@ CATEGORY_ORDER = list(CATEGORY_LABELS)
 SPAM_CATEGORIES = {"casino", "pharmacy", "adult", "loans_crypto", "replicas", "services"}
 TOPIC_CATEGORIES = tuple(c for c in CATEGORY_ORDER if c in SPAM_CATEGORIES)
 
+# Operadores de apuestas: una página cuya ruta y cuyo texto nombran uno trata de ese operador
+# (/iniciar-sesion-en-1win-.../), no del juego en general (pipeline._content_evidence).
+BETTING_BRANDS = frozenset({"mostbet", "1win", "sbobet", "1xbet", "melbet", "parimatch", "betsson", "bet365", "bwin",
+                            "unibet", "pokerstars", "draftkings", "fanduel", "betway"})
+
 P_STRONG = 0.75
 P_WEAK = 0.30
 
@@ -181,6 +186,11 @@ def find_terms(texts: dict, niche: str = "") -> dict:
             if hit:
                 found.setdefault(cat, {})[term] = strength
     return found
+
+
+def strong_categories(found: dict) -> set:
+    """Categorías de spam de find_terms con algún término fuerte."""
+    return {cat for cat, terms in found.items() if cat in SPAM_CATEGORIES and "S" in terms.values()}
 
 
 def topic_probability(terms: dict) -> float:

@@ -129,6 +129,23 @@ def test_teams(site_id: int, progress=None) -> dict:
     return _teams_result(res, rc)
 
 
+def _send_teams_report(tgt: dict, report: dict) -> dict:
+    """Envía el informe completo, en uno o varios mensajes en orden. Cada parte lleva su propia referencia y se
+    verifica como un envío. Se detiene en la primera que no se entrega: las siguientes llegarían sin contexto."""
+    parts = reporting.teams_messages(report)
+    creds = cfgmod.get_teams_credentials(tgt["profile"])
+    results = []
+    for n, lines in enumerate(parts, 1):
+        res = teams_browser.send_message(tgt["chat_url"], tgt["chat_name"], lines, profile=tgt["profile"], creds=creds)
+        results.append(res)
+        if not res.get("ok"):
+            if len(parts) > 1:
+                res = {**res, "error": f"Parte {n} de {len(parts)}: {res.get('error') or res.get('code') or 'error'}"}
+            return res
+    return {**results[-1], "verified": all(r.get("verified") for r in results),
+            "marker": ", ".join(str(r["marker"]) for r in results if r.get("marker"))}
+
+
 def dispatch(site_id: int, report: dict, force: bool = False) -> list:
     """
     Envia el reporte segun la configuracion de la campania. Devuelve una lista
@@ -149,8 +166,7 @@ def dispatch(site_id: int, report: dict, force: bool = False) -> list:
                             "verified": False, "code": "CONFIG", "error": why})
         else:
             tgt = cfgmod.effective_teams(site_id)
-            res = teams_browser.send_message(tgt["chat_url"], tgt["chat_name"], reporting.teams_lines(report),
-                                             profile=tgt["profile"], creds=cfgmod.get_teams_credentials(tgt["profile"]))
+            res = _send_teams_report(tgt, report)
             _notify_session_problem(site_id, res)
             results.append(_teams_result(res, tgt))
     if cfg["email_enabled"] and cfg["emails"]:

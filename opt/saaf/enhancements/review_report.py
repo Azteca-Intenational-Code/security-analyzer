@@ -86,6 +86,8 @@ CITY_NAMES = {"Bogota": "Bogotá", "Mexico_City": "Ciudad de México", "New_York
 ALERT_NOUNS = {
     "external_script": ("script externo", "scripts externos"), "hidden_iframe": ("iframe oculto", "iframes ocultos"),
     "external_link_review": ("enlace externo", "enlaces externos"),
+    "visible_spam_link": ("enlace visible a un sitio de spam", "enlaces visibles a un sitio de spam"),
+    "spam_page": ("página de spam", "páginas de spam"),
     "hidden_spam_link": ("enlace oculto", "enlaces ocultos"), "obfuscated_js": ("script ofuscado", "scripts ofuscados"),
     "casino_pharma_adult": ("enlace con términos de spam", "enlaces con términos de spam"),
     "unexpected_language": ("página en otro idioma", "páginas en otro idioma"),
@@ -1854,13 +1856,6 @@ def _wp_edit_day(day, zone, ref_year):
     verb = "se modificó" if sum(counts.values()) == 1 else "se modificaron"
     return (f"El {_day(date.fromisoformat(day['date']), ref_year)} {verb} {kinds}. "
             f"Última modificación {_moment(_utc(day['latest']), zone, ref_year)}.")
-
-
-def latest_wordpress_edit(facts):
-    review = facts.get("review") or {}
-    days = ((review.get("changes") or {}).get("wp_edit_days") or {}).get("days") or []
-    when = _reviewed_local(facts)
-    return _wp_edit_day(days[0], review.get("timezone") or "UTC", when.year if when else None) if days else ""
 
 
 def _change_lines(review, zone, ref_year, authors, safe_resource):

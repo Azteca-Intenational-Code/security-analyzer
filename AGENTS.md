@@ -9,7 +9,7 @@ La rama `feature/informe-langgraph` incorpora este flujo al lanzar una auditorí
 1. Instalar las dependencias del dashboard y del informe desde el venv del checkout. En este worktree se probó Python 3.11 y el manifiesto Node versionado.
 2. Desde el 17-dic-2026 el informe detallado es el reporte de todas las campañas, con la lectura pública de WordPress (`config.SITE_DEFAULTS`). Una campaña sin esa sección guardada lo tiene activado. Para desactivarlo o ajustar el alcance, abrir **Auditoría IA → Campañas → Informe detallado**.
 3. Configurar el alcance. Para un caso como el ejemplo, usar una ventana de 30 días, lectura pública de WordPress, posts recientes, ruta `/blog/`, hasta 10 entradas visibles, páginas prioritarias con doble captura y rutas que deban vigilarse. Los límites de intentos de páginas y rutas vigiladas son independientes. La zona IANA, por ejemplo `America/Chicago`, se aplica a las fechas de evidencia.
-4. Ejecutar **Auditar ahora**. En **Auditoría IA → Reportes** aparecen la cobertura por tipo, las rutas y reintentos, las diferencias, las consultas a Google y la evidencia descargable. El correo muestra el informe completo y Teams muestra un resumen con la referencia al dashboard si esos canales están configurados.
+4. Ejecutar **Auditar ahora**. En **Auditoría IA → Reportes** aparecen la cobertura por tipo, las rutas y reintentos, las diferencias, las consultas a Google y la evidencia descargable. El correo y Teams llevan el informe completo si esos canales están configurados. Teams lo reparte en varios mensajes si no cabe en uno.
 
 Comandos de desarrollo en Windows desde la raíz del worktree, con las dependencias base de SAAF instaladas.
 
@@ -91,6 +91,37 @@ Instalar `opt/saaf/scripts/wordpress/saaf-elementor.php` en `wp-content/mu-plugi
 
 Validación local del 14-dic-2026 con WordPress 7.2 y Elementor 4.4.3. La auditoría registró dos correcciones: un botón de la página y un editor de texto en una plantilla compartida por dos páginas. Chrome comprobó las dos páginas antes y después. Se conservaron el texto, el botón y el enlace legítimo. Una segunda solicitud para la misma plantilla registró que el destino ya no aparecía. La API rechazó una lectura anónima y una escritura con huella obsoleta. La reversión restauró el JSON original y los enlaces de prueba. Se usó Puppeteer para capturar localhost. Las cinco suites de Python dieron 198 casos aprobados y uno omitido (simulación Postman). Las tres suites de Node dieron ocho casos aprobados.
 
+### Lo que supera el umbral se corrige solo
+
+Cambio del 18-dic-2026, a petición del usuario, tras la auditoría 473 (campaña 172), que encontró spam con un 98 % y no corrigió nada. Con `auto_fix` activo, la simulación desactivada y la acción permitida, una corrección con la confianza del umbral no pide autorización en estos casos:
+
+- **Enlaces visibles de spam** (`visible_spam_link`, `pipeline._spam_link_items`). Antes, un enlace visible a `1xbet.pe` quedaba en `external_link_review`, sin acción. Ahora hay un elemento por página y destino, y lo retira `remove_link`.
+  - Se retira solo si el dominio del destino lleva un término fuerte de spam, si es probable (`items.probable_link_destination`) o si lo llevan la ruta y el texto y la IA también pide revisarlo.
+  - Pide autorización si el término solo está en la ruta o en el texto, si la página trata del mismo tema o si la IA lo considera coherente.
+  - Nunca se propone un organismo público, una plataforma conocida, un destino de la lista permitida ni uno de una categoría que el nicho exime.
+  - Si alguna de las páginas es editable (`extract_post_id`), no se listan la portada ni los archivos de categoría, etiqueta o autor, que muestran la misma plantilla.
+- **Enlaces ocultos** con un término fuerte de spam en su dirección (`items.spam_words_in_url`), aunque no tengan una señal de reputación.
+- **Páginas de spam que nadie marcó** (`spam_page`, `pipeline._spam_page_items`). Un post de «1win» en español no tiene un patrón de URL conocido ni otro idioma, y no generaba acción. Se crea el elemento si la página tiene `content_evidence` o `brand_evidence`: tres términos, uno fuerte, y un operador de apuestas (`taxonomy.BETTING_BRANDS`) en la ruta y en el texto. `brand_evidence` va sola a la papelera solo si la IA también la clasifica como spam: una noticia sobre un operador es legítima.
+- **Intentos anteriores.** Dos intentos fallidos ya no piden autorización: la corrección se repite en cada auditoría, después de las demás. `replace_link` conserva su límite.
+- **Destinos probables.** `auto_fix_probable_links` vale `True` por defecto.
+
+Siguen pidiendo autorización: la retirada de scripts, la portada de un idioma, lo que la IA considera legítimo, lo que una persona revirtió (un enlace, en ninguna página del sitio) y lo que pasa del tope de acciones por auditoría. La portada sigue protegida.
+
+Otros cambios del motor:
+
+- El texto de un enlace visible se retira con él si es spam por sí mismo (`remediation._spam_text`): antes quedaba «1xBet – tu opción de apuestas» en la página. Un texto normal o una imagen se conservan. En Elementor también se vacía el texto de un botón, un encabezado o un elemento de lista.
+- Si una corrección edita una plantilla compartida, las demás páginas donde el enlace ya no aparece cuentan como corregidas. La portada y los archivos no editables no cuentan como correcciones fallidas: los comprueba la auditoría siguiente.
+- La confianza de una página que iría a la papelera sale solo de su contenido propio (`pipeline._evidence_terms`). Antes, el enlace del pie daba a `/sample-page/` un 95 % de casino. La de un enlace externo sale de su destino y su texto, no de la ruta de la página ni del motivo que escribió la IA.
+- Si la confianza baja del mínimo, la solicitud pendiente caduca.
+
+Pruebas: `tests/test_auto_remediation.py` y `test_the_audit_removes_a_visible_betting_link_with_its_text` en `test_review_langgraph.py`. Resultado del 18-dic-2026: las once suites Python dan 992 OK y 1 omitida con Python 3.11 y con los dos venvs que reproducen el servidor; `t_orch_*` sigue en 43 OK / 0 FAIL, fase 2 pasa entera y Node da 8/8.
+
+Límites:
+
+- El texto «ERtporn» que dejó en el pie la retirada de `beeg.porn` del 17-dic no tiene enlace: el motor no lo quita.
+- Un enlace de spam que solo está en la portada no se retira, porque está protegida.
+- Una página legítima que enlaza a la vista a un cliente del sector del juego (`casinodelsol.com`) pierde ese enlace si la IA no lo considera coherente. Para conservarlo, añadirlo a la lista permitida o a **Servicios de terceros**.
+
 ### Enlaces rotos y sustitución por una página parecida
 
 Después de cada auditoría, `enhancements/link_check.py` comprueba los enlaces de todas las páginas cargadas, internos y externos, con el reporte versión 1 y con el 2. Se activa por campaña en **Campañas → Reportes → Comprobar enlaces rotos** (`quality.broken_links`, activado por defecto) y `SAAF_LINK_CHECK=0` lo apaga en todas.
@@ -148,7 +179,7 @@ Revisión del 17-dic-2026. Regla de la campaña: un enlace a una página de gobi
 
 Dos verificaciones adversariales posteriores corrigieron las reparaciones.
 
-**Papelera (`trash_post`).** Además de esas condiciones, exige `content_evidence` (`pipeline._content_evidence`). Se busca en el contenido propio de la página (`pipeline._own_content`):
+**Papelera (`trash_post`).** Además de esas condiciones, exige `content_evidence` (`pipeline._content_evidence`) o, desde el 18-dic-2026, `brand_evidence` con la IA de acuerdo (ver **Lo que supera el umbral se corrige solo**). Se busca en el contenido propio de la página (`pipeline._own_content`):
 
 - el `<title>` y el texto visible, hasta 5 000 caracteres;
 - sin lo oculto con estilo en línea o clases, sin `script`, `style`, `noscript` ni `template`;
@@ -282,9 +313,36 @@ Límites:
   - La captura de Chromium (`_captured_links`) no tiene el tema de la página: un organismo con palabras de spam no queda exento.
 - **Ocultación que no se detecta.** No se detecta la ocultación por una hoja de estilo del tema ni por `width:0` en un contenedor flex.
 
+### Interfaz del dashboard
+
+Rediseño del 18-dic-2026. Antes, cada clic leía todas las filas abiertas (551 681 en producción) y recalculaba el hash de la contraseña.
+
+**Módulos de `views/`**
+
+- `ui.py`: vocabulario de severidades y estados, piezas (cabecera, cifras, etiquetas, paginador), estilos con `light-dark()` y texto seguro (`html_text`, `html_block`, `md_safe`, `defang_text`). Todo texto del sitio auditado pasa por esas funciones. También adapta las diferencias entre Streamlit 1.28 (venv del scheduler) y 1.66 (dashboard): usar `ui.button`, `ui.tabs`, `ui.choice` y `**ui.WIDE` en lugar de las llamadas directas.
+- `data.py`: lecturas en caché 20 s (`threat_groups`, `sites`, `pending_authorizations`). Toda acción que escriba llama a `data.refresh()`. No llamar `data` a una variable local.
+- `threats_ui.py`: interpretación de una alerta (antes en `site_detail.py`) y lista con sus acciones, compartida por **Alertas** y el detalle de una campaña.
+- `.streamlit/config.toml`: temas claro y oscuro. Streamlit lo lee porque arranca desde `opt/saaf`.
+
+**Alertas vigentes.** Cada auditoría vuelve a guardar lo que encuentra, una fila por página. Las pantallas muestran solo lo de la última auditoría con resultado de cada campaña activa, agrupado por campaña, severidad, tipo y dominio del recurso (`database.get_threat_groups`). Sin recurso, el JavaScript ofuscado es una alerta por campaña y lo demás, una por página y descripción. Por eso las cifras son mucho menores que antes. El menú cuenta las críticas y altas. Todas las filas siguen en **Historial**, que filtra y pagina en SQL (`search_threats`).
+
+- «Corregida» y «Falso positivo» (`close_threat_groups`) actúan sobre el grupo entero y sobre las repeticiones abiertas de auditorías anteriores con los mismos recursos en las mismas páginas. La acción en bloque pide confirmación.
+- «Permitir» propone el dominio si el grupo tiene varios recursos, salvo que sea el del propio sitio.
+- Las pestañas solo ejecutan la abierta (1.66). El panel de auditorías en curso se refresca solo, sin redibujar la página.
+- `init_db` crea cuatro índices en `threats`: el primer arranque tarda unos segundos más con la BD de producción.
+- Eliminar una campaña exige marcar una casilla.
+
+Tiempos en local con 199 314 filas y Streamlit 1.66, de clic a pantalla lista (incluyen 0,6 s de espera de la medición): Alertas 6,0 → 1,3 s; Historial 5,7 → 0,7 s; Auditoría IA 5,5 → 0,8 s; Configuración 3,6 → 1,0 s; Campañas 3,7 → 0,7 s; detalle 5,1 → 1,1 s. La primera visita tras arrancar el servidor tarda más (Historial, 2,7 s; en otra medida con el equipo cargado, 5,7 s).
+
+En el servidor, sobre una copia de la BD real (63 alertas vigentes; 1038 MB), con AppTest y unos 0,8 s de arranque en cada medida: la primera carga tarda de 1 a 4,3 s y la segunda, unos 0,9 s, salvo Alertas (2,3 s) y el detalle de la campaña con más hallazgos (3,3 s). En esas dos pesa la lectura de las páginas y recursos de cada tarjeta (`get_group_values`), que no está en caché.
+
+Pruebas: `tests/test_dashboard_ui.py` (agrupación, cierre, historial, pantallas y acceso) y `tests/test_fase5_ui.py`, corregida: insertaba rutas de Windows sin escapar, una de sus funciones no se ejecutaba y salía siempre con código 0. Da 47 OK / 0 FAIL con 1.28 y 1.66.
+
+Límites: en 1.28 no hay tema oscuro propio, iconos ni tarjetas con borde, y se ejecutan todas las pestañas. Lo que cambia el scheduler puede tardar hasta 20 s en verse.
+
 ### Informe narrativo (versión 2)
 
-`review_report.py` convierte los hechos en el informe del ejemplo de referencia. El correo, el dashboard y Teams comparten veredicto y secciones, en este orden: veredicto, **Qué revisé**, **Cambios respecto a la revisión anterior**, **Detalles menores (no son malware)**, **Acciones en WordPress** y **Fuentes**. Debajo queda el detalle técnico tradicional. Teams resume el veredicto, hasta tres señales y las acciones, y remite al dashboard. Ninguna versión muestra ya «Análisis general»: el análisis se sigue calculando, porque la IA puede elevar el estado del sitio, y su nota de error se muestra, pero repetía el resumen, los grupos y los enlaces externos. Los términos, las huellas de código y el patrón común de un grupo pasan a sus líneas. Por lo demás, los reportes versión 1 conservan su formato y sus frases. Solo reciben las correcciones de hechos que comparten con la versión 2, a través de `ai_context.fallback_analysis` y `reporting`: dominios desarmados, «y N más» con el total real, la frase de primera auditoría y la concordancia. Las funciones compartidas distinguen la versión con `narrative`.
+`review_report.py` convierte los hechos en el informe del ejemplo de referencia. El correo, el dashboard y Teams comparten veredicto y secciones, en este orden: veredicto, **Qué revisé**, **Cambios respecto a la revisión anterior**, **Detalles menores (no son malware)**, **Acciones en WordPress** y **Fuentes**. Debajo queda el detalle técnico tradicional. Desde el 18-dic-2026 Teams recibe el informe completo, con las mismas secciones y el mismo detalle técnico que el correo: `reporting.teams_messages` lo reparte en mensajes numerados («parte 1 de 2») de hasta 5 500 caracteres, cortando entre secciones cuando se puede. `distribution._send_teams_report` los envía en orden, verifica cada uno con su propia referencia y se detiene en el primero que no se entrega. Ninguna versión muestra ya «Análisis general»: el análisis se sigue calculando, porque la IA puede elevar el estado del sitio, y su nota de error se muestra, pero repetía el resumen, los grupos y los enlaces externos. Los términos, las huellas de código y el patrón común de un grupo pasan a sus líneas. Por lo demás, los reportes versión 1 conservan su formato y sus frases. Solo reciben las correcciones de hechos que comparten con la versión 2, a través de `ai_context.fallback_analysis` y `reporting`: dominios desarmados, «y N más» con el total real, la frase de primera auditoría y la concordancia. Las funciones compartidas distinguen la versión con `narrative`.
 
 - **Veredicto** (`verdict()`): ✅ limpio, 🟠 requiere revisión, ⚠️ revisión incompleta, 🔴 comprometido. ✅ exige todas estas condiciones:
   - Ninguna señal de seguridad.
@@ -382,7 +440,6 @@ El scraper y la prueba de Node respetan `PUPPETEER_EXECUTABLE_PATH`. Si Puppetee
 
 Límites conocidos del informe:
 
-- Teams muestra «14: 40» en lugar de «14:40». `teams_browser.sanitize_line` inserta un espacio después de los dos puntos.
 - Las heurísticas se contrastaron con un solo sitio real (Elementor). Siguen sin contrastar:
   - la región del cuerpo en temas sin `<main>`;
   - el extracto sin título ni metadatos;
@@ -548,7 +605,7 @@ Efectos de una sola vez en el primer ciclo (consultas de solo lectura del 2026-1
 - Desde el 29-nov ninguna página llevó a un documento de otro dominio: no vuelven alertas ya omitidas ni aparecen enlaces ocultos nuevos por una navegación.
 - El sitio 172 tiene `auto_fix` sin `dry_run`. De sus solicitudes «ya se intentó corregir sin éxito», solo una es de la portada sin barra, que está protegida.
 
-Producción se actualizó con `desplegar` dos veces:
+Producción se actualizó con `desplegar` cinco veces:
 
 - El 14-dic-2026 a las 15:36: paquete `ac6d5020673d171c`, respaldo `~/saaf_backups/20261214-153645`.
 - El 17-dic-2026 a las 14:34, con los enlaces rotos, sin «Análisis general» y con las reglas de **Qué cuenta como spam: papelera y enlaces ocultos**: árbol `0faea70c48d6`, sin commit, paquete `6b7799fb80e4ab64`, respaldo `~/saaf_backups/20261217-143428`.
@@ -556,6 +613,15 @@ Producción se actualizó con `desplegar` dos veces:
   - El scheduler y el dashboard arrancaron sin tracebacks y siguieron en marcha a los 65 s.
   - La BD se respaldó con `quick_check` ok.
 - El 17-dic-2026 a las 15:53, con el informe detallado activado por defecto en todas las campañas y el SMS retirado: árbol `3d0a38733eeb`, paquete `fbf706b0914db8ff`, respaldo `~/saaf_backups/20261217-155317`. Copió 11 archivos y el scheduler y el dashboard arrancaron sin tracebacks.
+  - La primera auditoría tras el despliegue (campaña 172) generó el reporte versión 2 con su captura.
+- El 18-dic-2026 a las 09:56, con **Lo que supera el umbral se corrige solo** y el informe completo en Teams: árbol `7ed6cd4fd2e2`, sin commit, respaldo `~/saaf_backups/20261218-095638`. Copió 17 archivos; los 92 que pone el paquete coinciden con él y el scheduler y el dashboard arrancaron sin tracebacks. El usuario pidió no esperar a las 12:00: se usó una copia del guion (`desplegar-hoy.sh`, solo en ese paquete) con el límite de la ventana en las 09:00. Las demás comprobaciones no cambiaron.
+- El 18-dic-2026 a las 10:55, con la **Interfaz del dashboard** rediseñada: árbol `f4cc1dd63ecb`, sin commit, respaldo `~/saaf_backups/20261218-105527`. Copió 21 archivos; los 97 que pone el paquete coinciden con él y el scheduler y el dashboard arrancaron sin tracebacks. El usuario pidió no esperar a las 12:00: se usó otra vez una copia del guion con el límite en las 09:00.
+- El 17-dic-2026, a petición del usuario, se cambió la BD de producción para que el bot retire solo el enlace oculto a `beeg.porn` de la campaña 172. Ese enlace estaba en una plantilla de Elementor de unas 30 páginas, y sus 36 solicitudes pedían autorización con un 98 % de confianza. Se hicieron tres cambios:
+  - se activó `auto_fix_probable_links` en la campaña;
+  - se reinició `enh_finding_state.remediation_attempts` de sus 33 hallazgos, porque los intentos habían fallado en noviembre con el editor anterior al de Elementor;
+  - se anuló el rechazo del 10-dic (solicitud 116, ahora `EXPIRED` con `prev_status=REJECTED`).
+
+  Los valores anteriores están en `~/saaf_deploy/antes-beeg-20261217.json`.
 
 ### URL final del scraper
 

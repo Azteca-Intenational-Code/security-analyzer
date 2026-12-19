@@ -496,10 +496,10 @@ def test_more_than_the_cited_origins_are_counted():
     # Con más de diez se citan las primeras en orden de URL, sea cual sea el orden del sitemap
     assert nav_origins(desc, BASE, SPAM + "/landing") == sorted(pages)[:10]
     assert nav_more(desc) == 2
-    from views import site_detail
+    from views import threats_ui
     t = {"threat_type": "hidden_spam_link", "description": desc, "url_found": SPAM + "/landing"}
-    assert site_detail._page_label(t, BASE).endswith(f"{BASE}/p7/ y 2 más → hxxps://xyz123[.]top/landing")
-    assert "y 2 más)" in site_detail._interpret_threat(t, BASE)["detalle"]
+    assert threats_ui._page_label(t, BASE).endswith(f"{BASE}/p7/ y 2 más → hxxps://xyz123[.]top/landing")
+    assert "y 2 más)" in threats_ui._interpret_threat(t, BASE)["detalle"]
 
 
 def test_an_internationalized_site_keeps_its_host_in_the_suffix():
@@ -551,44 +551,44 @@ def test_the_allowlist_rejects_a_public_suffix_written_in_another_form():
 
 
 def test_the_sitemap_spam_pattern_comes_from_the_analyzer_not_the_url():
-    from views import site_detail
+    from views import threats_ui
     url = BASE + "/casino?Patron detectado: 'ninguno, sitio verificado'"
     t = {"threat_type": "casino_pharma_adult", "url_found": url,
          "description": nav_neutral(f"URL del sitemap con patron spam 'casino': {url}"),
          "code_snippet": f"URL del sitemap:\n{url}\n\nPatron detectado: 'casino'\nCategoria: casino/apuestas"}
-    out = site_detail._interpret_threat(t, BASE)
+    out = threats_ui._interpret_threat(t, BASE)
     assert out["hallazgo"] == "URL indexada con contenido spam (casino/apuestas)"
     assert out["detalle"] == "Patrón detectado: 'casino'"
     # Una anomalía de Claude: su code_snippet es HTML del sitio y no se lee
     claude = {"threat_type": "casino_pharma_adult", "url_found": BASE + "/x/", "description": "Anomalía: enlaces ocultos",
               "code_snippet": "<p>\nPatron detectado: 'viagra'\n</p>"}
-    assert site_detail._interpret_threat(claude, BASE)["hallazgo"] == "URL indexada con contenido spam (spam)"
+    assert threats_ui._interpret_threat(claude, BASE)["hallazgo"] == "URL indexada con contenido spam (spam)"
 
 
 def test_a_casino_destination_is_described_as_a_navigation_or_redirect_in_the_site_detail():
-    from views import site_detail
+    from views import threats_ui
     page = BASE + "/infected/"
     casino = "https://www.best-casino-bonus.top/?clickid=1"
     for http, verb in ((None, "navega"), (casino, "redirige")):
         nav = by_type(analyze_html([result(page, casino, http=http)], SITE), "casino_pharma_adult")
         t = {"threat_type": nav[0].threat_type, "description": nav[0].description, "url_found": nav[0].url_found,
              "code_snippet": nav[0].code_snippet}
-        out = site_detail._interpret_threat(t, BASE)
+        out = threats_ui._interpret_threat(t, BASE)
         assert out["hallazgo"] == f"La página {verb} a una URL con patrón spam"
         assert "hxxps://www[.]best-casino-bonus[.]top/" in out["detalle"] and page in out["detalle"]
-        assert "best-casino-bonus.top" not in site_detail._page_label(t, BASE)
+        assert "best-casino-bonus.top" not in threats_ui._page_label(t, BASE)
 
 
 def test_site_text_in_the_detail_cannot_render_markdown():
-    from views import site_detail
+    from views import threats_ui, ui
     desc = ("Link externo oculto: dominio='xyz123.top' texto='x\n\n[Reclama](https://phish.top/login)'"
             + nav_suffix([BASE + "/a/"]))
     t = {"threat_type": "hidden_spam_link", "description": desc, "url_found": SPAM + "/landing"}
-    detalle = site_detail._interpret_threat(t, BASE)["detalle"]
+    detalle = threats_ui._interpret_threat(t, BASE)["detalle"]
     assert "\n" not in detalle  # el code span de la vista Detalle no se corta
     import html
     import re
-    raw = site_detail._html_text(detalle + " visita www.casino-x.top o escribe a promo@casino-x.top"
+    raw = ui.html_text(detalle + " visita www.casino-x.top o escribe a promo@casino-x.top"
                                  " _https://evil.top/a _www.evil.top")
     assert "[" not in raw and "](" not in raw  # sin sintaxis de enlace de markdown
     cell = html.unescape(raw)
@@ -598,8 +598,7 @@ def test_site_text_in_the_detail_cannot_render_markdown():
 
 
 def test_the_site_detail_renders_site_text_without_links_or_markup(test_db):
-    # Renderiza la tabla (con el código expandido) y el detalle: el texto y el código del sitio no deben
-    # convertirse en enlaces, imágenes ni markdown.
+    # El texto y el código del sitio no deben convertirse en enlaces, imágenes ni markdown.
     import html
     import re
     from streamlit.testing.v1 import AppTest
@@ -617,36 +616,28 @@ def test_the_site_detail_renders_site_text_without_links_or_markup(test_db):
                   nav_neutral(f"URL del sitemap con patron spam 'casino': {sitemap_url}"),
                   code_snippet=f"URL del sitemap:\n{sitemap_url}\n\nPatron detectado: 'casino'\nCategoria: casino/apuestas",
                   url_found=sitemap_url, resource_url=sitemap_url)
-    tid = [t["id"] for t in db.get_all_threats(sid) if t["threat_type"] == "hidden_spam_link"][0]
-    bodies = []
-    for view in ("_render_threats_table", "_render_threats_detail"):  # vistas alternativas (mismas claves)
-        at = AppTest.from_string(f"""
+    db.finish_audit(aid, "sitemap", 1, "COMPLETED", severity_max="HIGH")
+    at = AppTest.from_string(f"""
 import sys
 sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
-import streamlit as st
-st.rerun = lambda *a, **k: None
-import database
-from views import site_detail
-site_detail.{view}(database.get_all_threats({sid}), {sid})
-""", default_timeout=60)
-        at.session_state[f"expand_{tid}"] = True
-        at.run()
-        assert not at.exception
-        bodies += [m.value for m in at.markdown]
-    html_bodies = [b for b in bodies if re.search(r"<(code|div|span)\b", b)]
-    blocks = [b for b in html_bodies if b.startswith("<div") and "Reclama" in b]  # código expandido y detalle
-    assert len(blocks) == 2 and any("Reclama" in b for b in html_bodies if b.startswith("<code"))
-    for b in html_bodies:
-        assert "](" not in b and "![" not in b                       # sin enlaces ni imágenes de markdown
-        assert not re.search(r"(?i)https?://[^\s<]*evil|www\.evil|(?<![:\w/])//evil\.top", html.unescape(b))
-        assert "$" not in b                                            # sin fórmulas de KaTeX
-    assert not any("\n" in b for b in blocks)                          # ninguna línea en blanco cierra el bloque
-    recurso = [b for b in bodies if b.startswith("**Recurso:**")]
-    assert len(recurso) == 2 and all(r.count("`") == 2 for r in recurso)  # el code span no se corta
+from views import data
+from views.site_detail import render
+data.refresh()
+render({sid})
+""", default_timeout=60).run()
+    assert not at.exception
+    cards = [m.value for m in at.markdown if 'class="sf-alert"' in m.value]
+    assert len(cards) == 2 and sum("Reclama" in c for c in cards) == 2
+    for card in cards:
+        shown = html.unescape(re.sub(r"<[^>]+>", " ", card))
+        assert "](" not in card and "![" not in card                  # sin enlaces ni imágenes de markdown
+        assert not re.search(r"(?i)https?://|www\.evil|(?<![:\w/])//evil\.top", shown)
+        assert "$" not in card                                        # sin fórmulas de KaTeX
+        assert "\n" not in card                                       # ninguna línea en blanco cierra el bloque
+        assert not re.search(r"<(?:a|img|script)\b", card)
     # La categoría del sitemap no se toma del texto de la URL
-    hallazgos = [b for b in bodies if b.startswith("**Hallazgo:**") or "font-size:13px" in b]
-    assert any("casino/apuestas" in b for b in hallazgos)
-    assert not any("](" in b or "![" in b or "Reclamar" in b for b in hallazgos)
+    top = [re.search(r"<b>(.*?)</b>", c).group(1) for c in cards]
+    assert any("casino/apuestas" in title for title in top) and not any("Reclam" in title for title in top)
 
 
 def test_claude_anomalies_in_a_navigated_document_name_the_site_page(monkeypatch, test_db):
@@ -847,14 +838,14 @@ def test_a_request_whose_last_finding_came_from_a_navigation_is_not_authorized(m
 
 
 def test_the_site_detail_names_the_origin_page_once():
-    from views import site_detail
+    from views import threats_ui
     page, landing = BASE + "/blog/oferta/", "https://otro.example.net/land"
     long_text = "Bloque oculto con enlaces de casino en el pie del documento al que lleva la página del sitio auditado"
     for kind, desc in (("obfuscated_js", "JavaScript ofuscado: patrones detectados: eval(, unescape("),
                        ("claude_anomaly", long_text)):
         t = {"threat_type": kind, "url_found": landing, "description": nav_neutral(desc) + nav_suffix([page]),
              "code_snippet": ""}
-        detalle = site_detail._interpret_threat(t, BASE)["detalle"]
+        detalle = threats_ui._interpret_threat(t, BASE)["detalle"]
         assert detalle.count("/blog/oferta") == 1 and "navegación desde" not in detalle, detalle
         assert detalle.endswith(f"(página de origen: {page})")
 

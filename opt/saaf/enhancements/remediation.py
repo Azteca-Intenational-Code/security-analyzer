@@ -12,13 +12,16 @@
 #   5. el hallazgo esta corroborado por indicadores deterministicos
 #      (la IA sola no basta);
 #   6. no se supero el tope de acciones automaticas por auditoria;
-#   7. el elemento no se intento corregir ya 2 veces sin exito;
-#   8. para la papelera, la pagina trata de spam (titulo, h1 o ruta), su
+#   7. ninguna persona rechazo ni revirtio esa correccion (un intento
+#      fallido no pide autorizacion: se repite en la siguiente auditoria,
+#      despues de los demas);
+#   8. para la papelera, la pagina trata de spam (titulo o ruta), su
 #      contenido propio lo muestra y enlaza a un destino de spam
-#      (content_evidence, ver pipeline._content_evidence): la URL, el
+#      (content_evidence, ver pipeline._content_evidence) o trata de un
+#      operador de apuestas y la IA coincide (brand_evidence): la URL, el
 #      idioma o la IA no bastan; y
 #      el analisis de IA no la considera legitima (ai_legit_vote: la IA
-#      puede frenar la papelera, nunca autorizarla).
+#      puede frenar una correccion, nunca autorizarla).
 # La portada nunca va a la papelera; la portada de un idioma (/en/), solo
 # con autorización y si su contenido muestra spam. Un
 # enlace a un organismo publico o a una guia relacionada con el tema de la
@@ -31,7 +34,8 @@
 # Enlaces internos rotos (process_broken_links, accion replace_link): con
 # wp.replace_broken_links activo, se propone cambiar el destino de un enlace
 # 404/410 por la pagina parecida que sugiere link_check. Se aplica sola con las
-# condiciones 1, 2, 4, 6 y 7 (la puntuacion de la sugerencia hace de confianza),
+# condiciones 1, 2, 4 y 6 y menos de MAX_ATTEMPTS intentos (la puntuacion de la
+# sugerencia hace de confianza),
 # si link_check no pide revisarla, si ninguna persona rechazo o revirtio una
 # sustitucion de ese enlace y si no se edito ya WordPress para sustituirlo; si
 # no, queda pendiente de autorizacion (como mucho MAX_REPLACE_REQUESTS abiertas
@@ -58,7 +62,7 @@ from database import get_conn
 from . import config as cfgmod
 from . import elementor_links, history, link_check, store, wp_links
 from . import taxonomy as tx
-from .items import destination_group, norm_page, page_path, res_key
+from .items import SPAM_LINK_TYPES, destination_group, norm_page, page_path, res_key
 from .log import get_logger
 from .wordpress import (
     WPClient, WPError, _same_page, is_front_page, is_language_home, legit_preserved, kept_hrefs, strip_code,
@@ -87,7 +91,8 @@ STATUS_LABEL = {
 }
 
 AUTO_CATEGORIES = tx.SPAM_CATEGORIES | {"language", "injected_links"}
-MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 2  # intentos sin éxito tras los que una corrección va al final (y replace_link pide autorización)
+GONE = "El destino ya no aparece en la página renderizada."
 MAX_LINKS_PER_EDIT = 20
 MAX_ELEMENTOR_BYTES = 2_000_000
 BROKEN_CATEGORY = "broken_link"
@@ -124,7 +129,8 @@ RECHECK_SECONDS = 60.0
 # seguridad propuesta o aplicada. No cuentan un script de terceros sin indicios ni un enlace externo por revisar
 # (categoría external_review), salvo que su clasificación sea de spam.
 BLOCKING_CATEGORIES = frozenset(tx.SPAM_CATEGORIES | {"injected_links", "scripts", "language"})
-BLOCKING_TYPES = frozenset({"hidden_spam_link", "casino_pharma_adult", "obfuscated_js", "hidden_iframe",
+BLOCKING_TYPES = frozenset({"hidden_spam_link", "visible_spam_link", "spam_page", "casino_pharma_adult",
+                            "obfuscated_js", "hidden_iframe",
                             "unexpected_language", "claude_anomaly"})
 SECURITY_ACTIONS = ("trash_post", "remove_code", "remove_link")
 
@@ -136,9 +142,9 @@ def action_for(item: dict):
     t = item.get("threat_type")
     if item.get("source") == "language":
         return "trash_post"
-    if t == "casino_pharma_adult":
+    if t in ("casino_pharma_adult", "spam_page"):
         return "trash_post"
-    if t == "hidden_spam_link":
+    if t in SPAM_LINK_TYPES:
         return "remove_link"
     if t in ("external_script", "hidden_iframe"):
         return "remove_code"
@@ -179,20 +185,22 @@ def decide(item: dict, cfg: dict, glob: dict, threshold: int, auto_used: int) ->
     probable = action == "remove_link" and item.get("probable_destination")
     if action == "remove_link" and not item.get("confirmed_destination"):
         if not probable:
-            why.append("faltan indicios suficientes en el destino del enlace")
+            why.append(item.get("link_doubt") or "faltan indicios suficientes en el destino del enlace")
         elif not w.get("auto_fix_probable_links"):
             why.append("la retirada automática de enlaces probables está desactivada")
         elif any(host_matches(get_host(item.get("resource_url")), h)
                  for h in (cfg.get("ai", {}).get("trusted_services") or [])):
             why.append("el destino está declarado como servicio de terceros de la campaña")
-    if action == "trash_post" and not item.get("content_evidence"):
+    branded = item.get("brand_evidence") and item.get("ai_category") in tx.SPAM_CATEGORIES
+    if action == "trash_post" and not (item.get("content_evidence") or branded):
         # La etiqueta de la URL (/bet-on-quality/), el idioma o el criterio de la IA no prueban que la página sea
-        # spam: hace falta spam en su identidad (título, <h1> o ruta), en su contenido propio y en un enlace a un
-        # destino de spam (pipeline._content_evidence).
+        # spam: hace falta spam en su identidad (título o ruta), en su contenido propio y en un enlace a un
+        # destino de spam (pipeline._content_evidence), o que trate de un operador de apuestas y la IA coincida.
         why.append("la página no muestra spam en su título o su URL, en su texto y en un enlace a un destino de "
                    "spam: la URL, el idioma o la IA no bastan para enviarla sola a la papelera")
-    if action == "trash_post" and item.get("ai_legit_vote"):
-        why.append("el análisis de IA la considera legítima")
+    if item.get("ai_legit_vote") and action in ("trash_post", "remove_link") and not item.get("confirmed_destination"):
+        why.append("el análisis de IA la considera legítima" if action == "trash_post" else
+                   "el análisis de IA considera legítimo el enlace")
     if action == "trash_post" and is_language_home(item.get("page_url") or ""):
         why.append("es la portada de un idioma: solo se envía a la papelera con autorización")
     if not w["auto_fix"]:
@@ -205,8 +213,8 @@ def decide(item: dict, cfg: dict, glob: dict, threshold: int, auto_used: int) ->
         why.append(f"confianza {conf}% < umbral {threshold}%")
     if not item.get("corroborated"):
         why.append("sin indicadores deterministas que respalden a la IA")
-    if int(item.get("remediation_attempts") or 0) >= MAX_ATTEMPTS:
-        why.append("ya se intentó corregir sin éxito")
+    if item.get("reverted"):
+        why.append("una persona revirtió esta corrección")
     if auto_used >= glob["max_auto_actions"]:
         why.append(f"se alcanzó el tope de {glob['max_auto_actions']} acciones automáticas por auditoría")
     if why:
@@ -340,6 +348,11 @@ def _drops(new, unwrap_only):
         return True
 
 
+def _spam_text(text) -> bool:
+    """¿El texto de un enlace de spam es spam por sí mismo («1xBet – tu opción de apuestas»)?"""
+    return bool(tx.strong_categories(tx.find_terms({"url": text})))
+
+
 def _storage(occurrences):
     """Dónde se edita un enlace: el documento de Elementor de sus widgets, None (post_content o el tema) o
     False si sus copias tienen dueños distintos."""
@@ -428,7 +441,7 @@ def _remove_link(client, post, page, resource, dry_run, out, site_id=None, autho
                                           "como enlace (por ejemplo, dentro de noscript, template o iframe). "
                                           "Requiere revisión manual."}
             else:
-                message = "El destino ya no aparece en la página renderizada."
+                message = GONE
             return {**out, "status": EXPIRED, "message": message}
         rotating = not links[target]
         absent = rotating or conserved  # el destino auditado no se edita
@@ -466,7 +479,7 @@ def _remove_link(client, post, page, resource, dry_run, out, site_id=None, autho
                 # en orden, con las que Chromium ve en el cuerpo, donde WordPress muestra post_content.
                 seen_hidden = {key: [value for value, region in zip(hidden[key], regions.get(key) or [])
                                      if region == "main"] for key in editable}
-                new, count = wp_links.unwrap_destinations(raw, editable, base, seen_hidden)
+                new, count = wp_links.unwrap_destinations(raw, editable, base, seen_hidden, _spam_text)
                 dropped = _drops(new, lambda: wp_links.unwrap_destinations(raw, dict.fromkeys(editable, False),
                                                                            base))
                 return raw, new, count, dropped, post["rest_base"], page_id
@@ -506,7 +519,7 @@ def _remove_link(client, post, page, resource, dry_run, out, site_id=None, autho
                 for where, value in zip(owners[key], hidden[key]):
                     if isinstance(where, dict) and where.get("widget") in seen_hidden:
                         seen_hidden[where["widget"]][key].append(bool(value))
-            new, count = elementor_links.remove_destinations(raw, widgets, editable, base, seen_hidden)
+            new, count = elementor_links.remove_destinations(raw, widgets, editable, base, seen_hidden, _spam_text)
             dropped = _drops(new, lambda: elementor_links.remove_destinations(
                 raw, widgets, dict.fromkeys(editable, False), base))
             return raw, new, count, dropped, ELEMENTOR_STORAGE, document_id
@@ -537,7 +550,9 @@ def _remove_link(client, post, page, resource, dry_run, out, site_id=None, autho
     if dry_run:
         return {**out, "rest_base": rest_base, "wp_id": document_id, "status": DRY_RUN,
                 "message": f"Simulación: se retirarían {count} vínculos{component}"
-                           + (" y su texto oculto." if dropped else " conservando su contenido.") + kept_note}
+                           + (" conservando su contenido." if not dropped else " y su texto."
+                              if all(seen is False for seen in variants.values()) else " y su texto oculto.")
+                           + kept_note}
 
     def read_content():
         if rest_base == ELEMENTOR_STORAGE:
@@ -1145,9 +1160,19 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
             last = max((row for row in rows if row), key=lambda row: row["id"], default=None)
             if last and last["status"] == EXPIRED:
                 expired_before[id(item)] = last["id"]
-    # Mayor confianza primero: si se agota el tope, se corrige lo mas seguro
+    # Mayor confianza primero: si se agota el tope, se corrige lo mas seguro. Después, lo que ya falló varias veces y
+    # la portada, que está protegida: un enlace de una plantilla compartida se retira desde otra página.
     order = sorted(items, key=lambda i: (id(i) in expired_before, expired_before.get(id(i), 0),
+                                         int(i.get("remediation_attempts") or 0) >= MAX_ATTEMPTS,
+                                         is_front_page(site_url, i.get("page_url") or ""),
                                          -int(i.get("confidence") or 0)))
+    cleared = set()  # destinos (_group) que esta auditoría ya retiró
+    with get_conn() as conn:
+        # Lo que una persona deshizo no se repite solo. Un enlace, en ninguna página: pudo estar en una plantilla.
+        undone = {(row["action"], _group(row["resource_url"], row["target_url"]) if row["action"] == "remove_link"
+                   else norm_page(row["target_url"])) for row in conn.execute(
+            "SELECT action, resource_url, target_url FROM enh_remediations WHERE site_id=? AND status=?",
+            (site_id, REVERTED)).fetchall()}
     for item in order:
         if item.get("legit"):
             continue
@@ -1179,12 +1204,24 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
                                  (EXPIRED, store.now_iso(), " (la portada de un idioma está protegida)", site_id,
                                   item["fingerprint"], PENDING))
             continue
+        wanted = action_for(item)
+        group = _group(item.get("resource_url"), item.get("page_url")) if wanted == "remove_link" else None
+        where = group if wanted == "remove_link" else norm_page(item.get("page_url"))
+        item["reverted"] = where is not None and (wanted, where) in undone
         recheck = id(item) in expired_before
         # Las que caducaron antes no agotan el tope de acciones: tienen el suyo (más abajo).
         d = decide(item, cfg, glob, threshold, 0 if recheck else auto_used)
         item["rem_action"], item["rem_mode"], item["rem_reason"] = d["action"], d["mode"], d["reason"]
         if d["mode"] == "none":
             counters["skipped"] += 1
+            if d["action"] and item.get("fingerprint"):
+                # La confianza bajó del mínimo: la solicitud anterior ya no se propone.
+                with get_conn() as conn:
+                    conn.execute("UPDATE enh_remediations SET status=?, updated_at=?, "
+                                 "message=COALESCE(message, '') || ? "
+                                 "WHERE site_id=? AND fingerprint=? AND action=? AND status=?",
+                                 (EXPIRED, store.now_iso(), " (" + d["reason"] + ")", site_id, item["fingerprint"],
+                                  d["action"], PENDING))
             continue
         fp, action = item["fingerprint"], d["action"]
 
@@ -1215,7 +1252,6 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
                 # histórica (sin puerto ni credenciales) u otra forma de escribir la ruta (c%61sino y casino). Sin
                 # identidad, los de la misma huella, la histórica o la misma página y el mismo recurso.
                 mine = _variant(item.get("resource_url"), item.get("page_url"))
-                group = _group(item.get("resource_url"), item.get("page_url"))
                 page_key = norm_page(item.get("page_url"))
                 if mine is not None:
                     variants = {row["variant"] for row in rejections
@@ -1293,6 +1329,15 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
             counters["pending"] += 1
             handled[hkey] = item
             continue
+        if res["status"] == FAILED and res.get("wp_id") is None and group is not None and group in cleared:
+            # La portada o un archivo de categoría, etiqueta o autor, que no se editan: el enlace ya se retiró de la
+            # plantilla que muestran. No es una corrección fallida; la próxima auditoría lo comprueba.
+            if not recheck:
+                auto_used -= 1
+            item["rem_mode"] = "none"
+            item["rem_reason"] = "el enlace se retiró de la plantilla; la próxima auditoría comprobará esta página"
+            counters["skipped"] += 1
+            continue
         if recheck and res["status"] != EXPIRED:
             auto_used += 1  # no caducó: cuenta como una de las acciones automáticas de la auditoría
         with get_conn() as conn:
@@ -1303,10 +1348,17 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
             item["status"] = history.REMEDIATED
             history.set_state(site_id, fp, history.REMEDIATED, note="corregido automáticamente", attempt=True)
             counters["auto_applied"] += 1
+            if group is not None:
+                cleared.add(group)
         elif res["status"] == DRY_RUN:
             counters["dry_run"] += 1
         elif res["status"] == EXPIRED:
             counters["skipped"] += 1
+            if group is not None and group in cleared and res["message"] == GONE:
+                # La corrección de otra página editó la plantilla compartida: esta también quedó limpia.
+                item["status"], item["rem_status"] = history.REMEDIATED, APPLIED
+                item["rem_message"] = "Se retiró al corregir la plantilla que comparte con otra página."
+                history.set_state(site_id, fp, history.REMEDIATED, note="corregido en la plantilla compartida")
             if not recheck and expired < cap:
                 # No cambió nada: no gasta una de las acciones automáticas de la auditoría. Como cada una hace
                 # una captura con Chromium, las que caducan tienen su propio tope, igual al de las acciones: una
@@ -1315,8 +1367,8 @@ def process_items(site: dict, site_id: int, audit_id: int, items: list, cfg: dic
                 auto_used -= 1
         else:
             history.set_state(site_id, fp, item.get("lifecycle", history.PERSISTENT), attempt=True)
-            # Fallo: queda registrado y cuenta como intento; tras el maximo de intentos
-            # (ver decide) deja de reintentarse y se informa como fallido en el reporte.
+            # Fallo: queda registrado, se informa como fallido en el reporte y cuenta como intento. La siguiente
+            # auditoria lo repite; tras MAX_ATTEMPTS intentos, despues de las demas correcciones.
             counters["failed"] += 1
         log.info("[%s] %s %s -> %s", site.get("name"), action, norm_page(item["page_url"]), res["status"])
     if deferred:

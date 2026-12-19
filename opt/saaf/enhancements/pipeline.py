@@ -13,13 +13,15 @@
 
 import contextlib
 import os
+import re
 import threading
 import traceback
 
+from allowlist import AllowlistMatcher
 from analyzer import parse_html
 
 import database
-from database import get_conn, get_site, get_spam_domains
+from database import get_conn, get_effective_allowlist, get_site, get_spam_domains
 from risk_signals import institutional_domain
 from url_utils import browser_ref, get_host, host_matches, nav_strip, navigation_origin, registrable_domain, split_url
 
@@ -130,11 +132,6 @@ def _theme_part(el) -> bool:
     return chrome and el.find_parent(["main", "article"]) is None and el.find_parent(attrs={"role": "main"}) is None
 
 
-def _strong_categories(found: dict) -> set:
-    """Categorías de spam de taxonomy.find_terms con algún término fuerte."""
-    return {cat for cat, terms in found.items() if cat in tx.SPAM_CATEGORIES and "S" in terms.values()}
-
-
 def _own_content(result: dict, site_url: str, spam_domains, niche: str):
     """(texto, categorías que promociona, categorías de su identidad) del contenido propio de una página cargada,
     o None si no se puede leer (nunca lanza una excepción: el HTML es del sitio auditado).
@@ -178,7 +175,7 @@ def _read_own_content(result: dict, site_url: str, spam_domains, niche: str):
     if not navigation_origin(result, site_url):
         own.add(registrable_domain(get_host(page)))
     base = document_base(soup, result.get("document_url") or page)
-    identity = _strong_categories(tx.find_terms({"text": title, "url": split_url(page)[1]}, niche))
+    identity = tx.strong_categories(tx.find_terms({"text": title, "url": split_url(page)[1]}, niche))
     # Primero se leen todos los enlaces y después se quitan: un <a> dentro de otro desaparece con el de fuera
     anchors = soup.find_all("a", href=True)
     hrefs = [a.get("href") for a in anchors]
@@ -201,7 +198,7 @@ def _read_own_content(result: dict, site_url: str, spam_domains, niche: str):
                                                                                                      niche):
             promoted.add("*")
         else:
-            promoted |= _strong_categories(tx.find_terms({"url": reg}, niche))
+            promoted |= tx.strong_categories(tx.find_terms({"url": reg}, niche))
     text = soup.get_text(" ", strip=True)
     return f"{title} {text}"[:CONTENT_CHARS], frozenset(promoted), frozenset(identity)
 
@@ -279,6 +276,9 @@ def _content_evidence(item: dict, contents, niche: str):
     Una página que habla del juego sin promocionar un casino (ayuda contra la ludopatía, la limpieza de un
     casino) o una página legítima con un bloque de casino inyectado (eso lo retira remove_link) pide
     autorización.
+    brand_evidence: lo mismo sin ese enlace, si la ruta y el texto nombran además un operador de apuestas
+    (taxonomy.BETTING_BRANDS). La página trata de ese operador; solo vale si la IA también la ve como spam
+    (remediation.decide), porque una noticia o un caso de estudio sobre él es legítimo.
     Sin la página cargada (o si navegó a otro dominio), False. Devuelve los términos por categoría del texto
     propio (taxonomy.find_terms), o None si el elemento no iría a la papelera."""
     if remediation.action_for(item) != "trash_post":
@@ -287,14 +287,97 @@ def _content_evidence(item: dict, contents, niche: str):
     text, promoted, identity = content if content else ("", frozenset(), frozenset())
     found = tx.find_terms({"text": text}, niche) if text else {}
     if found:
-        identity = identity | _strong_categories(tx.find_terms({"url": split_url(item.get("page_url") or "")[1]},
-                                                               niche))
+        identity = identity | tx.strong_categories(tx.find_terms({"url": split_url(item.get("page_url") or "")[1]},
+                                                                 niche))
     item["content_terms"] = sorted({term for terms in found.values() for term in terms})[:CONTENT_TERMS]
-    item["content_evidence"] = any(
-        cat in tx.SPAM_CATEGORIES and len(terms) >= 3 and "S" in terms.values() and cat in identity
-        and (cat in promoted or "*" in promoted)
-        for cat, terms in found.items())
+    about = {cat for cat, terms in found.items()
+             if cat in tx.SPAM_CATEGORIES and len(terms) >= 3 and "S" in terms.values() and cat in identity}
+    item["content_evidence"] = any(cat in promoted or "*" in promoted for cat in about)
+    in_url = tx.find_terms({"url": split_url(item.get("page_url") or "")[1]}, niche).get("casino") or {}
+    item["brand_evidence"] = "casino" in about and bool(tx.BETTING_BRANDS & set(in_url) & set(found["casino"]))
     return found
+
+
+def _evidence_terms(item: dict, contents, niche: str):
+    """Los términos del texto de la página para classify_item. De una página que iría a la papelera, solo los de su
+    contenido propio si se pudo leer: los de una plantilla del sitio (un enlace de spam en el pie) no dicen que la
+    página sea spam, y ese enlace se retira aparte."""
+    page_terms = item.pop("page_terms", None)
+    found = _content_evidence(item, contents, niche)
+    read = (found is not None and not item.get("landing_url")
+            and contents.get(itm.norm_page(item.get("page_url"))) is not None)
+    return found if found or read else page_terms
+
+
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title", re.I | re.S)
+
+
+def _spam_page_items(contents, items: list, site_url: str, niche: str) -> list:
+    """Páginas del sitio cuyo contenido propio es spam (content_evidence o brand_evidence) y que ningún detector
+    marcó: un post de «1win» en el idioma del sitio no tiene un patrón de URL conocido ni otro idioma."""
+    known = {itm.norm_page(i.get("page_url")) for i in items if remediation.action_for(i) == "trash_post"}
+    out, seen = [], set()
+    for result in list(contents.docs.values()):
+        url = result.get("url") or site_url
+        key = itm.norm_page(url)
+        if key in seen or key in known or navigation_origin(result, site_url):
+            continue
+        seen.add(key)
+        title = _TITLE.search(result["html"][:300_000])
+        if not tx.strong_categories(tx.find_terms(
+                {"url": split_url(url)[1], "text": title.group(1) if title else ""}, niche)):
+            continue
+        item = itm.spam_page_item(url, (contents.get(key) or ("",))[0])
+        _content_evidence(item, contents, niche)
+        if item["content_evidence"] or item["brand_evidence"]:
+            out.append(item)
+    return out
+
+
+def _spam_link_items(row: dict, contents, items: list, hint_ids: dict, niche: str, allowed) -> list:
+    """Enlaces visibles a un destino externo de spam (fila «review» de links.heuristic_verdicts), uno por página y
+    destino, para que remove_link los retire. Si alguna de sus páginas es una que WordPress puede editar (hint_ids),
+    no se listan las demás (archivos de categoría, etiqueta o autor): muestran la misma plantilla.
+
+    Se retira solo (destination_evidence) si el destino lleva un término fuerte de spam en su dominio
+    (1xbet.pe), es probable (items.probable_link_destination), o si lo lleva en la ruta y en el texto del enlace y
+    la IA también pide revisarlo. Con el término solo en la ruta o en el texto, si la IA lo considera coherente o si
+    la página trata de ese mismo tema, pide autorización. Nunca un organismo público, una plataforma conocida ni un
+    destino de la lista permitida (allowed)."""
+    if row.get("trusted") or row["verdict"] != "review":
+        return []
+    covered = {(itm.norm_page(i.get("page_url")), itm.destination_group(i.get("resource_url"), i.get("page_url") or ""))
+               for i in items if i.get("threat_type") in itm.SPAM_LINK_TYPES}
+    trashed = {itm.norm_page(i.get("page_url")) for i in items if i.get("content_evidence") or i.get("brand_evidence")}
+    rows = [o for o in row.get("occurrences") or [] if not institutional_domain(get_host(o["href"]))]
+    out = []
+    for o in [r for r in rows if itm.norm_page(r["page"]) in hint_ids] or rows:
+        page, href, key = o["page"], o["href"], itm.norm_page(o["page"])
+        host, path, _ = split_url(href)
+        in_domain = tx.strong_categories(tx.find_terms({"url": registrable_domain(host)}, niche))
+        in_url = tx.strong_categories(tx.find_terms({"url": f"{host.rsplit('.', 1)[0]}{path}"}, niche))
+        in_text = tx.strong_categories(tx.find_terms({"url": o["anchor"]}, niche))
+        probable = itm.probable_link_destination(href, page, niche)
+        group = (key, itm.destination_group(href, page))
+        if not (in_domain or in_url or in_text or probable) or group in covered or allowed(href):
+            continue
+        if key in trashed:
+            continue  # la página entera va a la papelera
+        if row.get("ai_legit") and not (in_domain or probable):
+            continue
+        covered.add(group)
+        doubt, content = "", contents.get(key)
+        if content and (in_domain | in_url | in_text) & content[2]:
+            doubt = "la página trata del mismo tema que el enlace"
+        elif not (in_domain or probable or in_url & in_text and row.get("source") == "ia"):
+            doubt = "las palabras de spam solo están en la ruta o en el texto del enlace"
+        item = itm.spam_link_item(page, href, o["anchor"], row["confidence"], not doubt, doubt)
+        if row.get("ai_legit"):
+            item["ai_legit_vote"] = True
+        elif row.get("source") == "ia":
+            item["ai_reason"] = row["reason"]
+        out.append(item)
+    return out
 
 
 # Tipos que un servicio declarado por la campania puede absolver. Nunca spam, enlaces ocultos ni JS ofuscado.
@@ -483,7 +566,8 @@ def _save_findings(site_id: int, audit_id: int, items: list):
                                                  "indicators", "rem_action", "rem_mode", "rem_status",
                                                  "rem_message", "rem_reason", "history_note", "times_seen",
                                                  "first_seen_at", "signals", "landing_url", "origin", "content_terms",
-                                                 "content_evidence", "ai_legit_vote")
+                                                 "content_evidence", "brand_evidence",
+                                                 "destination_evidence", "ai_legit_vote")
                          if it.get(k) is not None}),
             now,
         ))
@@ -549,9 +633,9 @@ def _run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, htm
     items = _attribute_to_origin(items, origins)
 
     # 2) Clasificacion heuristica. Lo que iría a la papelera cuenta también los términos del texto de su página.
+    items += _spam_page_items(page_texts, items, db_site["url"], niche)
     for it in items:
-        page_terms = it.pop("page_terms", None)
-        itm.classify_item(it, niche, spam_domains, _content_evidence(it, page_texts, niche) or page_terms)
+        itm.classify_item(it, niche, spam_domains, _evidence_terms(it, page_texts, niche))
 
     # 3) Enlaces externos
     domains = lk.extract_external_links(_as_origin_pages(html_results, db_site["url"]), db_site["url"], old_domains,
@@ -584,7 +668,21 @@ def _run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, htm
         alerted_regs = {registrable_domain(get_host(i["resource_url"])) for i in items if i.get("resource_url")}
     except Exception:
         pass
+    hint_ids = {}
+    for r in html_results:
+        if r.get("html") and r.get("url"):
+            pid = extract_post_id(r["html"][:60000])
+            if pid:
+                hint_ids[itm.norm_page(r["url"])] = pid
+    matcher = AllowlistMatcher(get_effective_allowlist(site_id))
     for r in link_rows:
+        spam_links = _spam_link_items(r, page_texts, items, hint_ids, niche,
+                                      lambda url: matcher.match(url, site_id, "hidden_spam_link") is not None)
+        for it in spam_links:
+            itm.classify_item(it, niche, spam_domains)
+        items += spam_links
+        if spam_links:
+            continue
         if r["verdict"] != "review" or r["host"] in alerted_regs or r["host"] in alerted_hosts:
             continue
         it = itm.link_review_item(r["host"], r["sample_url"], r["all_pages"], r["anchors"], r["reason"], r["confidence"])
@@ -634,12 +732,6 @@ def _run_after_audit(site: dict, site_id: int, audit_id: int, threats: list, htm
                    history.apply_history(site_id, audit_id, items, fetched_ok, gone, complete))
 
     # 7) Correcciones (solo si WordPress esta configurado)
-    hint_ids = {}
-    for r in html_results:
-        if r.get("html") and r.get("url"):
-            pid = extract_post_id(r["html"][:60000])
-            if pid:
-                hint_ids[itm.norm_page(r["url"])] = pid
     resolved_fps = {r["fingerprint"] for r in hist_result["resolved"]}
     rem_counters = {"auto_applied": 0, "dry_run": 0, "failed": 0, "pending": 0, "skipped": 0}
     if not diagnostic:

@@ -192,7 +192,8 @@ def new_marker(prefix: str = "SAAF") -> str:
 def sanitize_line(line: str) -> str:
     """Evita que el editor de Teams interprete el texto (emoji, menciones, listas, enlaces)."""
     s = (line or "").replace("\r", "").replace("\t", " ")
-    s = re.sub(r":(?=[A-Za-z0-9_+\-]{2})", ": ", s)        # ":ok" abre el selector de emoji
+    # ":ok" abre el selector de emoji; una hora (16:28) no
+    s = re.sub(r"(?<!\d):(?=[A-Za-z0-9_+\-]{2})|:(?=[A-Za-z_+\-][A-Za-z0-9_+\-])", ": ", s)
     s = s.replace("@", "(at)")                              # menciones
     s = re.sub(r"^(\s*)([-*+]|\d+[.)])\s", r"\1• ", s)      # listas automaticas
     return s.rstrip()

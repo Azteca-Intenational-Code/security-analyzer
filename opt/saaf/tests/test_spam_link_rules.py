@@ -441,14 +441,14 @@ def test_external_links_inventory_does_not_count_benign_hidden_links():
 
 
 def test_site_detail_does_not_call_a_benign_hidden_link_injected_spam():
-    from views import site_detail
+    from views import threats_ui
 
     for body, head, label in (
             (wrapped(style="display:none", href="https://www.epa.gov/mold", text="más"), PLUMBING, "organismo público"),
             (GUIDE, MOLD, "guía relacionada con el tema"),
             (wrapped(style="display:none"), PLUMBING, "inyectados")):
         [t] = audit(body, head=head)
-        shown = site_detail._interpret_threat_base({"threat_type": t.threat_type, "description": t.description,
+        shown = threats_ui._interpret_threat_base({"threat_type": t.threat_type, "description": t.description,
                                                     "code_snippet": t.code_snippet, "url_found": t.url_found,
                                                     "severity": t.severity})
         assert label in shown["hallazgo"], shown
@@ -540,10 +540,10 @@ def test_institutional_suffixes(href, institutional):
 
 
 def test_site_detail_labels_come_from_the_analyzer_not_from_the_link_text():
-    from views import site_detail
+    from views import threats_ui
 
     def label(threat):
-        return site_detail._interpret_threat_base({"threat_type": threat.threat_type,
+        return threats_ui._interpret_threat_base({"threat_type": threat.threat_type,
                                                    "description": threat.description,
                                                    "code_snippet": threat.code_snippet,
                                                    "url_found": threat.url_found,

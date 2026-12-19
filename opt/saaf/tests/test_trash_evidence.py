@@ -108,8 +108,7 @@ def classified(threats, results, expected=("en",), ai=None):
     lang_items, _, texts = pipeline._language_items({"url": BASE}, results, list(expected), NICHE)
     items += lang_items
     for it in items:
-        page_terms = it.pop("page_terms", None)
-        itm.classify_item(it, NICHE, [], pipeline._content_evidence(it, texts, NICHE) or page_terms)
+        itm.classify_item(it, NICHE, [], pipeline._evidence_terms(it, texts, NICHE))
         verdict = (ai or {}).get(it.get("origin") or it["source"])
         if verdict:
             itm.combine_with_ai(it, *verdict)

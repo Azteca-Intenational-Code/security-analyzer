@@ -6,6 +6,7 @@
 # Ejecutar:  venv/bin/python tests/test_fase5_ui.py
 # =============================================================
 
+import html
 import os
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from unittest.mock import patch
 
 TMP = Path(tempfile.mkdtemp(prefix="saaf_ui_"))
 os.environ["SAAF_DB_PATH"] = str(TMP / "ui.db")
+os.environ["SAAF_LOG_DIR"] = str(TMP / "logs")
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "scripts" / "python"))
@@ -28,6 +30,28 @@ from streamlit.testing.v1 import AppTest
 # funciona en produccion) entra en bucle solo en el harness. Se neutraliza aqui
 # y cada prueba comprueba el efecto en la BD y con una ejecucion fresca.
 st.rerun = lambda *a, **k: None
+
+# AppTest (Streamlit 1.28) busca el valor de session_state entre los textos que devuelve format_func y no lo
+# encuentra. Si el widget no se ha tocado en la prueba, vale la posición inicial.
+from streamlit.testing.v1 import element_tree as _et
+
+
+def _tolerant(cls, name, default):
+    original = getattr(cls, name).fget
+
+    def read(self):
+        try:
+            return original(self)
+        except ValueError:
+            return default(self)
+
+    setattr(cls, name, property(read))
+
+
+if st.__version__.startswith("1.28."):
+    _tolerant(_et.Selectbox, "index", lambda w: w.proto.default)
+    _tolerant(_et.Radio, "index", lambda w: w.proto.default)
+    _tolerant(_et.Multiselect, "indices", lambda w: list(w.proto.default))
 
 import database as db
 
@@ -51,12 +75,13 @@ def section(t):
 
 PRE = f'''
 import sys
-sys.path.insert(0, "{BASE}")
-sys.path.insert(0, "{BASE / 'scripts' / 'python'}")
+sys.path.insert(0, {str(BASE)!r})
+sys.path.insert(0, {str(BASE / 'scripts' / 'python')!r})
 '''
 
 
 def app(code, **state):
+    st.cache_data.clear()  # las pruebas escriben en la BD por fuera de la interfaz
     at = AppTest.from_string(PRE + code, default_timeout=30)
     for k, v in state.items():
         at.session_state[k] = v
@@ -77,12 +102,22 @@ def press(at, button):
     at.run()
 
 
+def severity_filter(at):
+    """El filtro de severidad: píldoras en las versiones recientes, multiselect en 1.28."""
+    key = "al_sev"
+    for kind in ("button_group", "pills", "multiselect"):
+        for element in at.get(kind):
+            if element.key == key:
+                return element
+    raise KeyError(key)
+
+
 def texts(at):
     """Todo el texto visible (markdown + captions + alertas)."""
     out = []
     for coll in (at.markdown, at.caption, at.error, at.warning, at.info, at.success):
         out += [e.value for e in coll]
-    return "\n".join(out)
+    return html.unescape("\n".join(out))  # ui.html_text escapa el texto del sitio
 
 
 db.init_db()
@@ -114,39 +149,39 @@ ALERTS = "from views.alerts import render\nrender()\n"
 
 
 def t_alerts():
-    section("Alertas — renderizado y 'Agregar a lista permitida'")
+    section("Alertas — renderizado y 'Permitir recurso'")
     ids = seed_threats()
     at = app(ALERTS).run()
     check(not at.exception, "la página de Alertas renderiza sin excepciones")
-    check([t.label for t in at.tabs] == ["🚨 Alertas activas", "✅ Lista permitida"], "tiene la pestaña 'Lista permitida'")
-    check(sorted(at.multiselect[0].options) == ["CRITICAL", "HIGH", "INFO", "LOW", "MEDIUM"], "filtro con los 5 niveles")
-    mets = {m.label: m.value for m in at.metric}
-    check(mets["Total abiertas"] == "4" and mets["🔵 Info"] == "1", "métricas: INFO no cuenta como alerta abierta")
+    check([t.label for t in at.tabs] == ["Alertas activas", "Lista permitida"], "tiene la pestaña 'Lista permitida'")
+    levels = severity_filter(at)
+    check([o.rsplit(" ", 1)[0] for o in levels.options] == ["Críticas", "Altas", "Medias", "Bajas", "Informativas"], "filtro con los 5 niveles")
+    check("<b>4 alertas</b>" in texts(at) and levels.options[-1] == "Informativas 1", "INFO no cuenta como alerta abierta")
     check("TLD de alto riesgo" in texts(at), "se muestran las señales que justifican la severidad")
-    check(f"allowbtn_{ids['mm']}" in [b.key for b in at.button], "botón 'Agregar a lista permitida' en alertas con recurso")
+    check(f"allowbtn_{ids['mm']}" in [b.key for b in at.button], "botón 'Permitir recurso' en alertas con recurso")
     check(f"allowbtn_{ids['js']}" not in [b.key for b in at.button], "...pero no en JS ofuscado (sin recurso comparable)")
 
     # --- solo esta campaña ---
     press(at, btn(at, key=f"allowbtn_{ids['mm']}"))
-    check(not at.exception and any(b.label == "💾 Guardar exclusión" for b in at.button), "se abre el formulario de exclusión")
+    check(not at.exception and any(b.label == "Guardar exclusión" for b in at.button), "se abre el formulario de exclusión")
     radio = [r for r in at.radio if r.key == f"allow_{ids['mm']}_scope"][0]
     check(radio.options[0].startswith("Solo esta campaña (Lopez Morales") and radio.options[1] == "Todas las campañas", "opciones: solo esta campaña / todas las campañas")
     pat = [t for t in at.text_input if t.key == f"allow_{ids['mm']}_pattern"][0]
     check(pat.value == "m.me/lopezylopezabogado", "propone el patrón a partir del recurso")
     [t for t in at.text_input if t.key == f"allow_{ids['mm']}_reason"][0].set_value("Messenger del cliente")
-    btn(at, "💾 Guardar exclusión").click(); at.run()  # una sola pasada: el camino de error no hace rerun
+    btn(at, "Guardar exclusión").click(); at.run()  # una sola pasada: el camino de error no hace rerun
     check(not at.exception, "guardar no genera excepciones")
     rules = db.get_allowlist_rules()
     check(len(rules) == 1 and rules[0]["scope"] == "site" and rules[0]["site_id"] == SITE and rules[0]["reason"] == "Messenger del cliente", "regla creada: alcance campaña, con motivo")
     open_ids = {t["id"] for t in db.get_open_threats()}
     check(ids["mm"] not in open_ids and ids["mm2"] in open_ids, "la alerta desaparece; la de OTRA campaña sigue (requisito del doc)")
-    check("Exclusión guardada" in texts(at), "mensaje de confirmación")
+    check("Exclusión guardada" in texts(at) + str(at.session_state["saaf_allowlist_flash"]), "mensaje de confirmación")
     
     # --- todas las campañas ---
     at = app(ALERTS).run()
     press(at, btn(at, key=f"allowbtn_{ids['mm2']}"))
     [r for r in at.radio if r.key == f"allow_{ids['mm2']}_scope"][0].set_value("Todas las campañas")
-    btn(at, "💾 Guardar exclusión").click(); at.run()  # una sola pasada: el camino de error no hace rerun
+    btn(at, "Guardar exclusión").click(); at.run()  # una sola pasada: el camino de error no hace rerun
     rules = {r["scope"]: r for r in db.get_allowlist_rules()}
     check("global" in rules and rules["global"]["site_id"] is None, "regla global creada (sin campaña)")
 
@@ -154,32 +189,32 @@ def t_alerts():
     at = app(ALERTS).run()
     press(at, btn(at, key=f"allowbtn_{ids['dk']}"))
     [t for t in at.text_input if t.key == f"allow_{ids['dk']}_pattern"][0].set_value("google")
-    btn(at, "💾 Guardar exclusión").click(); at.run()  # una sola pasada: el camino de error no hace rerun
+    btn(at, "Guardar exclusión").click(); at.run()  # una sola pasada: el camino de error no hace rerun
     check(any("dominio completo" in e.value for e in at.error), "un patrón peligroso ('google') se rechaza con mensaje claro")
     check(ids["dk"] in {t["id"] for t in db.get_open_threats()}, "el script malicioso sigue siendo alerta")
 
 
 def t_manager():
     section("Lista permitida — gestor")
-    at = app(ALERTS).run()
+    at = app(ALERTS, alerts_tabs="Lista permitida").run()
     check(any(t.key == "allow_new_pattern" for t in at.text_input), "formulario de alta disponible")
     [t for t in at.text_input if t.key == "allow_new_pattern"][0].set_value("youtube.com/embed/")
     [t for t in at.text_input if t.key == "allow_new_reason"][0].set_value("videos del cliente")
-    press(at, btn(at, "➕ Agregar exclusión"))
+    press(at, btn(at, "Agregar exclusión"))
     check(any(r["pattern"] == "youtube.com/embed/" for r in db.get_allowlist_rules()), "alta manual de una exclusión global")
     check("youtube.com/embed/" in texts(at), "aparece en el listado")
 
     rid = [r["id"] for r in db.get_allowlist_rules() if r["pattern"] == "youtube.com/embed/"][0]
-    at = app(ALERTS).run()
+    at = app(ALERTS, alerts_tabs="Lista permitida").run()
     press(at, btn(at, key=f"allow_tg_{rid}"))
     check(not db.get_allowlist_rule(rid)["active"], "desactivar una exclusión")
-    at = app(ALERTS).run()
+    at = app(ALERTS, alerts_tabs="Lista permitida").run()
     press(at, btn(at, key=f"allow_ed_{rid}"))
     check(any(t.key == "allow_edit_pattern" for t in at.text_input), "editar abre el formulario con los datos actuales")
     [t for t in at.text_input if t.key == "allow_edit_pattern"][0].set_value("youtube-nocookie.com/embed/")
-    press(at, btn(at, "💾 Guardar cambios"))
+    press(at, btn(at, "Guardar cambios"))
     check(db.get_allowlist_rule(rid)["pattern"] == "youtube-nocookie.com/embed/", "editar guarda el nuevo patrón")
-    at = app(ALERTS).run()
+    at = app(ALERTS, alerts_tabs="Lista permitida").run()
     press(at, btn(at, key=f"allow_dl_{rid}"))
     check(db.get_allowlist_rule(rid) is not None and "¿Eliminar esta exclusión?" in texts(at), "eliminar pide confirmación (no borra al primer clic)")
     press(at, btn(at, key=f"allow_yes_{rid}"))
@@ -194,7 +229,7 @@ def t_panel_and_dashboard():
     db.finish_audit(a, "none", 0, "FAILED", error_msg="Créditos insuficientes en el proveedor de IA.")
     at = app("from views.dashboard import render\nrender()\n", **NO_AUTO).run()
     check(not at.exception, "el Dashboard renderiza sin excepciones")
-    check("FAILED" in texts(at) and any("Créditos insuficientes" in e.value for e in at.error) or "Créditos insuficientes" in "".join(e.label for e in at.expander) + texts(at), "una auditoría FAILED muestra el motivo")
+    check("Créditos insuficientes" in texts(at), "una auditoría FAILED muestra el motivo")
 
     # auditoría en curso
     run = db.start_audit(SITE)
@@ -203,7 +238,7 @@ def t_panel_and_dashboard():
     at = app("from views.dashboard import render\nrender()\n", **NO_AUTO).run()
     t = texts(at)
     check("Analizando scripts externos" in t, "muestra la etapa actual")
-    check("RUNNING" in t and "PENDING" in t or "En cola" in t, "muestra estado RUNNING y la cola")
+    check("En curso" in t and "En cola" in t, "muestra la que está en curso y la cola")
     check("Transcurrido" in t and "Última actividad" in t and "Inicio:" in t, "inicio, tiempo transcurrido y última actividad")
     check("páginas 7/11" in t, "progreso de páginas")
     check(len(at.get("progress")) >= 1, "barra de progreso")
@@ -238,37 +273,37 @@ def t_site_detail_launcher():
         db.finish_audit(audit_id, "sitemap", 3, "COMPLETED")
         done.set()
     
-        import orchestrator
-        code = f"from views.site_detail import render\nrender({SITE})\n"
-        NO_AUTO = {"saaf_auto_refresh_audits": False}
-        with patch.object(orchestrator, "audit_site", fake_audit):
-            at = app(code, **NO_AUTO).run()
-            check(not at.exception, "el detalle del sitio renderiza")
-            btn(at, "▶ Auditar ahora").click(); at.run()
-            check(not at.exception, "lanzar la auditoría no genera excepciones")
-            for _ in range(50):
-                act = db.get_active_audits(SITE)
-                if act and act[0]["status"] == "RUNNING":
-                    break
-                time.sleep(0.1)
+    import orchestrator
+    code = f"from views.site_detail import render\nrender({SITE})\n"
+    NO_AUTO = {"saaf_auto_refresh_audits": False}
+    with patch.object(orchestrator, "audit_site", fake_audit):
+        at = app(code, **NO_AUTO).run()
+        check(not at.exception, "el detalle del sitio renderiza")
+        btn(at, "Auditar ahora").click(); at.run()
+        check(not at.exception, "lanzar la auditoría no genera excepciones")
+        for _ in range(50):
             act = db.get_active_audits(SITE)
-            check(len(act) == 1 and act[0]["status"] == "RUNNING", "la auditoría pasa de PENDING a RUNNING")
-            at = app(code, **NO_AUTO).run()
-            check("Descargando páginas (1/3)" in texts(at) and "RUNNING" in texts(at), "el panel del sitio muestra etapa y estado")
-            # doble clic: el guardia es la BD
-            btn(at, "▶ Auditar ahora").click(); at.run()
-            check(any("Ya hay una auditoría en curso" in w.value for w in at.warning), "segundo clic: aviso 'Ya hay una auditoría en curso'")
-            check(len(db.get_active_audits(SITE)) == 1, "...y NO se lanza una segunda auditoría (antes sí ocurría)")
-            gate.set(); done.wait(10)
-            time.sleep(0.2)
-            check(db.get_last_audit(SITE)["status"] == "COMPLETED", "termina COMPLETED")
+            if act and act[0]["status"] == "RUNNING":
+                break
+            time.sleep(0.1)
+        act = db.get_active_audits(SITE)
+        check(len(act) == 1 and act[0]["status"] == "RUNNING", "la auditoría pasa de PENDING a RUNNING")
+        at = app(code, **NO_AUTO).run()
+        check("Descargando páginas (1/3)" in texts(at) and "En curso" in texts(at), "el panel del sitio muestra etapa y estado")
+        # doble clic: el guardia es la BD
+        btn(at, "Auditar ahora").click(); at.run()
+        check(any("Ya hay una auditoría en curso" in w.value for w in at.warning), "segundo clic: aviso 'Ya hay una auditoría en curso'")
+        check(len(db.get_active_audits(SITE)) == 1, "...y NO se lanza una segunda auditoría (antes sí ocurría)")
+        gate.set(); done.wait(10)
+        time.sleep(0.2)
+        check(db.get_last_audit(SITE)["status"] == "COMPLETED", "termina COMPLETED")
     
     # si el hilo falla, la auditoría queda FAILED con motivo
     def exploding(site, cycle_log_id=None, cycle_started_at=None, audit_id=None):
         raise RuntimeError("kaboom en el hilo")
     with patch.object(orchestrator, "audit_site", exploding):
         at = app(code, **NO_AUTO).run()
-        btn(at, "▶ Auditar ahora").click(); at.run()
+        btn(at, "Auditar ahora").click(); at.run()
         time.sleep(0.8)
         last = db.get_last_audit(SITE)
         check(last["status"] == "FAILED" and "kaboom" in last["error_msg"], "un error dentro del hilo deja la auditoría FAILED con el motivo (antes se tragaba en silencio)")
@@ -288,4 +323,5 @@ if __name__ == "__main__":
             print(f"  [FAIL] {fn.__name__}: {type(e).__name__}: {e}")
             traceback.print_exc(limit=4)
     print("\n" + "=" * 55 + f"\n  Resultado UI: {_ok} OK  |  {_fail} FAIL\n" + "=" * 55)
+    sys.exit(1 if _fail else 0)
     sys.exit(1 if _fail else 0)

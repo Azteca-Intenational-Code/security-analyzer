@@ -1,137 +1,93 @@
-#!/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/venv/bin/python
 # =============================================================
 # SAAF Pro — views/history.py
-# Historial de hacks: todos los problemas con fecha y resolucion
+# Historial: todas las alertas registradas, tambien las de auditorias anteriores y las resueltas.
 # Exportar PDF por sitio o global
 # =============================================================
 
-import streamlit as st
-import pandas as pd
 import io
 from datetime import datetime, timezone
 
-import sys
+import pandas as pd
+import streamlit as st
 
-sys.path.insert(0, "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf")
-sys.path.insert(0, "/home/admin_ubuntu/Desktop/proyecto_saaf/opt/saaf/scripts/python")
+from database import get_all_sites, search_threats, to_local_str, COLOMBIA_TZ
+from views import data, ui
+from views.threats_ui import THREAT_LABELS
 
-from database import get_all_threats, get_all_sites, init_db, to_local_str, COLOMBIA_TZ
-
-THREAT_LABELS = {
-    "casino_pharma_adult": "URL spam",
-    "hidden_spam_link": "Link spam oculto",
-    "external_script": "Script externo",
-    "hidden_iframe": "iFrame oculto",
-    "obfuscated_js": "JS ofuscado",
-    "claude_anomaly": "Anomalía Claude",
-}
+PAGE_SIZE = 50
+PDF_ROWS = 500
 
 
 def render():
-    init_db()
-    st.markdown("## 📋 Historial de amenazas")
-    st.caption("Todos los problemas detectados, incluyendo los ya resueltos.")
+    data.ensure_db()
+    ui.header("Historial", "Cada detección de cada auditoría, también las ya resueltas. Lo que sigue presente hoy "
+                           "está en Alertas.")
+    names = {s["id"]: s["name"] for s in get_all_sites()}
+    c1, c2, c3 = st.columns([2, 1.5, 2])
+    with c1:
+        site_id = st.selectbox("Campaña", [None, *names], key="hist_site",
+                               format_func=lambda i: "Todas las campañas" if i is None else names[i])
+    with c2:
+        severity = st.selectbox("Severidad", [None, *ui.SEV_ORDER], key="hist_sev",
+                                format_func=lambda s: "Todas" if s is None else ui.SEV_LABEL[s])
+    with c3:
+        st.caption("Estado")
+        state = ui.choice("Estado", ["Todas", "Abiertas", "Resueltas"], key="hist_state")
+    filters = {"site_id": site_id, "severity": severity,
+               "resolved": {"Abiertas": False, "Resueltas": True}.get(state)}
 
-    # Filtros
-    col_f1, col_f2, col_f3, col_export = st.columns([2, 2, 1.5, 1.5])
-    with col_f1:
-        sites = get_all_sites()
-        site_opts = ["Todos"] + [s["name"] for s in sites]
-        site_sel = st.selectbox("Sitio", site_opts)
-    with col_f2:
-        sev_opts = ["Todas", "CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
-        sev_sel = st.selectbox("Severidad", sev_opts)
-    with col_f3:
-        status_sel = st.radio(
-            "Estado", ["Todas", "Abiertas", "Resueltas"], horizontal=True
-        )
-
-    site_id = None
-    if site_sel != "Todos":
-        match = next((s for s in sites if s["name"] == site_sel), None)
-        if match:
-            site_id = match["id"]
-
-    threats = get_all_threats(site_id=site_id, limit=500)
-
-    # Aplicar filtros
-    if sev_sel != "Todas":
-        threats = [t for t in threats if t["severity"] == sev_sel]
-    if status_sel == "Abiertas":
-        threats = [t for t in threats if not t["resolved"]]
-    elif status_sel == "Resueltas":
-        threats = [t for t in threats if t["resolved"]]
-
-    # Exportar
-    with col_export:
-        if st.button("📥 Exportar PDF", use_container_width=True):
-            try:
-                pdf_bytes = _generate_pdf(threats, site_sel)
-                if pdf_bytes:
-                    fname = (
-                        f"saaf_historial_{site_sel.replace(' ','_')}"
-                        f"{datetime.now().strftime('%Y%m%d')}.pdf"
-                    )
-                    st.download_button(
-                        "⬇ Descargar PDF",
-                        pdf_bytes,
-                        fname,
-                        "application/pdf",
-                        use_container_width=True,
-                    )
-            except Exception as e:
-                st.error(f"Error generando PDF: {e}")
-                st.info("Alternativa: exportar como CSV usando la tabla de arriba.")
-
-    st.markdown(f"**{len(threats)} registros**")
-    st.markdown("---")
-
-    if not threats:
-        st.info("No hay registros con los filtros seleccionados.")
+    if st.session_state.get("hist_filters") != filters:
+        st.session_state["hist_filters"], st.session_state["hist_page"] = filters, 1
+    page = st.session_state.setdefault("hist_page", 1)
+    # Una fila más de las que se muestran dice si hay otra página, sin contar todo el historial.
+    rows = search_threats(**filters, limit=PAGE_SIZE + 1, offset=(page - 1) * PAGE_SIZE)
+    more, rows = len(rows) > PAGE_SIZE, rows[:PAGE_SIZE]
+    if not rows:
+        ui.empty("No hay registros con estos filtros", "Cambia la campaña, la severidad o el estado.")
         return
 
-    # Tabla resumen
-    df = pd.DataFrame(
-        [
-            {
-                "Fecha": to_local_str(t["detected_at"]),
-                "Sitio": t["site_name"] if t["site_name"] else "—",
-                "Tipo": THREAT_LABELS.get(t["threat_type"], t["threat_type"]),
-                "Severidad": t["severity"],
-                "URL": (t["url_found"] or "—")[:60],
-                "Estado": "✅ Resuelto" if t["resolved"] else "⚠️ Abierto",
-                "Resuelto el": to_local_str(t["resolved_at"], "%Y-%m-%d") if t["resolved_at"] else "—",
-            }
-            for t in threats
-        ]
-    )
+    st.dataframe(pd.DataFrame([{
+        "Fecha": to_local_str(t["detected_at"]),
+        "Campaña": t["site_name"] or "—",
+        "Severidad": ui.SEV_LABEL.get(t["severity"], t["severity"]),
+        "Tipo": THREAT_LABELS.get(t["threat_type"], t["threat_type"]),
+        "Página": ui.defang_text(ui.short_url(t["url_found"], 90)) or "—",
+        "Recurso": ui.defang_text(ui.short_url(t["resource_url"], 90)) or "—",
+        "Estado": "Resuelta" if t["resolved"] else ("Falso positivo" if t["ignored"] else "Abierta"),
+        "Resuelta el": to_local_str(t["resolved_at"], "%Y-%m-%d") if t["resolved_at"] else "",
+        "Descripción": ui.defang_text(t["description"]),
+    } for t in rows]), hide_index=True, **ui.WIDE)
 
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    def go(step):
+        st.session_state["hist_page"] = max(1, st.session_state["hist_page"] + step)
 
-    # Detalle expandible por entrada
-    st.markdown("---")
-    st.markdown("### Detalle")
-    for t in threats[:50]:  # Mostrar max 50 con detalle
-        icon = "✅" if t["resolved"] else "⚠️"
-        label = THREAT_LABELS.get(t["threat_type"], t["threat_type"])
-        site_name_display = t["site_name"] if t["site_name"] else "—"
-        expander_label = f"{icon} {to_local_str(t['detected_at'])} — {site_name_display} — {label} [{t['severity']}]"
-        with st.expander(expander_label):
-            col1, col2 = st.columns([3, 1])
-            with col1:
-                st.caption(f"**Descripción:** {t['description']}")
-                st.caption(f"**URL:** {t['url_found'] or '—'}")
-                if t["resolved_at"]:
-                    st.caption(f"**Resuelto:** {to_local_str(t['resolved_at'])}")
-                if t["code_snippet"]:
-                    st.markdown("**Código:**")
-                    import html as _html
+    c_prev, c_info, c_next, c_pdf = st.columns([1, 1.2, 1, 1.6])
+    with c_prev:
+        ui.button("Anterior", key="hist_prev", icon="chevron_left", disabled=page == 1, on_click=go, args=(-1,), **ui.WIDE)
+    with c_info:
+        first = (page - 1) * PAGE_SIZE + 1
+        ui.html(f'<div class="sf-pager">{ui.number(first)}–{ui.number(first + len(rows) - 1)}<span>Página {page}</span></div>')
+    with c_next:
+        ui.button("Siguiente", key="hist_next", icon="chevron_right", disabled=not more, on_click=go, args=(1,), **ui.WIDE)
+    with c_pdf:
+        _export(filters, names.get(site_id, "Todos"))
 
-                    safe_snippet = _html.escape(t["code_snippet"][:400])
-                    st.markdown(
-                        f'<div class="code-snippet">{safe_snippet}</div>',
-                        unsafe_allow_html=True,
-                    )
+
+def _export(filters, site_name):
+    """El PDF se genera solo al pedirlo y queda listo para descargar mientras no cambien los filtros."""
+    if st.session_state.get("hist_pdf_for") == filters and st.session_state.get("hist_pdf"):
+        st.download_button(
+            "Descargar PDF", st.session_state["hist_pdf"],
+            f"saaf_historial_{site_name.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d')}.pdf",
+            "application/pdf", key="hist_pdf_download", **ui.WIDE)
+        return
+    if ui.button("Preparar PDF", key="hist_pdf_make", icon="picture_as_pdf",
+                 help=f"Incluye los {PDF_ROWS} registros más recientes con estos filtros.", **ui.WIDE):
+        with st.spinner("Preparando el PDF…"):
+            pdf = _generate_pdf(search_threats(**filters, limit=PDF_ROWS), site_name)
+        if pdf:
+            st.session_state["hist_pdf"], st.session_state["hist_pdf_for"] = pdf, filters
+            st.rerun()
 
 
 def _generate_pdf(threats: list, site_name: str) -> bytes:
@@ -160,7 +116,7 @@ def _generate_pdf(threats: list, site_name: str) -> bytes:
         styles = getSampleStyleSheet()
         story = []
 
-        story.append(Paragraph("SAAF Pro — Historial de amenazas", styles["Title"]))
+        story.append(Paragraph("SAAF Pro — Historial de alertas", styles["Title"]))
         story.append(
             Paragraph(
                 f"Sitio: {site_name} · Generado: {datetime.now(timezone.utc).astimezone(COLOMBIA_TZ).strftime('%Y-%m-%d %H:%M')} (hora de Colombia)",

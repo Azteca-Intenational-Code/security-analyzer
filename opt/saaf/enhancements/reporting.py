@@ -932,11 +932,12 @@ def teams_lines(report: dict) -> list:
     return L
 
 
-# Margen bajo teams_browser.MAX_CHARS (6000): el veredicto y las acciones nunca quedan recortados.
-TEAMS_BUDGET = 4500
-# Tope de la línea de acciones y de cada recurso en Teams: la cabecera y el final caben siempre en el mensaje.
-TEAMS_ACTION_CHARS = 1500
-TEAMS_RESOURCE_CHARS = 120
+# Recorte de cada dirección en Teams: un enlace de seguimiento enorme no ocupa medio mensaje.
+TEAMS_RESOURCE_CHARS = 200
+# Caracteres de cada mensaje de Teams. Un informe más largo se reparte en varios (teams_messages). Deja margen bajo
+# teams_browser.MAX_CHARS para la cabecera de cada parte y la referencia.
+TEAMS_PART_CHARS = 5500
+TEAMS_MAX_PARTS = 12
 
 
 def _teams_resource(url) -> str:
@@ -945,47 +946,55 @@ def _teams_resource(url) -> str:
 
 
 def _review_teams_lines(report: dict) -> list:
-    """Resumen v2 para Teams: veredicto, señales, qué se revisó, cambios, detalles, acciones y dashboard."""
+    """El informe v2 completo para Teams: las mismas secciones y el mismo detalle técnico que el correo."""
     f = report["facts"]
-    review = f["review"]
-    parts = review_report.sections(f, _teams_resource)
-    checked, (changes_title, changes), details = parts[0][1], parts[1], parts[2][1]
-    head = [f"SAAF Pro — {f['site']['name']}", f"Auditoría #{f['audit']['id']} · {_when_label(f)}", "",
-            review_report.verdict(f, _teams_resource)["sentence"]]
+    L = [f"SAAF Pro — {f['site']['name']}", f"Auditoría #{f['audit']['id']} · {_when_label(f)}", "",
+         review_report.verdict(f, _teams_resource)["sentence"]]
+    for title, lines in review_report.sections(f, _teams_resource):
+        if lines:
+            L += ["", title.upper(), *(("   ◦ " if review_report.nested(line) else "• ") + line for line in lines)]
+    L += ["", "DETALLE TÉCNICO"]
+    # Sin las líneas de guiones del correo: el editor de Teams las convierte en separadores.
+    L += [line for line in _technical_text(f, report["analysis"], narrative=True) if not re.fullmatch(r"[-=]{5,}", line)]
     dash = os.environ.get("SAAF_DASHBOARD_URL", "")
-    actions = review_report.action_lines(f, _teams_resource, max_chars=TEAMS_ACTION_CHARS)
-    tail = ["", "Acciones en WordPress: " + " ".join(actions), "",
-            "El informe completo está en el dashboard (Auditoría IA → Reportes)"
-            + (": " + defang(dash) if dash.startswith(("http://", "https://")) else ".")]
-    optional = []
-    signals = review_report.signal_lines(f, _teams_resource, 3)
-    if signals:
-        # Lo primero tras el veredicto: qué se encontró.
-        optional.append(["", *("• " + line for line in signals)])
-    alerts = review_report.alert_lines(f, _teams_resource, 3)
-    if alerts:
-        # Qué marcó el analizador base y dónde, antes del alcance de la revisión.
-        optional.append(["", *("• " + line for line in alerts)])
-    scope = [line for line in checked if line not in alerts]
-    optional.append(["", "Qué revisé", *("• " + line for line in scope[:4])])
-    if changes:
-        selected_changes = list(changes[:3])
-        wordpress_edit = review_report.latest_wordpress_edit(f)
-        if wordpress_edit and wordpress_edit not in selected_changes:
-            selected_changes.append(wordpress_edit)
-        optional.append(["", changes_title, *("• " + line for line in selected_changes)])
-    if details:
-        optional.append(["", "Detalles menores (no son malware): "
-                         + review_report.details_summary(review, _teams_resource)])
-    used = sum(len(line) + 1 for line in head + tail)
-    body = []
-    for line in (line for block in optional for line in block):
-        if used + len(line) + 1 > TEAMS_BUDGET:
-            body += ["", "… (resumen recortado; el detalle completo está en el dashboard)"]
-            break
-        body.append(line)
-        used += len(line) + 1
-    return head + body + tail
+    if dash.startswith(("http://", "https://")):
+        L += ["", "Dashboard: " + defang(dash)]
+    return L
+
+
+def teams_messages(report: dict) -> list:
+    """Los mensajes de Teams del reporte, como listas de líneas. El informe se envía completo: si no cabe en uno, se
+    reparte en varios, en orden y numerados, cortando entre secciones cuando se puede."""
+    parts, current, used = [], [], 0
+    lines = [piece for line in teams_lines(report) for piece in
+             ([line[i:i + TEAMS_PART_CHARS] for i in range(0, len(line), TEAMS_PART_CHARS)] or [""])]
+    for i, line in enumerate(lines):
+        # Una sección empieza tras una línea en blanco: si no cabe entera y el mensaje ya va mediado, va al siguiente.
+        section = 0
+        if not line and used > TEAMS_PART_CHARS // 2:
+            following = next((n for n in range(i + 1, len(lines)) if not lines[n]), len(lines))
+            section = sum(len(text) + 1 for text in lines[i:following])
+            section = section if section <= TEAMS_PART_CHARS else 0
+        if current and used + max(len(line) + 1, section) > TEAMS_PART_CHARS:
+            parts.append(current)
+            current, used = [], 0
+        if line or current:
+            current.append(line)
+            used += len(line) + 1
+    if current:
+        parts.append(current)
+    if len(parts) > TEAMS_MAX_PARTS:
+        parts = parts[:TEAMS_MAX_PARTS]
+        parts[-1] += ["", "… (informe recortado; el resto está en el dashboard, Auditoría IA → Reportes)"]
+    if len(parts) > 1:
+        f = report["facts"]
+        for n, part in enumerate(parts, 1):
+            mark = f"(parte {n} de {len(parts)})"
+            if n == 1:
+                part[0] += " " + mark
+            else:
+                part[:0] = [f"SAAF Pro — {f['site']['name']} · Auditoría #{f['audit']['id']} {mark}", ""]
+    return parts
 
 
 def subject(report: dict) -> str:

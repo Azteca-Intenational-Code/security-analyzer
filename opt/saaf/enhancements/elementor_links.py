@@ -12,6 +12,8 @@ LINK_FIELDS = {
     "image-box": "link", "icon-box": "link", "call-to-action": "link",
 }
 HTML_FIELDS = {"text-editor": "editor", "html": "html"}
+# El texto del widget que enlaza: se vacía si es spam (spam_text), como el de un vínculo en un campo HTML.
+TEXT_FIELDS = {"button": "text", "heading": "title"}
 REPEATERS = {"icon-list": "icon_list", "social-icons": "social_icon_list"}
 
 
@@ -24,7 +26,14 @@ def _clear_control(control, targets, base):
     return 1
 
 
-def _edit_widget(widget, targets, base, seen_hidden=None):
+def _clear_text(settings, field, targets, spam_text):
+    if (spam_text is not None and field and all(hidden is False for hidden in targets.values())
+            and field not in (settings.get("__dynamic__") or {}) and isinstance(settings.get(field), str)
+            and spam_text(settings[field])):
+        settings[field] = ""
+
+
+def _edit_widget(widget, targets, base, seen_hidden=None, spam_text=None):
     settings = widget.get("settings")
     if not isinstance(settings, dict):
         return 0
@@ -33,20 +42,28 @@ def _edit_widget(widget, targets, base, seen_hidden=None):
         name = HTML_FIELDS[kind]
         if not isinstance(settings.get(name), str) or name in (settings.get("__dynamic__") or {}):
             return 0
-        settings[name], count = unwrap_destinations(settings[name], targets, base, seen_hidden)
+        settings[name], count = unwrap_destinations(settings[name], targets, base, seen_hidden, spam_text)
         return count
     if kind in LINK_FIELDS:
         field = LINK_FIELDS[kind]
         if field in (settings.get("__dynamic__") or {}):
             return 0
-        return _clear_control(settings.get(field), targets, base)
+        count = _clear_control(settings.get(field), targets, base)
+        if count:
+            _clear_text(settings, TEXT_FIELDS.get(kind), targets, spam_text)
+        return count
     if kind in REPEATERS:
         entries = settings.get(REPEATERS[kind])
         if not isinstance(entries, list):
             return 0
-        return sum(_clear_control(entry.get("link"), targets, base)
-                   for entry in entries
-                   if isinstance(entry, dict) and "link" not in (entry.get("__dynamic__") or {}))
+        total = 0
+        for entry in entries:
+            if isinstance(entry, dict) and "link" not in (entry.get("__dynamic__") or {}):
+                count = _clear_control(entry.get("link"), targets, base)
+                if count and kind == "icon-list":
+                    _clear_text(entry, "text", targets, spam_text)
+                total += count
+        return total
     return 0
 
 
@@ -69,11 +86,11 @@ def remove_links(raw, widgets, resource, base, *, hidden=False):
     return remove_destinations(raw, widgets, {target: hidden} if target else {}, base)
 
 
-def remove_destinations(raw, widgets, targets, base, seen_hidden=None):
+def remove_destinations(raw, widgets, targets, base, seen_hidden=None, spam_text=None):
     """Retira de los widgets observados cada destino de `targets` (identidad → hidden: True si Chromium vio
     ocultas todas sus copias, None si vio unas y otras; ver wp_links.unwrap_destinations). seen_hidden (widget →
     identidad → lista de las copias que Chromium atribuye a ese widget, en orden, con True si la vio oculta) se
-    aplica a cada campo HTML como en unwrap_destinations."""
+    aplica a cada campo HTML como en unwrap_destinations. spam_text: ver unwrap_destinations."""
     targets = {key: None if hidden is None else bool(hidden) for key, hidden in targets.items() if key}
     if not targets:
         return raw, 0
@@ -98,7 +115,8 @@ def remove_destinations(raw, widgets, targets, base, seen_hidden=None):
         found[widget_id] = element
     if set(found) != widgets:
         raise ValueError("El documento guardado no contiene todos los widgets observados.")
-    counts = [_edit_widget(widget, targets, base, None if seen_hidden is None else seen_hidden.get(widget_id, {}))
+    counts = [_edit_widget(widget, targets, base, None if seen_hidden is None else seen_hidden.get(widget_id, {}),
+                           spam_text)
               for widget_id, widget in found.items()]
     if not all(counts):
         raise ValueError("Un widget usa un enlace dinámico, externo al documento o de un tipo sin soporte.")
