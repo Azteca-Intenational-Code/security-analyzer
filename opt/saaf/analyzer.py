@@ -27,6 +27,8 @@ from bs4 import BeautifulSoup, NavigableString
 from bs4.builder import ParserRejectedMarkup
 from bs4.builder._htmlparser import BeautifulSoupHTMLParser, HTMLParserTreeBuilder
 
+from html_compat import BrowserCompatMixin  # lectura igual con el html.parser antiguo y el corregido
+
 logger = logging.getLogger(__name__)
 
 # =============================================================
@@ -1307,7 +1309,7 @@ def _browser_charref(match):
 _BARE_CHARREF = re.compile(r"&#(?![0-9]|[xX][0-9a-fA-F])")
 
 
-class _BrowserSections(BeautifulSoupHTMLParser):
+class _BrowserSections(BrowserCompatMixin, BeautifulSoupHTMLParser):
     """html.parser con las secciones marcadas («<![foo[», «<![CDATA[», «<![if …]>») como las lee el navegador
     fuera de svg y math: un comentario hasta el primer «>». html.parser rechaza las que no conoce y lee CDATA
     hasta «]]>»; un regex sobre el documento también actuaría dentro de comentarios («<![endif]-->»). El

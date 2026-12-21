@@ -27,6 +27,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from enhancements import elementor_links, wp_links
+from html_compat import HTML5_PARSER  # html.parser corregido (HTML5): Python ya lee como el navegador
 
 BASE = "https://campaign.example.test"
 PAGE = BASE + "/blog/"
@@ -202,8 +203,8 @@ def test_links_the_editor_does_not_see_alone_give_zero():
 @pytest.mark.parametrize("raw, message", [
     # CDATA fuera de svg: Python y el navegador lo cierran en sitios distintos antes del vínculo
     (f'<p><![CDATA[ x > y ]]> Texto <a href="{OLD}">guía</a></p>', "mal anidado"),
-    # «==» en otra etiqueta antes del vínculo
-    (f'<p><span title=="x>y">a</span> <a href="{OLD}">guía</a></p>', "mal anidado"),
+    # «==» en otra etiqueta antes del vínculo (con el html.parser corregido Python lo lee como el navegador: abajo)
+    *([] if HTML5_PARSER else [(f'<p><span title=="x>y">a</span> <a href="{OLD}">guía</a></p>', "mal anidado")]),
     # dentro del propio vínculo
     (f'<p><a href="{OLD}">guía<![CDATA[ x > y ]]></a></p>', "mal anidado"),
     # un vínculo en una tabla, fuera de una celda: el navegador lo saca de ella
@@ -217,11 +218,19 @@ def test_links_the_editor_does_not_see_alone_give_zero():
     (f'<p><a href="{OLD}"/>guía</a></p>', "ambiguas"),
     (f'<p><a href="{OLD}">guía</p>', "ambiguas"),
     # «<!--x--!>» cierra el comentario en el navegador; Python no llega a ver el vínculo
-    (f'<div><!--x--!><a href="{OLD}">guía</a><!--y--></div>', "no lee como el navegador"),
+    (f'<div><!--x--!><a href="{OLD}">guía</a><!--y--></div>', "no (?:lo )?lee como el navegador"),
 ])
 def test_reading_divergence_in_or_before_the_link_needs_review(raw, message):
     with pytest.raises(ValueError, match=f"{message}.*{REVIEW}"):
         replace(raw)
+
+
+@pytest.mark.skipif(not HTML5_PARSER, reason="con el html.parser antiguo va a revisión (prueba de arriba)")
+def test_double_equals_is_read_like_the_browser_with_the_fixed_parser():
+    """Con el html.parser corregido, «title==» se lee como en el navegador (title vale «="x»): solo cambia el href."""
+    raw = f'<p><span title=="x>y">a</span> <a href="{OLD}">guía</a></p>'
+    new, count = replace(raw)
+    assert count == 1 and only_value_changed(raw, new, f'"{OLD}"', f'"{NEW}"')
 
 
 def test_reading_divergence_after_the_link_does_not_matter():

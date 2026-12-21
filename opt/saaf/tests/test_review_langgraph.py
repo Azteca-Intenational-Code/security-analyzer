@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import database as db
 from enhancements import ai_context, config, distribution, pipeline, reporting, review_graph, review_sources, store
 from enhancements import review_facts, review_report, wp_links
+from html_compat import HTML5_PARSER  # html.parser corregido (HTML5): Python ya lee como el navegador
 
 BASE = "https://campaign.example.test"
 NOW = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
@@ -911,7 +912,20 @@ def test_hidden_spam_link_is_removed_with_its_text_and_empty_hidden_wrappers():
         f"Llámenos al 555-0100. {contact}</div>",
         f'<p><a href="{spam}" hidden>casino<object></a>Legítimo</object></a></p>',
     ]
+    # Con el html.parser corregido (Python reciente o el 3.12.3 de Ubuntu con sus parches), Python lee estos cuatro
+    # como el navegador y la retirada es la correcta (comprobada con html5lib, el analizador de referencia WHATWG).
+    html5_reads = {  # fragmento que identifica el caso -> retirada correcta
+        "casino<!-- x -- ></a>": "<p>Hola  Fin.</p>",
+        "casino<script>x</script foo>": "<p>Hola  Llámenos al 555-0100. <script></script></a> Fin.</p>",
+        "casino<textarea><!--</textarea>": "<p>Legítimo</p><!-- --></textarea></a></div>",
+        "casino<iframe><script></iframe>": "<p>Legítimo</p><script></script></iframe></a></div>",
+    }
+    assert all(sum(key in before for before in misnested) == 1 for key in html5_reads)
     for before in misnested:
+        key = next((k for k in html5_reads if k in before), None)
+        if HTML5_PARSER and key:
+            assert strip_links(before, spam, page, hidden=True) == (html5_reads[key], 1), before
+            continue
         with pytest.raises(ValueError, match="mal anidado"):
             strip_links(before, spam, page, hidden=True)
     # Un vínculo visible mal anidado solo pierde sus etiquetas, salvo que eso cambie lo que se ve fuera de él:
@@ -981,8 +995,9 @@ def test_hidden_spam_link_is_removed_with_its_text_and_empty_hidden_wrappers():
     ('<p>Texto <a href="https://blocked.invalid/casino">casino<object>online</a> Llámenos.</p>',
      False, 'mal anidado'),
     # «</script/>» cierra el script en el navegador; Python sigue leyendo texto
+    # (con el html.parser corregido Python lo lee como el navegador, y va a revisión por el contenido oculto)
     ('<p>Hola <a href="https://blocked.invalid/casino" hidden>casino<script>x</script/></a> Llámenos al 555-0100. <script></script></a> Fin.</p>',
-     False, 'mal anidado'),
+     False, 'oculta parte de su contenido' if HTML5_PARSER else 'mal anidado'),
     # una etiqueta que Python lee como texto (NUL en el nombre)
     ('<p>Texto <a href="https://blocked.invalid/casino">casino<b\x00>online</a> Llámenos.</p>',
      False, 'mal anidado'),
@@ -1014,8 +1029,9 @@ def test_hidden_spam_link_is_removed_with_its_text_and_empty_hidden_wrappers():
     ('<li>Texto<ul><a href="https://blocked.invalid/casino"><span>casino</li>online</a></ul></li>',
      False, 'mal anidado'),
     # el navegador cierra el texto donde Python no llega
+    # (con el html.parser corregido, por el vínculo sin cerrar)
     ('<div style="display:none"><a href="https://blocked.invalid/casino">casino<textarea><!-- </textarea>',
-     True, 'mal anidado'),
+     True, 'ambiguas o sin cerrar' if HTML5_PARSER else 'mal anidado'),
     # «</ a>» es un comentario para el navegador: el vínculo oculto sigue hasta </a>
     ('<p><a href="https://blocked.invalid/casino" style="display:none">casino</ a> online</a> Llámenos.</p>',
      True, '<p> Llámenos.</p>'),
@@ -1025,7 +1041,7 @@ def test_hidden_spam_link_is_removed_with_its_text_and_empty_hidden_wrappers():
 ])
 def test_editor_follows_the_browser_tree(raw, hidden, expected):
     page = BASE + "/fence-service/"
-    if expected in ("mal anidado", "ambiguas"):
+    if expected in ("mal anidado", "ambiguas", "oculta parte de su contenido", "ambiguas o sin cerrar"):
         with pytest.raises(ValueError, match=expected):
             wp_links.unwrap_links(raw, "https://blocked.invalid/casino", page, hidden=hidden)
     else:
@@ -1036,8 +1052,9 @@ def test_editor_follows_the_browser_tree(raw, hidden, expected):
 # visibles y ocultas del mismo destino y contenedores que no se retiran. Las ediciones se comprobaron en Chrome.
 @pytest.mark.parametrize("raw, hidden, expected, count", [
     # «==» antes de un valor entrecomillado: Python termina la etiqueta después que el navegador
+    # (con el html.parser corregido Python lo lee como el navegador: se retira el vínculo; comprobado con html5lib)
     ('<p>T1x0 <a href="https://blocked.invalid/casino" style="display:none">T1x1<span title=="x>T1x2</a>T1x3">T1x4</span></a> T1x5</p>',
-     True, 'mal anidado', 0),
+     True, *(('<p>T1x0 T1x3">T1x4</span></a> T1x5</p>', 1) if HTML5_PARSER else ('mal anidado', 0))),
     # atributos separados por espacios de Unicode: el navegador ve un solo title, sin href
     ('<p>T2x0 <a href="https://blocked.invalid/casino" style="display:none">T2x1</a> <a title=x\xa0href="https://blocked.invalid/casino"\xa0style=display:none>T2x2</a> T2x3</p>',
      True, '<p>T2x0  <a title=x\xa0href="https://blocked.invalid/casino"\xa0style=display:none>T2x2</a> T2x3</p>', 1),
@@ -1129,8 +1146,9 @@ def test_editor_follows_the_browser_tree(raw, hidden, expected):
     ('<p>T35x0 <a class="btn" href="https://blocked.invalid/casino" style="display:none">T35x1</a></p>'
      '<p><a href="https://blocked.invalid/casino">T35x2</a></p>', None, '<p>T35x0 </p><p>T35x2</p>', 2),
     # un cierre con «>» entre comillas que esconde otro vínculo: Python lo lee fuera del atributo
+    # (con el html.parser corregido Python lo lee como el navegador: un solo vínculo; comprobado con html5lib)
     ('<p><a href="https://blocked.invalid/casino">T71x1</a x="><a href=https://blocked.invalid/casino>T71x2</a>"> '
-     'T71x3</p>', False, 'mal anidado', 0),
+     'T71x3</p>', False, *(('<p>T71x1 T71x3</p>', 1) if HTML5_PARSER else ('mal anidado', 0))),
     # dos href: el navegador usa el primero y la auditoría (BeautifulSoup) el último
     ('<p><a href="https://blocked.invalid/casino" href="/legit/">T72x1</a></p>', False, 'ambiguas', 0),
     # un NUL en el atributo: el navegador lo cambia por U+FFFD

@@ -211,6 +211,19 @@ Cambio del 21-dic-2026, a petición del usuario. Con el reporte en modo «progra
 
 Pruebas: `tests/test_scheduled_reports.py` (misma hora, sin auditoría pendiente, tope, auditoría fallida, reinicio, ciclo general, auditoría manual, opción apagada, aviso en Teams y en el correo) y `tests/test_reportes_vs_auditorias.py` (la BD no cambia).
 
+### Lectura del HTML con el html.parser corregido de Python
+
+Cambio del 21-dic-2026, a petición del usuario. Los Python recientes, y el Python 3.12.3 de Ubuntu con sus parches de seguridad (por ejemplo CVE-2025-6069 y CVE-2025-69534), traen un `html.parser` que lee como el estándar HTML5: comentarios que cierran en `--!>`, cierres con atributos (`</a x=">">`), `==` en atributos, xmp, iframe, noembed y noframes como texto, textarea y title como RCDATA y CDATA solo si quien usa el parser lo permite. Con ese parser fallaban 12 pruebas (10 en `test_review_langgraph`, 2 en `test_link_replace`); con el 3.12.8 oficial pasaban.
+
+- `html_compat.py`: `FLAVOR` (`html5` o `legacy`) se detecta al importar con un comentario `<!--x--!>`. `BrowserCompatMixin`, base de `analyzer._BrowserSections`, corrige dos lecturas solo con el parser corregido: `<![CDATA[` fuera de svg y math es un comentario falso hasta el primer `>` (antes se tragaba los enlaces de detrás), y title, desc, mi… dentro de svg o math son elementos extranjeros con marcado dentro (antes se leían como RCDATA y se tragaban el resto del documento). Con el parser antiguo no cambia nada.
+- `enhancements/wp_links.py` no cambia. Con el parser antiguo, el marcado que Python no lee como el navegador va a revisión manual; con el corregido, Python ya lo lee igual y el editor retira o cambia el vínculo como corresponde. Los resultados de esos casos se comprobaron con html5lib (el analizador de referencia WHATWG). Los casos donde los dos parsers acaban en revisión manual solo cambian el motivo del mensaje.
+- Las pruebas importan `HTML5_PARSER` y esperan el resultado de cada parser. Con el parser antiguo, el analizador sigue viendo un enlace de más dentro de title o textarea (ya era así; nunca uno de menos).
+- `desplegar.sh` comprueba también `html_compat`.
+
+Para saber qué parser tiene el servidor: `../../venv/bin/python -c "import sys; sys.path.insert(0, '.'); import html_compat; print(html_compat.FLAVOR)"` desde `opt/saaf`.
+
+Pruebas: `tests/test_html_compat.py`. La batería completa pasa igual con Python 3.12.3 de Ubuntu, 3.12.8 oficial y 3.11.18.
+
 Resultado del 19-dic-2026 de estos tres cambios, con Python 3.12 (Streamlit 1.28.1) y 3.11 (Streamlit 1.66.1): cada suite Python da lo mismo que la rama base `e98c953`, y las tres nuevas pasan (33 casos). Los 12 fallos previos son los mismos tests en las dos versiones (10 en `test_review_langgraph.py` y 2 en `test_link_replace.py`, lectura del HTML con el `html.parser` de esos parches de Python); `test_fase1.py` sigue en 33 OK / 3 FAIL, `test_fase5_ui.py` en 47 OK / 0 FAIL y los escenarios `t_orch_*` más las cinco funciones de fase 5 en 125 OK / 2 FAIL (los mismos dos) con `SAAF_ENHANCEMENTS=0` y `=1`. Node: 16/16 con Chrome de Puppeteer 24.43.0 (8 nuevas).
 
 ### Enlaces rotos y sustitución por una página parecida
