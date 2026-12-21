@@ -67,7 +67,7 @@ claude_analyzer,orchestrator,scheduler,alerts,enhancements,enhancements.config,e
 enhancements.secrets_store,enhancements.items,enhancements.links,enhancements.history,enhancements.ai_context,\
 enhancements.wordpress,enhancements.remediation,enhancements.reporting,enhancements.distribution,\
 enhancements.teams_browser,enhancements.schedule,enhancements.pipeline,enhancements.review_facts,\
-enhancements.review_report,enhancements.review_sources,net_errors,enhancements.search_console"
+enhancements.review_report,enhancements.review_sources,net_errors,enhancements.search_console,enhancements.scheduled_reports"
 VIEWS="views.dashboard,views.settings,views.history,views.allowlist_ui,views.audit_panel,views.enhancements,\
 views.site_detail"
 # Varias vistas, audit_runner y pdf_report insertan la ruta absoluta de producción en sys.path:

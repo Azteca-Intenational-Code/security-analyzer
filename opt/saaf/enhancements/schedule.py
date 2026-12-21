@@ -181,7 +181,20 @@ def run_due_audits(now: datetime = None) -> list:
 
 
 def run_due_reports(now: datetime = None) -> list:
-    """Reportes con calendario propio (dias/hora), independientes de la frecuencia de auditoria."""
+    """Reportes con calendario propio (dias/hora). Esperan a que termine la auditoria de la campania que esta en
+    cola o en curso (enhancements/scheduled_reports.py). Con SAAF_REPORT_WAIT_AUDIT=0, el envio anterior."""
+    try:
+        from . import scheduled_reports
+
+        if scheduled_reports.enabled():
+            return scheduled_reports.run_due_reports(now)
+    except ImportError:
+        log.error("scheduled_reports no disponible; se usa el envío anterior", exc_info=True)
+    return _run_due_reports_legacy(now)
+
+
+def _run_due_reports_legacy(now: datetime = None) -> list:
+    """Envio anterior: a la hora del reporte manda el ultimo reporte guardado, sin esperar la auditoria en curso."""
     from . import distribution, pipeline
 
     now = now or datetime.now(COLOMBIA_TZ)

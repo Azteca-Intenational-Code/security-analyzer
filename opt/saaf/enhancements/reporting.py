@@ -456,7 +456,7 @@ def _ext_sentence(facts, analysis_text=""):
     return s + "."
 
 
-def render_text(report: dict) -> str:
+def _render_text_base(report: dict) -> str:
     f, an = report["facts"], report["analysis"]
     if f.get("review"):
         return _review_text(report)
@@ -765,7 +765,7 @@ def status_heading(facts):
     return f"{STATE_ICON[state]} {STATE_LABEL[state]}"
 
 
-def render_html(report: dict) -> str:
+def _render_html_base(report: dict) -> str:
     f, an = report["facts"], report["analysis"]
     if f.get("review"):
         return _review_html(report)
@@ -905,7 +905,7 @@ def _technical_html(f: dict, an: dict, aligned: bool = False) -> str:
 # ------------------------------------------------------------------
 # Mensaje de Teams (texto plano, sin tarjeta ni webhook)
 # ------------------------------------------------------------------
-def teams_lines(report: dict) -> list:
+def _teams_lines_base(report: dict) -> list:
     """Lineas del mensaje que se escribe en el chat de Teams (se envia con teams_browser)."""
     f = report["facts"]
     if f.get("review"):
@@ -1024,3 +1024,38 @@ def subject(report: dict) -> str:
         return f'{v["icon"]} {f["site"].get("host") or f["site"]["name"]}: {v["title"]}{when}'
     return (f"{STATE_ICON[f['site_state']]} SAAF Pro — {f['site']['name']}: {s['alerts']} alerta(s) en "
             f"{s['groups']} problema(s)" + (f", {s['pending']} pendiente(s)" if s["pending"] else ""))
+
+
+# ------------------------------------------------------------------
+# Aviso de un reporte programado (enhancements/scheduled_reports.py): p. ej. «la auditoría de hoy no terminó a
+# tiempo; este es el último reporte». Sin aviso, el texto, el HTML y Teams quedan exactamente igual que antes.
+# ------------------------------------------------------------------
+def scheduled_notice(report: dict) -> str:
+    return str((report or {}).get("scheduled_notice") or "").strip()
+
+
+def render_text(report: dict) -> str:
+    text, notice = _render_text_base(report), scheduled_notice(report)
+    if not notice:
+        return text
+    head, _, rest = text.partition("\n")
+    return f"{head}\n⚠️ {notice}\n{rest}"
+
+
+def render_html(report: dict) -> str:
+    html, notice = _render_html_base(report), scheduled_notice(report)
+    start = html.find("<body")
+    end = html.find(">", start) if start >= 0 else -1
+    if not notice or end < 0:
+        return html
+    box = ('<div style="margin:0 0 14px;padding:10px 14px;border-left:6px solid #EA580C;background:#FFF7ED;'
+           f'font-size:14px;color:#9A3412">⚠️ {_e(notice)}</div>')
+    return html[:end + 1] + "\n" + box + html[end + 1:]
+
+
+def teams_lines(report: dict) -> list:
+    """Lineas del mensaje que se escribe en el chat de Teams; con aviso de reporte programado, va tras el titulo."""
+    lines, notice = _teams_lines_base(report), scheduled_notice(report)
+    if not notice or not lines:
+        return lines
+    return [lines[0], f"⚠️ {notice}", *lines[1:]]
